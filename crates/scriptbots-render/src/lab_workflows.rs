@@ -5,10 +5,11 @@
 
 use super::*;
 use scriptbots_runtime::lab_workflows::{
-    LAB_MAX_TREATMENT_PERCENT, LAB_PAGE_SIZE, LabAction, LabBranchCreationState,
-    LabBranchTreatment, LabCheckpointSaveState, LabCheckpointView, LabExperimentCapabilities,
-    LabExperimentCreationState, LabExperimentDesign, LabExperimentTreatment, LabMetric, LabPanel,
-    VARIANTS_PER_PAGE, branch_report_lines, comparison_lines,
+    COMPARISONS_PER_PAGE, LAB_MAX_ARTIFACT_BYTES, LAB_MAX_TREATMENT_PERCENT, LAB_PAGE_SIZE, LabAction,
+    LabArtifactExportState, LabBranchCreationState, LabBranchTreatment, LabCheckpointSaveState,
+    LabCheckpointView, LabExperimentCapabilities, LabExperimentCreationState, LabExperimentDesign,
+    LabExperimentTreatment, LabMetric, LabPanel, VARIANTS_PER_PAGE, artifact_export_lines,
+    branch_report_lines, comparison_lines, replay_summary_lines,
 };
 #[cfg(test)]
 use scriptbots_runtime::lab_workflows::{
@@ -102,6 +103,10 @@ impl SimulationView {
         self.synchronize_lab_source();
     }
 
+    pub(super) fn open_first_run_guide(&mut self, cx: &mut Context<Self>) {
+        self.guide_action(LabGuideAction::Open, cx);
+    }
+
     fn guide_action(&mut self, action: LabGuideAction, cx: &mut Context<Self>) {
         match action {
             LabGuideAction::Open | LabGuideAction::Hide | LabGuideAction::Restart => {
@@ -187,10 +192,18 @@ impl SimulationView {
                     LabGuideStep::Identify => self.guide_navigate(DashboardTab::Overview),
                     LabGuideStep::Inspect => self.guide_navigate(DashboardTab::Inspect),
                     LabGuideStep::Pause => {
-                        self.submit_control_command(ControlCommand::Pause);
+                        if !self.submit_control_command(ControlCommand::Pause) {
+                            self.lab_workflows.set_notice(
+                                "Pause submission is unconfirmed. Check playback before retrying.",
+                            );
+                        }
                     }
                     LabGuideStep::Step => {
-                        self.submit_control_command(ControlCommand::Step);
+                        if !self.submit_control_command(ControlCommand::Step) {
+                            self.lab_workflows.set_notice(
+                                "Step submission is unconfirmed. Check the tick before retrying.",
+                            );
+                        }
                     }
                     LabGuideStep::Configure => {
                         if snapshot.revisions.config != expected.config_revision {
@@ -201,7 +214,8 @@ impl SimulationView {
                             let mut config = snapshot.config.as_ref().clone();
                             config.food_growth_rate = value;
                             if let Some(submit) = self.config_update_submit.clone() {
-                                let command = ControlCommand::UpdateConfig(Box::new(config.clone()));
+                                let command =
+                                    ControlCommand::UpdateConfig(Box::new(config.clone()));
                                 match submit(Box::new(config), snapshot.revisions) {
                                     Ok(status) => {
                                         let id = status.command_id();
@@ -459,51 +473,55 @@ impl SimulationView {
             );
         }
         if self.lab_workflows.submit.is_none() {
-            panel = panel.child(div().text_xs().child(
-                "Checkpoint and study services are unavailable in this view.",
-            ));
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .child("Checkpoint and study services are unavailable in this view."),
+            );
         }
         if let Some(notice) = &self.lab_workflows.notice {
             panel = panel.child(div().text_xs().child(notice.clone()));
         }
-        div().child(panel.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(self.guide_button(
-                    "lab-guide-perform",
-                    label,
-                    LabGuideAction::Perform(boundary),
-                    available,
-                    cx,
-                ))
-                .child(self.guide_button(
-                    "lab-guide-next",
-                    if step == LabGuideStep::Outcome {
-                        "Finish".into()
-                    } else {
-                        "Next".into()
-                    },
-                    LabGuideAction::Next(boundary),
-                    ready && !finished,
-                    cx,
-                ))
-                .child(self.guide_button(
-                    "lab-guide-hide",
-                    "Hide; keep progress".into(),
-                    LabGuideAction::Hide,
-                    true,
-                    cx,
-                ))
-                .child(self.guide_button(
-                    "lab-guide-restart",
-                    "Restart guide".into(),
-                    LabGuideAction::Restart,
-                    true,
-                    cx,
-                )),
-        ))
+        div().child(
+            panel.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.guide_button(
+                        "lab-guide-perform",
+                        label,
+                        LabGuideAction::Perform(boundary),
+                        available,
+                        cx,
+                    ))
+                    .child(self.guide_button(
+                        "lab-guide-next",
+                        if step == LabGuideStep::Outcome {
+                            "Finish".into()
+                        } else {
+                            "Next".into()
+                        },
+                        LabGuideAction::Next(boundary),
+                        ready && !finished,
+                        cx,
+                    ))
+                    .child(self.guide_button(
+                        "lab-guide-hide",
+                        "Hide; keep progress".into(),
+                        LabGuideAction::Hide,
+                        true,
+                        cx,
+                    ))
+                    .child(self.guide_button(
+                        "lab-guide-restart",
+                        "Restart guide".into(),
+                        LabGuideAction::Restart,
+                        true,
+                        cx,
+                    )),
+            ),
+        )
     }
 
     fn synchronize_lab_source(&mut self) {
@@ -575,6 +593,52 @@ impl SimulationView {
                 "World window unavailable; checkpoint view unchanged.".into()
             });
         }
+        if let Some(review) = self.lab_workflows.take_replay_review() {
+            if self.timeline_cancelled.load(AtomicOrdering::Acquire) {
+                self.lab_workflows.set_notice(
+                    "Replay result discarded after a newer World presentation action; the displayed world is unchanged.",
+                );
+            } else {
+                let summary = &review.summary;
+                let applied = self.world_view.as_ref().is_some_and(|world| {
+                    world
+                        .update(cx, |view, cx| {
+                            if view.host.snapshot_hub().latest().session_id != summary.session_id
+                                || review.snapshot.session_id != summary.session_id
+                                || review.snapshot.world.tick != summary.target_tick
+                            {
+                                return false;
+                            }
+                            let palette = view.accessibility_snapshot().palette;
+                            let Some(frame) = HudSnapshot::from_checkpoint_canvas(
+                                &review.snapshot,
+                                summary.checkpoint.checkpoint_id.clone(),
+                                summary.checkpoint.tick,
+                                palette,
+                            ) else {
+                                return false;
+                            };
+                            view.playback.reconstructed = Some(frame);
+                            view.playback.mode = PlaybackMode::Paused;
+                            view.playback.displaying_history = true;
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false)
+                });
+                self.lab_workflows.set_notice(if applied {
+                    format!(
+                        "Showing replay tick {} from checkpoint {} at tick {}. The live owner is unchanged; edit the target to seek again.",
+                        summary.target_tick,
+                        summary.checkpoint.checkpoint_id,
+                        summary.checkpoint.tick,
+                    )
+                } else {
+                    "Replay visual layers or World window are unavailable; the displayed world is unchanged."
+                        .to_owned()
+                });
+            }
+        }
         self.lab_workflows.maybe_refresh();
         self.observe_lab_guide();
     }
@@ -590,9 +654,12 @@ impl SimulationView {
             return;
         }
         let return_live = action == LabAction::ReturnLive;
-        if action == LabAction::ReviewCheckpoint
+        if (action == LabAction::ReviewCheckpoint
             && !self.lab_workflows.is_busy()
-            && self.lab_workflows.selected_checkpoint_metadata().is_some()
+            && self.lab_workflows.selected_checkpoint_metadata().is_some())
+            || (matches!(&action, LabAction::SeekReplay { .. })
+                && self.lab_workflows.can_seek_replay()
+                && self.lab_workflows.replay_seek_action().as_ref() == Some(&action))
         {
             // A later World-window intent must supersede this reconstruction.
             self.timeline_cancelled
@@ -612,11 +679,9 @@ impl SimulationView {
         if creating_checkpoint
             && let Some(save) = &self.lab_workflows.latest_checkpoint_save
             && matches!(&save.state, LabCheckpointSaveState::Pending)
-            && previous_pending
-                .as_ref()
-                .is_none_or(|(session, request)| {
-                    *session != save.session_id || request != &save.request_id
-                })
+            && previous_pending.as_ref().is_none_or(|(session, request)| {
+                *session != save.session_id || request != &save.request_id
+            })
             && let Ok(mut guide) = self.lab_guide.lock()
         {
             guide.observe_checkpoint_save(save);
@@ -693,14 +758,41 @@ impl SimulationView {
                         idle,
                         cx,
                     ))
-                    .child(self.lab_button(
-                        "lab-cancel-request".into(),
-                        "Discard pending result".into(),
-                        LabAction::CancelRequest,
-                        !idle,
-                        cx,
-                    )),
+                    .child(
+                        self.lab_button(
+                            "lab-cancel-request".into(),
+                            if self
+                                .lab_workflows
+                                .latest_artifact_export
+                                .as_ref()
+                                .is_some_and(|export| {
+                                    matches!(&export.state, LabArtifactExportState::Pending)
+                                })
+                            {
+                                "Leave pending view; export may still complete".into()
+                            } else {
+                                "Discard pending result".into()
+                            },
+                            LabAction::CancelRequest,
+                            !idle,
+                            cx,
+                        ),
+                    ),
             );
+        if !self.lab_workflows.viewing_artifacts {
+            header = header.child(self.lab_button(
+                "lab-artifacts-open".into(),
+                "Artifacts / export".into(),
+                LabAction::ArtifactsPage(None),
+                true,
+                cx,
+            ));
+            if self.lab_workflows.latest_artifact_export.is_some() {
+                header = header.child(div().text_xs().child(
+                    "A previous export request is retained. Open Artifacts / export to inspect its source, destination and outcome.",
+                ));
+            }
+        }
         if self.lab_workflows.submit.is_none() {
             header = header.child(
                 div()
@@ -1275,8 +1367,155 @@ impl SimulationView {
         )
     }
 
+    fn render_lab_artifacts(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.lab_workflows;
+        let session = self.host.snapshot_hub().latest().session_id;
+        let idle = !state.is_busy();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.lab_panel_header("Artifacts / export", cx))
+            .child(self.lab_button(
+                "lab-artifacts-back".into(),
+                "Back to previous Lab view".into(),
+                LabAction::BackFromArtifacts,
+                true,
+                cx,
+            ))
+            .child(div().text_xs().child(
+                "All retained artifacts from this application source. Export copies one verified artifact and records its source and checksums without changing the live world.",
+            ));
+        if let Some(export) = &state.latest_artifact_export {
+            let mut evidence = div()
+                .id("lab-artifact-export-status")
+                .debug_selector(|| "lab-artifact-export-status".to_owned())
+                .flex()
+                .flex_col()
+                .gap_1();
+            if export.session_id != session {
+                evidence = evidence.child(div().text_xs().child(
+                    "Historical export: this request belongs to a previous application source.",
+                ));
+            }
+            for line in artifact_export_lines(export) {
+                evidence = evidence.child(div().text_xs().child(line));
+            }
+            panel = panel.child(evidence);
+        }
+        let Some(page) = &state.artifacts else {
+            return panel.child(
+                "No artifact page has been observed. Refresh when application services are available; retained export outcomes remain above.",
+            );
+        };
+        panel = panel
+            .child(div().text_xs().child(format!(
+                "{} retained artifacts · source session {}",
+                page.total,
+                session.get(),
+            )))
+            .child(div().text_xs().child(format!(
+                "Export directory on the application host: {}",
+                page.export_directory,
+            )));
+        for (index, artifact) in page.items.iter().take(LAB_PAGE_SIZE).enumerate() {
+            let selected = state.selected_artifact.as_ref() == Some(&artifact.artifact_id);
+            panel = panel.child(self.lab_button(
+                format!("lab-artifact-{index}"),
+                format!(
+                    "{}{} · {} · {} bytes",
+                    if selected { "Selected: " } else { "" },
+                    artifact.filename,
+                    artifact.artifact_id,
+                    artifact.byte_size,
+                ),
+                LabAction::SelectArtifact(artifact.artifact_id.clone()),
+                true,
+                cx,
+            ));
+        }
+        if page.items.is_empty() {
+            panel = panel.child("No retained artifacts are available from this source.");
+        }
+        if let Some(artifact) = state.selected_artifact_metadata() {
+            let mut metadata = div()
+                .id("lab-artifact-metadata")
+                .debug_selector(|| "lab-artifact-metadata".to_owned())
+                .flex()
+                .flex_col()
+                .gap_1();
+            for line in [
+                format!("Artifact: {} · {}", artifact.artifact_id, artifact.content_type),
+                format!("Source path: {}", artifact.relative_path),
+                format!("Created: {} · {} bytes", artifact.created_at_utc, artifact.byte_size),
+                format!("BLAKE3: {}", artifact.checksum_blake3),
+                format!("SHA-256: {}", artifact.checksum_sha256),
+                format!(
+                    "Destination: {}",
+                    std::path::Path::new(&page.export_directory)
+                        .join("<unique request ID>")
+                        .join(&artifact.filename)
+                        .display(),
+                ),
+                "A new request folder is assigned only when Export selected is pressed. It also contains export-manifest.json; existing paths are refused.".to_owned(),
+            ] {
+                metadata = metadata.child(div().text_xs().child(line));
+            }
+            panel = panel.child(metadata);
+            if let Some(action) = state.export_artifact_action() {
+                panel = panel.child(self.lab_button(
+                    "lab-artifact-export".into(),
+                    "Export selected".into(),
+                    action,
+                    state.can_export_artifact(),
+                    cx,
+                ));
+            } else if artifact.byte_size > LAB_MAX_ARTIFACT_BYTES as u64 {
+                panel = panel.child(div().text_xs().child(format!(
+                    "Export unavailable: {} bytes exceeds the {LAB_MAX_ARTIFACT_BYTES}-byte native export limit. Metadata remains inspectable.",
+                    artifact.byte_size,
+                )));
+            } else {
+                panel = panel.child(
+                    "Export unavailable until the current application source and its data services are available.",
+                );
+            }
+        } else {
+            panel =
+                panel.child("Select a retained artifact to review its metadata and destination.");
+        }
+        panel.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    self.lab_button(
+                        "lab-artifacts-prev".into(),
+                        "Previous artifacts".into(),
+                        LabAction::ArtifactsPage(
+                            (page.offset > LAB_PAGE_SIZE)
+                                .then(|| (page.offset - LAB_PAGE_SIZE).to_string()),
+                        ),
+                        idle && page.offset > 0,
+                        cx,
+                    ),
+                )
+                .child(self.lab_button(
+                    "lab-artifacts-next".into(),
+                    "Next artifacts".into(),
+                    LabAction::ArtifactsPage(page.next_cursor.clone()),
+                    idle && page.next_cursor.is_some(),
+                    cx,
+                )),
+        )
+    }
+
     pub(super) fn render_lab_experiments(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.lab_workflows;
+        if state.viewing_artifacts {
+            return self.render_lab_artifacts(cx);
+        }
         let idle = !state.is_busy();
         let mut panel = div()
             .flex()
@@ -1297,6 +1536,51 @@ impl SimulationView {
             let Some(batch) = &state.batch else {
                 return panel.child("Loading selected experiment…");
             };
+            if let Some(family) = &state.comparison_family {
+                return panel
+                    .child(self.lab_button(
+                        "lab-family-back".into(),
+                        "Back to comparison setup".into(),
+                        LabAction::ClearComparisonFamily,
+                        true,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("lab-family-report")
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(state.comparison_family_lines().into_iter().map(|line| {
+                                div().text_xs().child(line)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(self.lab_button(
+                                "lab-family-prev".into(),
+                                "Previous comparison rows".into(),
+                                LabAction::ComparisonFamilyPage(
+                                    state.comparison_family_offset.saturating_sub(COMPARISONS_PER_PAGE),
+                                ),
+                                state.comparison_family_offset > 0,
+                                cx,
+                            ))
+                            .child(self.lab_button(
+                                "lab-family-next".into(),
+                                "Next comparison rows".into(),
+                                LabAction::ComparisonFamilyPage(
+                                    state.comparison_family_offset.saturating_add(COMPARISONS_PER_PAGE),
+                                ),
+                                state.comparison_family_offset.saturating_add(COMPARISONS_PER_PAGE)
+                                    < family.comparisons.len(),
+                                cx,
+                            )),
+                    );
+            }
             let summary = &batch.summary;
             panel = panel
                 .child(div().text_sm().child(format!(
@@ -1478,6 +1762,23 @@ impl SimulationView {
                     format!("Compare verified {} endpoints", state.metric.label()),
                     LabAction::Compare,
                     idle && state.comparison_request().is_some(),
+                    cx,
+                ))
+                .child(div().text_xs().child(
+                    "Compare every other arm with this baseline in one jointly corrected family (up to seven challengers).",
+                ))
+                .child(self.lab_button(
+                    "lab-family-selected-metric".into(),
+                    format!("Compare all arms: {}", state.metric.label()),
+                    LabAction::CompareFamily { all_metrics: false },
+                    idle && state.comparison_family_request(false).is_some(),
+                    cx,
+                ))
+                .child(self.lab_button(
+                    "lab-family-all-metrics".into(),
+                    "Compare all arms and all endpoints".into(),
+                    LabAction::CompareFamily { all_metrics: true },
+                    idle && state.comparison_family_request(true).is_some(),
                     cx,
                 ));
             if let Some(comparison) = &state.comparison {
@@ -1675,7 +1976,7 @@ impl SimulationView {
             }));
             panel = panel
                 .child(div().text_xs().child(if current_source {
-                    "Retry preserves this exact saved source, treatment, horizon and request. Abandon clears the local retry only; an admitted study may still exist in the catalog."
+                    "Retry preserves this exact saved source, treatment, delay, horizon and request. Abandon clears the local retry only; an admitted study may still exist in the catalog."
                 } else {
                     "This previous-source request cannot be retried here. Abandon clears the local retry only; an admitted study may still exist in the catalog."
                 }))
@@ -1771,11 +2072,63 @@ impl SimulationView {
                 cx,
             ),
         );
+        let mut delays = div().flex().flex_wrap().gap_2().child(self.lab_button(
+            "lab-branch-delay-prev".into(),
+            "Apply treatment one tick earlier".into(),
+            LabAction::BranchDelay(draft.intervention_delay_ticks.saturating_sub(1)),
+            editing && draft.intervention_delay_ticks > 0,
+            cx,
+        ));
+        for delay in [0, 1, 10, 100, 1_000] {
+            if delay < draft.ticks {
+                delays = delays.child(self.lab_button(
+                    format!("lab-branch-delay-{delay}"),
+                    format!(
+                        "{}{}",
+                        if draft.intervention_delay_ticks == delay {
+                            "Selected: "
+                        } else {
+                            ""
+                        },
+                        if delay == 0 {
+                            "Apply immediately".to_owned()
+                        } else {
+                            format!("Apply after {delay} future ticks")
+                        },
+                    ),
+                    LabAction::BranchDelay(delay),
+                    editing && (delay == 0 || draft.treatment != LabBranchTreatment::Unchanged),
+                    cx,
+                ));
+            }
+        }
+        delays = delays.child(
+            self.lab_button(
+                "lab-branch-delay-next".into(),
+                "Apply treatment one tick later".into(),
+                LabAction::BranchDelay(
+                    draft
+                        .intervention_delay_ticks
+                        .checked_add(1)
+                        .unwrap_or(draft.intervention_delay_ticks),
+                ),
+                editing
+                    && draft.treatment != LabBranchTreatment::Unchanged
+                    && draft
+                        .intervention_delay_ticks
+                        .checked_add(1)
+                        .is_some_and(|delay| delay < draft.ticks),
+                cx,
+            ),
+        );
         let target = draft.checkpoint.tick.checked_add(draft.ticks);
         let total_ticks = draft.treatment.branch_count().checked_mul(draft.ticks);
         panel = panel
             .child(div().text_sm().child(format!("Future horizon: {} ticks", draft.ticks)))
             .child(horizons)
+            .child(div().text_sm().child(format!("Treatment delay: {} completed future ticks", draft.intervention_delay_ticks)))
+            .child(delays)
+            .child(div().text_xs().child(draft.timing_description()))
             .child(
                 div()
                     .id("lab-branch-preview")
@@ -1792,7 +2145,7 @@ impl SimulationView {
                     )),
             )
             .child(div().text_xs().child(
-                "Outcomes describe one saved starting state. Repeated ticks are not independent seed replicates. Any selected intervention applies at the saved boundary before its next tick.",
+                "Outcomes describe one saved starting state. Repeated ticks are not independent seed replicates. Recovery and extinction observations start at each arm's reported baseline.",
             ));
         if let Err(reason) = draft.validate(capabilities) {
             panel = panel.child(
@@ -1918,6 +2271,10 @@ impl SimulationView {
                         "Requested target tick: {}. Source and target describe the plan; they are not a live progress counter.",
                         branch.target_tick,
                     )))
+                    .child(div().text_xs().child(branch.intervention_tick.map_or_else(
+                        || "No intervention requested; unchanged future only.".into(),
+                        |tick| format!("Requested intervention boundary: tick {tick}, after {} future ticks.", tick - branch.source_tick),
+                    )))
                     .child(self.lab_button(
                         "lab-branch-cancel".into(),
                         "Request study cancellation".into(),
@@ -1960,8 +2317,199 @@ impl SimulationView {
         }
     }
 
+    fn render_lab_replay(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.lab_workflows;
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.lab_panel_header("Replay / seek", cx))
+            .child(self.lab_button(
+                "lab-replay-back".into(),
+                "Back to saved checkpoints".into(),
+                LabAction::BackFromReplay,
+                true,
+                cx,
+            ))
+            .child(self.lab_button(
+                "lab-replay-live".into(),
+                "Return World to live".into(),
+                LabAction::ReturnLive,
+                true,
+                cx,
+            ))
+            .child(div().text_xs().child(
+                "Review an exact tick from the selected saved cut. Seeking reconstructs an independent historical view; it never steps or replaces the live owner.",
+            ));
+        let Some(checkpoint) = &state.replay_checkpoint else {
+            return panel.child("Select a saved checkpoint before opening replay.");
+        };
+        panel = panel
+            .child(div().text_sm().child(format!(
+                "Source checkpoint {} · saved tick {} · {} agents · {} bytes",
+                checkpoint.checkpoint_id,
+                checkpoint.tick,
+                checkpoint.agent_count,
+                checkpoint.byte_size,
+            )))
+            .child(
+                div()
+                    .text_xs()
+                    .child(format!("Saved world digest: {}", checkpoint.world_digest,)),
+            );
+        if let Some(capabilities) = &state.replay_capabilities {
+            panel = panel.child(div().text_xs().child(format!(
+                "Application session {} · observed live tick {} · maximum saved-cut-to-current verification interval {} ticks",
+                capabilities.session_id.get(),
+                capabilities.observed_tick,
+                capabilities.max_verification_ticks,
+            )));
+        } else {
+            panel = panel.child(
+                "Replay bounds have not arrived. Refresh to observe this application's current tick and verification limit.",
+            );
+        }
+        let target = div()
+            .id("lab-replay-target")
+            .debug_selector(|| "lab-replay-target".to_owned())
+            .focusable()
+            .tab_stop(true)
+            .role(Role::SpinButton)
+            .aria_label(format!("Replay target tick: {}", state.replay_tick_text))
+            .rounded_md()
+            .border_1()
+            .border_color(chrome::border())
+            .px_3()
+            .py_2()
+            .text_sm()
+            .child(format!(
+                "Target tick: {}",
+                if state.replay_tick_text.is_empty() {
+                    "(type decimal digits)"
+                } else {
+                    &state.replay_tick_text
+                },
+            ))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.lab_workflows.viewing_replay {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                let modifiers = event.keystroke.modifiers;
+                if (modifiers.control || modifiers.platform) && key.eq_ignore_ascii_case("a") {
+                    this.lab_action(LabAction::ReplayTickText(String::new()), cx);
+                } else if !modifiers.control && !modifiers.alt && !modifiers.platform {
+                    match key {
+                        "backspace" => {
+                            let mut text = this.lab_workflows.replay_tick_text.clone();
+                            text.pop();
+                            this.lab_action(LabAction::ReplayTickText(text), cx);
+                        }
+                        "delete" => {
+                            this.lab_action(LabAction::ReplayTickText(String::new()), cx);
+                        }
+                        "enter" if !event.is_held => {
+                            if this.lab_workflows.can_seek_replay()
+                                && let Some(action) = this.lab_workflows.replay_seek_action()
+                            {
+                                this.lab_action(action, cx);
+                            }
+                        }
+                        "escape" => window.blur(),
+                        _ => {
+                            let typed = event.keystroke.key_char.as_deref().unwrap_or(key);
+                            if !typed.is_empty() && typed.bytes().all(|byte| byte.is_ascii_digit())
+                            {
+                                // Read the current draft for each ordered key event; a redraw
+                                // between digits is neither necessary nor guaranteed.
+                                let mut text = this.lab_workflows.replay_tick_text.clone();
+                                text.extend(typed.chars().take(21));
+                                this.lab_action(LabAction::ReplayTickText(text), cx);
+                            }
+                        }
+                    }
+                }
+                if key != "tab" {
+                    cx.stop_propagation();
+                }
+            }));
+        panel = panel
+            .child(target)
+            .child(div().text_xs().child(
+                "Click the target or Tab to it, type the exact tick, then press Enter to seek. Backspace edits; Delete, Ctrl+A or Clear empties the field; Escape leaves the field.",
+            ));
+        let mut controls = div().flex().flex_wrap().gap_2();
+        for (id, label, delta) in [
+            ("lab-replay-minus-ten", "−10", -10_i64),
+            ("lab-replay-minus-one", "−1", -1),
+            ("lab-replay-plus-one", "+1", 1),
+            ("lab-replay-plus-ten", "+10", 10),
+        ] {
+            let enabled = state.parsed_replay_tick().is_some_and(|tick| {
+                tick.checked_add_signed(delta)
+                    .is_some_and(|next| next >= checkpoint.tick)
+            });
+            controls = controls.child(self.lab_button(
+                id.into(),
+                label.into(),
+                LabAction::ReplayStep(delta),
+                enabled,
+                cx,
+            ));
+        }
+        controls = controls.child(self.lab_button(
+            "lab-replay-clear".into(),
+            "Clear target".into(),
+            LabAction::ReplayTickText(String::new()),
+            true,
+            cx,
+        ));
+        if let Some(action) = state.replay_seek_action() {
+            controls = controls.child(self.lab_button(
+                "lab-replay-seek".into(),
+                "Seek exact tick".into(),
+                action,
+                state.can_seek_replay(),
+                cx,
+            ));
+        }
+        panel = panel.child(controls);
+        if state.parsed_replay_tick().is_none() {
+            panel = panel.child(
+                "Invalid target: enter one unsigned 64-bit decimal tick (0 through 18446744073709551615).",
+            );
+        } else if state.replay_seek_action().is_none() {
+            panel = panel.child(
+                "Seek unavailable: the target must be at or after the saved cut. A later tick also needs current replay bounds, a target no later than the observed live tick, and the entire saved-cut-to-current interval within the displayed limit.",
+            );
+        }
+        panel = panel.child(div().text_xs().child(
+            "The saved tick verifies the saved cut alone. A later target is published only after replay matches the captured-current scientific digest. This does not locate a first divergent tick or provide a per-tick oracle.",
+        ));
+        if let Some(summary) = &state.replay_summary {
+            let mut evidence = div()
+                .id("lab-replay-summary")
+                .debug_selector(|| "lab-replay-summary".to_owned())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_sm().child("Last verified review"));
+            for line in replay_summary_lines(summary) {
+                evidence = evidence.child(div().text_xs().child(line));
+            }
+            panel = panel.child(evidence);
+        }
+        panel
+    }
+
     pub(super) fn render_lab_checkpoints(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.lab_workflows;
+        if state.viewing_artifacts {
+            return self.render_lab_artifacts(cx);
+        }
+        if state.viewing_replay {
+            return self.render_lab_replay(cx);
+        }
         if state.checkpoint_view != LabCheckpointView::SavedCuts {
             return self.render_lab_checkpoint_studies(cx);
         }
@@ -1972,6 +2520,13 @@ impl SimulationView {
             .child(self.lab_button("lab-world-live".into(), "Return World to live".into(), LabAction::ReturnLive, true, cx))
             .child(self.lab_button("lab-review-checkpoint".into(), "Review selected checkpoint in World".into(), LabAction::ReviewCheckpoint, idle && state.selected_checkpoint_metadata().is_some(), cx));
         panel = panel
+            .child(self.lab_button(
+                "lab-replay-open".into(),
+                "Replay / seek from selected checkpoint".into(),
+                LabAction::OpenReplay,
+                state.selected_checkpoint_metadata().is_some(),
+                cx,
+            ))
             .child(
                 self.lab_button(
                     "lab-new-checkpoint-branch".into(),
@@ -2061,6 +2616,607 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gpui_replay_target_input_seeks_verified_frames_and_keeps_live_intent_authoritative() {
+        use scriptbots_runtime::{
+            HostCore, HostCoreOptions, HostSessionId,
+            lab_workflows::{
+                LabReplayCapabilities, LabReplayReview, LabReplaySummary, LabReplayVerification,
+            },
+        };
+
+        let world_at = |tick: u64| {
+            let mut world = WorldState::new(ScriptBotsConfig {
+                rng_seed: Some(17),
+                world_width: 80,
+                world_height: 80,
+                food_cell_size: 40,
+                population_minimum: 0,
+                population_spawn_interval: 0,
+                persistence_interval: 0,
+                closed: true,
+                ..ScriptBotsConfig::default()
+            })
+            .unwrap();
+            for _ in 0..tick {
+                world.step().unwrap();
+            }
+            world
+        };
+        let saved_world = world_at(0);
+        let saved_digest = saved_world.world_digest_v1().unwrap().overall;
+        let projection = |world| {
+            HostCore::new(
+                HostSessionId::new(1),
+                world,
+                HostCoreOptions {
+                    capture_agent_visuals: true,
+                    ..HostCoreOptions::default()
+                },
+            )
+            .unwrap()
+            .latest_snapshot()
+        };
+        let saved = projection(saved_world);
+        let target = projection(world_at(12));
+        let failed_target = projection(world_at(13));
+        let expected_target = Arc::clone(&target);
+        let host = TestHost::new(world_at(20));
+        let source = host.snapshot().session_id;
+        let before = host.port.scientific_digest_v1().unwrap();
+        let captured_digest = before.overall.clone();
+        let checkpoint = LabCheckpoint {
+            checkpoint_id: "gpui-replay-source".into(),
+            tick: 0,
+            agent_count: saved.world.agents.len(),
+            byte_size: 64,
+            world_digest: saved_digest,
+        };
+        let selected = checkpoint.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let (started, observed) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let released = Mutex::new(released);
+        let mut session = GuiSession::new(
+            host.port.clone(),
+            AnalyticsSnapshotProvider::empty(),
+            Arc::new(|_| panic!("historical replay must not command the live owner")),
+        );
+        // Explicit application-service double with actual host publications:
+        // this proves native controls/projections, not application replay or GPU pixels.
+        session.lab_submit = Some(Arc::new(move |request| {
+            Ok(match request {
+                LabWorkflowRequest::ListCheckpoints { .. } => {
+                    LabWorkflowResponse::Checkpoints(LabCheckpointPage {
+                        items: vec![selected.clone()],
+                        total: 1,
+                        offset: 0,
+                        next_cursor: None,
+                        retained_bytes: 64,
+                        max_bytes: 1_024,
+                    })
+                }
+                LabWorkflowRequest::ReplayCapabilities => {
+                    LabWorkflowResponse::ReplayCapabilities(LabReplayCapabilities {
+                        session_id: source,
+                        observed_tick: 20,
+                        max_verification_ticks: 32,
+                    })
+                }
+                request @ LabWorkflowRequest::ReviewReplay { .. } => {
+                    let count = {
+                        let mut requests = recorded.lock().unwrap();
+                        requests.push(request.clone());
+                        requests.len()
+                    };
+                    if count == 3 {
+                        return Err(
+                            "Captured-current scientific digest differs; earliest divergent tick is unknown."
+                                .into(),
+                        );
+                    }
+                    if count >= 4 {
+                        started.send(()).unwrap();
+                        released
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                    let LabWorkflowRequest::ReviewReplay {
+                        session_id,
+                        checkpoint,
+                        target_tick,
+                    } = request
+                    else {
+                        unreachable!("matched replay request")
+                    };
+                    let snapshot = match target_tick {
+                        0 => Arc::clone(&saved),
+                        12 => Arc::clone(&target),
+                        13 => Arc::clone(&failed_target),
+                        other => panic!("unexpected replay target {other}"),
+                    };
+                    LabWorkflowResponse::ReplayFrame(LabReplayReview {
+                        summary: LabReplaySummary {
+                            session_id,
+                            checkpoint,
+                            target_tick,
+                            verification: if target_tick == 0 {
+                                LabReplayVerification::SavedCut
+                            } else {
+                                LabReplayVerification::CapturedInterval {
+                                    verified_through_tick: 20,
+                                    captured_current_digest: captured_digest.clone(),
+                                }
+                            },
+                        },
+                        snapshot,
+                    })
+                }
+                other => panic!("unexpected GPUI replay request: {other:?}"),
+            })
+        }));
+        let context = gpui::TestAppContext::single();
+        let windows = context
+            .update(|app| Arc::new(session).install(app))
+            .unwrap();
+        let world = context.update(|app| windows.canvas.root(app)).unwrap();
+        let hud = context.update(|app| windows.hud.root(app)).unwrap();
+        let mut lab = gpui::VisualTestContext::from_window(windows.hud.into(), &context);
+        lab.simulate_resize(size(px(1_100.0), px(1_900.0)));
+        let draw = |lab: &mut gpui::VisualTestContext| {
+            lab.update(|window, app| {
+                window.refresh();
+                window.draw(app).clear();
+            })
+        };
+        let click = |lab: &mut gpui::VisualTestContext, selector: &'static str| {
+            draw(lab);
+            let bounds = lab.debug_bounds(selector).expect("visible replay control");
+            lab.simulate_click(bounds.center(), gpui::Modifiers::default());
+        };
+        let wait = |lab: &mut gpui::VisualTestContext, ready: &dyn Fn(&LabWorkflows) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                draw(lab);
+                if context.update(|app| ready(&hud.read(app).lab_workflows)) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "GPUI replay response deadline");
+                std::thread::yield_now();
+            }
+        };
+        click(&mut lab, "dashboard-tab-checkpoints");
+        wait(&mut lab, &|model| {
+            model.checkpoints.is_some() && !model.is_busy()
+        });
+        click(&mut lab, "lab-checkpoint-0");
+        click(&mut lab, "lab-replay-open");
+        wait(&mut lab, &|model| {
+            model.replay_capabilities.is_some() && !model.is_busy()
+        });
+        click(&mut lab, "lab-replay-seek");
+        wait(&mut lab, &|model| {
+            !model.is_busy()
+                && model.replay_summary.as_ref().is_some_and(|summary| {
+                    matches!(summary.verification, LabReplayVerification::SavedCut)
+                })
+        });
+        context.update(|app| {
+            assert!(hud.read(app).lab_workflows.viewing_replay);
+            let shown = world.read(app).playback.reconstructed.as_ref().unwrap();
+            assert_eq!(shown.tick, 0);
+            assert_eq!(
+                shown.checkpoint_review,
+                Some((checkpoint.checkpoint_id.clone(), 0))
+            );
+        });
+
+        click(&mut lab, "lab-replay-target");
+        let full_width_keys = u64::MAX
+            .to_string()
+            .chars()
+            .map(|digit| digit.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        lab.simulate_keystrokes(&format!("ctrl-a {full_width_keys}"));
+        context.update(|app| {
+            let model = &hud.read(app).lab_workflows;
+            assert_eq!(model.parsed_replay_tick(), Some(u64::MAX));
+            assert!(
+                !model.can_seek_replay(),
+                "future targets remain unavailable"
+            );
+        });
+        lab.simulate_keystrokes("0");
+        context.update(|app| {
+            let model = &hud.read(app).lab_workflows;
+            assert!(model.parsed_replay_tick().is_none());
+            assert!(
+                !model.can_seek_replay(),
+                "overflow cannot become a truncated valid tick"
+            );
+        });
+        lab.simulate_keystrokes("ctrl-a 1 2");
+        context.update(|app| {
+            assert_eq!(hud.read(app).lab_workflows.replay_tick_text, "12");
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                1,
+                "editing never auto-seeks"
+            );
+        });
+        lab.simulate_keystrokes("enter");
+        wait(&mut lab, &|model| {
+            !model.is_busy()
+                && model
+                    .replay_summary
+                    .as_ref()
+                    .is_some_and(|summary| summary.target_tick == 12)
+        });
+        draw(&mut lab);
+        assert!(lab.debug_bounds("lab-replay-summary").is_some());
+        assert!(lab.debug_bounds("lab-replay-target").is_some());
+        let palette = context.update(|app| world.read(app).accessibility_snapshot().palette);
+        let expected = RenderFrame::from_snapshot(&expected_target, palette).unwrap();
+        context.update(|app| {
+            let model = &hud.read(app).lab_workflows;
+            assert!(model.viewing_replay);
+            assert!(
+                replay_summary_lines(model.replay_summary.as_ref().unwrap())
+                    .iter()
+                    .any(|line| line.contains("captured current tick 20"))
+            );
+            world.update(app, |view, _| {
+                let live = view.snapshot();
+                let shown = view.playback.snapshot_for_render(live);
+                assert_eq!(shown.tick, 12);
+                assert_eq!(shown.render_frame, Some(expected.clone()));
+                assert_eq!(
+                    shown.checkpoint_review,
+                    Some((checkpoint.checkpoint_id.clone(), 0))
+                );
+                assert!(view.playback.displaying_history);
+            });
+        });
+
+        click(&mut lab, "lab-replay-plus-one");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        click(&mut lab, "lab-replay-seek");
+        wait(&mut lab, &|model| {
+            !model.is_busy()
+                && model
+                    .notice
+                    .as_ref()
+                    .is_some_and(|notice| notice.contains("earliest divergent tick is unknown"))
+        });
+        context.update(|app| {
+            assert_eq!(
+                world
+                    .read(app)
+                    .playback
+                    .reconstructed
+                    .as_ref()
+                    .unwrap()
+                    .tick,
+                12
+            );
+            assert_eq!(
+                hud.read(app)
+                    .lab_workflows
+                    .replay_summary
+                    .as_ref()
+                    .unwrap()
+                    .target_tick,
+                12
+            );
+        });
+
+        click(&mut lab, "lab-replay-seek");
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        click(&mut lab, "lab-replay-live");
+        context.update(|app| {
+            assert_eq!(world.read(app).playback.mode(), PlaybackMode::Live);
+            assert!(hud.read(app).lab_workflows.is_busy());
+            assert!(hud.read(app).lab_workflows.viewing_replay);
+        });
+        release.send(()).unwrap();
+        wait(&mut lab, &|model| !model.is_busy());
+        context.update(|app| {
+            assert_eq!(world.read(app).playback.mode(), PlaybackMode::Live);
+            assert!(world.read(app).playback.reconstructed.is_none());
+        });
+
+        click(&mut lab, "lab-replay-seek");
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        click(&mut lab, "lab-replay-plus-one");
+        release.send(()).unwrap();
+        wait(&mut lab, &|model| !model.is_busy());
+        context.update(|app| {
+            assert_eq!(hud.read(app).lab_workflows.replay_tick_text, "14");
+            assert_eq!(world.read(app).playback.mode(), PlaybackMode::Live);
+            assert!(world.read(app).playback.reconstructed.is_none());
+        });
+        assert_eq!(requests.lock().unwrap().len(), 5);
+        assert!(matches!(
+            &requests.lock().unwrap()[1],
+            LabWorkflowRequest::ReviewReplay { session_id, checkpoint: observed, target_tick: 12 }
+                if *session_id == source && observed == &checkpoint
+        ));
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
+        assert_eq!(host.snapshot().world.tick, 20);
+    }
+
+    #[test]
+    fn gpui_artifact_controls_review_frozen_metadata_and_report_export_outcomes() {
+        use scriptbots_runtime::lab_workflows::{
+            LabArtifact, LabArtifactExportReceipt, LabArtifactPage,
+        };
+
+        let host = TestHost::new(
+            WorldState::new(ScriptBotsConfig {
+                rng_seed: Some(42),
+                world_width: 120,
+                world_height: 120,
+                food_cell_size: 20,
+                population_minimum: 0,
+                persistence_interval: 0,
+                closed: true,
+                ..ScriptBotsConfig::default()
+            })
+            .unwrap(),
+        );
+        let source = host.snapshot().session_id;
+        let before = host.port.scientific_digest_v1().unwrap();
+        let artifact = LabArtifact {
+            artifact_id: "saved-report".into(),
+            filename: "report.json".into(),
+            content_type: "application/json".into(),
+            byte_size: 3,
+            checksum_blake3: "a".repeat(64),
+            checksum_sha256: "b".repeat(64),
+            created_at_utc: "2026-11-23T00:00:00Z".into(),
+            relative_path: "run-42/report.json".into(),
+        };
+        let directory = std::env::temp_dir()
+            .join("scriptbots-gpui-artifact-ui-test")
+            .to_string_lossy()
+            .into_owned();
+        let page = LabArtifactPage {
+            items: vec![artifact.clone()],
+            total: 1,
+            offset: 0,
+            next_cursor: None,
+            export_directory: directory.clone(),
+        };
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let mut session = GuiSession::new(
+            host.port.clone(),
+            AnalyticsSnapshotProvider::empty(),
+            Arc::new(|_| panic!("artifact export must not command the live owner")),
+        );
+        // Explicit application-service double: these are real GPUI controls and
+        // the shared worker, not a filesystem, native-window or GPU proof.
+        session.lab_submit = Some(Arc::new(move |request| {
+            Ok(match request {
+                LabWorkflowRequest::ListExperiments { .. } => {
+                    LabWorkflowResponse::Experiments(LabExperimentPage {
+                        items: Vec::new(),
+                        total: 0,
+                        offset: 0,
+                        next_cursor: None,
+                        reserved_run_slots: 0,
+                        max_run_slots: 1,
+                    })
+                }
+                LabWorkflowRequest::ListCheckpoints { .. } => {
+                    LabWorkflowResponse::Checkpoints(LabCheckpointPage {
+                        items: Vec::new(),
+                        total: 0,
+                        offset: 0,
+                        next_cursor: None,
+                        retained_bytes: 0,
+                        max_bytes: 10_000,
+                    })
+                }
+                LabWorkflowRequest::ListArtifacts { cursor } => {
+                    assert!(cursor.is_none());
+                    LabWorkflowResponse::Artifacts(page.clone())
+                }
+                request @ LabWorkflowRequest::ExportArtifact { .. } => {
+                    let count = {
+                        let mut requests = recorded.lock().unwrap();
+                        requests.push(request.clone());
+                        requests.len()
+                    };
+                    if count == 2 {
+                        return Err("destination readback verification failed".into());
+                    }
+                    let LabWorkflowRequest::ExportArtifact {
+                        request_id,
+                        session_id,
+                        artifact,
+                        export_directory,
+                    } = request
+                    else {
+                        unreachable!("matched export request")
+                    };
+                    assert_eq!(session_id, source);
+                    let capsule = std::path::Path::new(&export_directory).join(&request_id);
+                    LabWorkflowResponse::ArtifactExported(LabArtifactExportReceipt {
+                        output_path: capsule
+                            .join(&artifact.filename)
+                            .to_string_lossy()
+                            .into_owned(),
+                        manifest_path: capsule
+                            .join("export-manifest.json")
+                            .to_string_lossy()
+                            .into_owned(),
+                        request_id,
+                        session_id,
+                        artifact,
+                        export_directory,
+                    })
+                }
+                other => panic!("unexpected artifact UI request: {other:?}"),
+            })
+        }));
+        let context = gpui::TestAppContext::single();
+        let windows = context
+            .update(|app| Arc::new(session).install(app))
+            .unwrap();
+        let hud = context.update(|app| windows.hud.root(app)).unwrap();
+        let mut lab = gpui::VisualTestContext::from_window(windows.hud.into(), &context);
+        lab.simulate_resize(size(px(1_100.0), px(1_800.0)));
+        let draw = |lab: &mut gpui::VisualTestContext| {
+            lab.update(|window, app| {
+                window.refresh();
+                window.draw(app).clear();
+            })
+        };
+        let click = |lab: &mut gpui::VisualTestContext, selector: &'static str| {
+            draw(lab);
+            let bounds = lab
+                .debug_bounds(selector)
+                .expect("visible artifact control");
+            lab.simulate_click(bounds.center(), gpui::Modifiers::default());
+        };
+        let wait = |lab: &mut gpui::VisualTestContext, ready: &dyn Fn(&LabWorkflows) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                draw(lab);
+                if context.update(|app| ready(&hud.read(app).lab_workflows)) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "artifact UI response deadline");
+                std::thread::yield_now();
+            }
+        };
+        click(&mut lab, "dashboard-tab-experiments");
+        wait(&mut lab, &|model| {
+            model.experiments.is_some() && !model.is_busy()
+        });
+        click(&mut lab, "lab-artifacts-open");
+        wait(&mut lab, &|model| {
+            model.artifacts.is_some() && !model.is_busy()
+        });
+        draw(&mut lab);
+        assert!(lab.debug_bounds("lab-artifact-export").is_none());
+        click(&mut lab, "lab-artifact-0");
+        draw(&mut lab);
+        assert!(lab.debug_bounds("lab-artifact-metadata").is_some());
+        assert!(lab.debug_bounds("lab-artifact-export").is_some());
+        let stale_action = context.update(|app| {
+            hud.read(app)
+                .lab_workflows
+                .export_artifact_action()
+                .unwrap()
+        });
+        assert_eq!(
+            stale_action,
+            LabAction::ExportArtifact {
+                session_id: source,
+                artifact: artifact.clone(),
+                export_directory: directory.clone(),
+            },
+        );
+        // A control captured before the displayed descriptor changes must not
+        // write either the old artifact or its replacement.
+        context.update(|app| {
+            hud.update(app, |view, cx| {
+                view.lab_workflows.artifacts.as_mut().unwrap().items[0].checksum_sha256 =
+                    "c".repeat(64);
+                view.lab_action(stale_action.clone(), cx);
+                assert!(!view.lab_workflows.is_busy());
+                assert!(view.lab_workflows.latest_artifact_export.is_none());
+            })
+        });
+        assert!(requests.lock().unwrap().is_empty());
+        click(&mut lab, "lab-refresh");
+        wait(&mut lab, &|model| {
+            !model.is_busy()
+                && model
+                    .artifacts
+                    .as_ref()
+                    .is_some_and(|page| page.items[0].checksum_sha256 == artifact.checksum_sha256)
+        });
+        click(&mut lab, "lab-artifact-0");
+        click(&mut lab, "lab-artifact-export");
+        wait(&mut lab, &|model| {
+            !model.is_busy()
+                && model.latest_artifact_export.as_ref().is_some_and(|export| {
+                    matches!(&export.state, LabArtifactExportState::Exported(_))
+                })
+        });
+        draw(&mut lab);
+        assert!(lab.debug_bounds("lab-artifact-export-status").is_some());
+        context.update(|app| {
+            let model = &hud.read(app).lab_workflows;
+            let LabArtifactExportState::Exported(receipt) =
+                &model.latest_artifact_export.as_ref().unwrap().state
+            else {
+                panic!("matching service receipt is required");
+            };
+            assert_eq!(receipt.artifact, artifact);
+            assert_eq!(receipt.export_directory, directory);
+            let lines = artifact_export_lines(model.latest_artifact_export.as_ref().unwrap());
+            assert!(lines.iter().any(|line| line.contains(&receipt.output_path)));
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(&receipt.manifest_path))
+            );
+        });
+        click(&mut lab, "lab-artifacts-back");
+        draw(&mut lab);
+        assert!(lab.debug_bounds("lab-artifacts-open").is_some());
+        click(&mut lab, "dashboard-tab-checkpoints");
+        wait(&mut lab, &|model| {
+            model.checkpoints.is_some() && !model.is_busy()
+        });
+        click(&mut lab, "lab-artifacts-open");
+        wait(&mut lab, &|model| {
+            model.artifacts.is_some() && !model.is_busy()
+        });
+        click(&mut lab, "lab-artifact-0");
+        click(&mut lab, "lab-artifact-export");
+        wait(&mut lab, &|model| {
+            !model.is_busy()
+                && model.latest_artifact_export.as_ref().is_some_and(|export| {
+                    matches!(&export.state, LabArtifactExportState::Failed { .. })
+                })
+        });
+        draw(&mut lab);
+        assert!(lab.debug_bounds("lab-artifact-export-status").is_some());
+        context.update(|app| {
+            let model = &hud.read(app).lab_workflows;
+            let export = model.latest_artifact_export.as_ref().unwrap();
+            assert!(
+                artifact_export_lines(export)
+                    .iter()
+                    .any(|line| { line.contains("destination readback verification failed") })
+            );
+        });
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let first_id = match &requests[0] {
+            LabWorkflowRequest::ExportArtifact { request_id, .. } => request_id,
+            other => panic!("unexpected recorded request: {other:?}"),
+        };
+        let second_id = match &requests[1] {
+            LabWorkflowRequest::ExportArtifact { request_id, .. } => request_id,
+            other => panic!("unexpected recorded request: {other:?}"),
+        };
+        assert_ne!(
+            first_id, second_id,
+            "new explicit exports use distinct destinations"
+        );
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
+    }
+
+    #[test]
     fn gpui_guide_observes_shared_owner_receipts_and_refuses_stale_actions() {
         use scriptbots_runtime::{HostCommand, lab_guide::LabGuideStep};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2102,7 +3258,9 @@ mod tests {
             config_count.fetch_add(1, Ordering::SeqCst);
             let id = scriptbots_runtime::CommandId::from_client_sequence(
                 1,
-                config_host.next_command.fetch_add(1, AtomicOrdering::Relaxed),
+                config_host
+                    .next_command
+                    .fetch_add(1, AtomicOrdering::Relaxed),
             );
             config_host
                 .port
@@ -2262,7 +3420,10 @@ mod tests {
         click(&mut lab, "lab-guide-perform");
         context.update(|app| {
             let guide = hud.read(app).lab_guide.lock().unwrap();
-            assert!(!guide.ready(), "missing checkpoint services cannot report a save");
+            assert!(
+                !guide.ready(),
+                "missing checkpoint services cannot report a save"
+            );
         });
 
         // A cached request from before Checkpoint cannot become fresh merely
@@ -2347,6 +3508,7 @@ mod tests {
             status: "completed".into(),
             source_tick: checkpoint.tick,
             target_tick: target,
+            intervention_tick: draft.intervention_tick(),
             world_digest: checkpoint.world_digest.clone(),
             artifact_id: Some("native-study-report-1".into()),
             error_reason: None,
@@ -2365,6 +3527,7 @@ mod tests {
             command_applied_tick: None,
             minimum_population: checkpoint.agent_count,
             extinction_tick: (checkpoint.agent_count == 0).then_some(checkpoint.tick),
+            baseline_tick: checkpoint.tick,
             baseline_population: checkpoint.agent_count,
             recovery_ratio: (checkpoint.agent_count > 0).then_some(1.0),
             first_divergence: None,
@@ -2385,13 +3548,16 @@ mod tests {
                 LabBranchOutcome {
                     total_food: 6.0,
                     final_digest: "2222222222222222".into(),
-                    command_applied_tick: Some(checkpoint.tick),
+                    command_applied_tick: draft.intervention_tick(),
+                    baseline_tick: draft.intervention_tick().unwrap(),
+                    extinction_tick: (checkpoint.agent_count == 0)
+                        .then_some(draft.intervention_tick().unwrap()),
                     first_divergence: Some(LabBranchDivergence {
-                        tick: checkpoint.tick + 1,
+                        tick: draft.intervention_tick().unwrap() + 1,
                         stage: "food".into(),
                         control_digest: "3333333333333333".into(),
                         branch_digest: "4444444444444444".into(),
-                        command_applied_tick: checkpoint.tick,
+                        command_applied_tick: draft.intervention_tick().unwrap(),
                         details: "Fixture's first differing food lane.".into(),
                     }),
                     ..control.clone()
@@ -2559,6 +3725,7 @@ mod tests {
         click(&mut lab, "lab-branch-treatment-food-bloom");
         click(&mut lab, "lab-branch-ticks-10");
         click(&mut lab, "lab-branch-ticks-next");
+        click(&mut lab, "lab-branch-delay-10");
         draw(&mut lab);
         assert!(lab.debug_bounds("lab-branch-preview").is_some());
         context.update(|app| {
@@ -2566,6 +3733,7 @@ mod tests {
             assert_eq!(draft.checkpoint, expected_checkpoint);
             assert_eq!(draft.ticks, 11);
             assert_eq!(draft.treatment, LabBranchTreatment::FoodBloom);
+            assert_eq!(draft.intervention_delay_ticks, 10);
         });
         click(&mut lab, "lab-branch-create");
         wait(&mut lab, &|state| {
@@ -2579,11 +3747,13 @@ mod tests {
         });
         click(&mut lab, "lab-branch-treatment-drought");
         click(&mut lab, "lab-branch-ticks-1000");
+        click(&mut lab, "lab-branch-delay-0");
         context.update(|app| {
             let state = &hud.read(app).lab_workflows;
             let draft = state.branch_draft.as_ref().unwrap();
             assert_eq!(draft.ticks, 11);
             assert_eq!(draft.treatment, LabBranchTreatment::FoodBloom);
+            assert_eq!(draft.intervention_delay_ticks, 10);
         });
         click(&mut lab, "lab-branch-create");
         wait(&mut lab, &|state| {
@@ -2606,6 +3776,11 @@ mod tests {
             assert_eq!(report.source_tick, expected_checkpoint.tick);
             assert_eq!(report.target_tick, expected_checkpoint.tick + 11);
             let treatment = report.treatment.as_ref().unwrap();
+            assert_eq!(
+                treatment.command_applied_tick,
+                Some(expected_checkpoint.tick + 10)
+            );
+            assert_eq!(treatment.baseline_tick, expected_checkpoint.tick + 10);
             assert_eq!(treatment.total_food - report.control.total_food, 2.0);
             assert_eq!(treatment.first_divergence.as_ref().unwrap().stage, "food");
         });
@@ -2632,6 +3807,7 @@ mod tests {
             "retry must preserve every request input"
         );
         assert_eq!(recorded[0].2.checkpoint, expected_checkpoint);
+        assert_eq!(recorded[0].2.intervention_delay_ticks, 10);
         assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
         assert_eq!(host.snapshot().world.tick, live_tick);
     }

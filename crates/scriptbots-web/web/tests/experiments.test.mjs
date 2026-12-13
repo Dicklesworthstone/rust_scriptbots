@@ -94,11 +94,11 @@ function comparison(observed) {
   };
 }
 
-async function harness(page = catalog()) {
-  const calls = { list: [], create: [], status: [], cancel: [], resume: [], retryFailed: [], compare: [], artifacts: [], download: [] };
+async function harness(page = catalog(), { tabStorage, sessionId = SESSION, source = SOURCE } = {}) {
+  const calls = { list: [], create: [], status: [], cancel: [], resume: [], retryFailed: [], compare: [], compareFamily: [], artifacts: [], download: [] };
   let clock = 0, sequence = 0;
   const services = {};
-  for (const kind of ["create", "status", "cancel", "resume", "retryFailed", "compare", "artifacts", "download"]) {
+  for (const kind of ["create", "status", "cancel", "resume", "retryFailed", "compare", "compareFamily", "artifacts", "download"]) {
     services[kind] = (request, signal) => new Promise((resolve, reject) => {
       calls[kind].push({ request, signal, resolve, reject });
     });
@@ -108,9 +108,9 @@ async function harness(page = catalog()) {
     return clone(page);
   };
   const controller = new ExperimentController({
-    ...services, id: () => "request-" + (++sequence), now: () => clock,
+    ...services, id: () => "request-" + (++sequence), now: () => clock, tabStorage,
   });
-  controller.observe({ identity: { sessionId: SESSION } }, SOURCE);
+  controller.observe({ identity: { sessionId } }, source);
   controller.setEnabled(true);
   await flush();
   return { controller, calls, advance: (milliseconds) => { clock += milliseconds; } };
@@ -124,6 +124,512 @@ async function launch(h, observed = status(), input = request()) {
 }
 
 const pair = { baselineVariant: "control", challengerVariant: "treatment", metric: "alive_agents" };
+
+function threeArmStatus() {
+  const value = status({ state: "completed" });
+  value.runs.push(...value.runs.filter((run) => run.variant_id === "treatment").map((run) => ({
+    ...clone(run), run_id: value.experiment_id + "-third-seed" + run.seed,
+    variant_id: "third", brain_family: "assembly.experimental",
+  })));
+  value.total_runs = value.completed_runs = value.runs.length;
+  return value;
+}
+
+function threeArmRequest() {
+  const value = request();
+  value.variants.push({ variant_id: "third", brain_family: "assembly" });
+  return value;
+}
+
+function familyComparison(observed, spec) {
+  return { schema_version: 1, experiment_id: observed.experiment_id,
+    baseline_variant: spec.baseline_variant, challenger_variants: [...spec.challenger_variants], metrics: [...spec.metrics],
+    endpoint_tick: 20, matched_seeds: [...request().seeds], plan_digest: observed.plan_digest, status_generation: observed.generation,
+    params: { alpha: 0.05, correction: "benjamini_hochberg", alternative: "two_sided", bootstrap_iterations: 2000,
+      permutation_iterations: 4000, resampling_seed: 29779, recommended_pairs: 10 },
+    inference: { p_value_procedure: "paired_sign_flip_exact", sign_assignments_evaluated: 4,
+      confidence_interval_procedure: "percentile_bootstrap" },
+    comparisons: spec.challenger_variants.flatMap((variant, index) => spec.metrics.map((metric) => ({
+      ...comparison(observed), baseline_variant: spec.baseline_variant, challenger_variant: variant,
+      metric, mean_difference: -2 + index,
+    }))),
+  };
+}
+
+function tabFixture() {
+  const data = new Map();
+  return { data, tabStorage: () => ({
+    get length() { return data.size; },
+    key: (index) => [...data.keys()][index] ?? null,
+    getItem: (key) => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value),
+    removeItem: (key) => data.delete(key),
+  }) };
+}
+
+test("a reload recovers the exact original request before a lost admission response", async () => {
+  const tab = tabFixture();
+  const before = await harness(catalog(), tab);
+  const form = request();
+  form.experiment_id = null; // Only the admitting server can determine the actual ID.
+  form.variants[1].interventions = [{ tick: 8, set: { food_growth_rate: 0.003 } }];
+  const submitting = before.controller.launch(form);
+  const first = before.calls.create[0];
+  assert.equal(tab.data.size, 1, "reference exists when the first POST is in flight");
+  form.seeds[0] = "4";
+  form.variants[1].interventions[0].set.food_growth_rate = 0.5;
+  first.reject(new Error("disconnected after the request was delivered"));
+  await submitting;
+
+  const reloaded = await harness(catalog(), tab);
+  assert.equal(reloaded.calls.create.length, 0);
+  assert.equal(reloaded.controller.selected, null, "a saved request cannot assert admission");
+  assert.equal(reloaded.controller.canLaunch, false);
+  assert.equal(reloaded.controller.canRetry, true);
+  const retry = reloaded.controller.retryLaunch();
+  const second = reloaded.calls.create[0];
+  assert.deepEqual(second.request, first.request, "body, full-width seeds, treatment and original key survive");
+  second.reject(new RemoteOwnerHttpError(409, "prior admission outcome unknown"));
+  assert.equal(await retry, null);
+  assert.equal(tab.data.size, 1, "a later refusal cannot settle the original admission");
+  const observed = reloaded.controller.retryLaunch();
+  reloaded.calls.create[1].resolve(status({ id: "owner-generated" }));
+  assert.ok(await observed);
+  assert.equal(reloaded.controller.selected.experiment_id, "owner-generated");
+  assert.equal(tab.data.size, 0, "verified admission retires the saved request");
+  const after = await harness(catalog(), tab);
+  assert.equal(after.controller.canRetry, false);
+  assert.equal(after.controller.canLaunch, true);
+});
+
+test("recovery is bound to both endpoint and owner session, including same-page reconnection", async () => {
+  const tab = tabFixture();
+  const h = await harness(catalog(), tab);
+  const pending = h.controller.launch(request());
+  const original = h.calls.create[0];
+  h.controller.reset("Endpoint changed");
+  original.resolve(status());
+  assert.equal(await pending, null);
+  const saved = [...tab.data.values()][0];
+  for (const [source, sessionId] of [[SOURCE, "42"], ["wss://another.example/ws", SESSION]]) {
+    const foreign = await harness(catalog(), { ...tab, source, sessionId });
+    assert.equal(foreign.controller.canRetry, false);
+    assert.equal(foreign.controller.creation, null);
+    assert.equal(await foreign.controller.retryLaunch(), null);
+    assert.equal(foreign.calls.create.length, 0);
+  }
+  h.controller.observe({ identity: { sessionId: SESSION } }, SOURCE);
+  h.controller.setEnabled(true);
+  await flush();
+  assert.equal(h.controller.canRetry, true);
+  assert.equal(h.controller.creation.prepared.body, original.request.body);
+  assert.deepEqual([...tab.data.values()], [saved]);
+  h.controller.forgetLaunch();
+  assert.equal(tab.data.size, 0);
+  assert.equal(h.calls.create.length, 1);
+  assert.equal(h.calls.cancel.length, 0);
+});
+
+test("malformed, swapped and oversized saved admissions refuse new work until explicitly forgotten", async () => {
+  const tab = tabFixture();
+  const original = await harness(catalog(), tab);
+  const submitting = original.controller.launch(request());
+  original.calls.create[0].reject(new Error("response lost"));
+  await submitting;
+  const [slot, valid] = [...tab.data][0];
+  for (const damaged of ["{", valid.replace(SOURCE, "wss://wrong.example/ws"),
+    valid.replace('"request-1"', '"request-1","extra":true'), "x".repeat(70000)]) {
+    tab.data.set(slot, damaged);
+    const h = await harness(catalog(), tab);
+    assert.equal(h.controller.canRetry, false);
+    assert.equal(h.controller.canLaunch, false);
+    assert.equal(h.controller.canForget, true);
+    assert.match(h.controller.recoveryWarning, /invalid or conflicts/);
+    assert.equal(await h.controller.launch(request()), null);
+    assert.equal(tab.data.get(slot), damaged);
+    h.controller.forgetLaunch();
+    assert.equal(tab.data.size, 0);
+    assert.equal(h.controller.canLaunch, true);
+    assert.equal(h.calls.create.length, 0);
+  }
+});
+
+test("a later controller cannot overwrite a new original that appeared after its last observation", async () => {
+  const tab = tabFixture();
+  const first = await harness(catalog(), tab);
+  const stale = await harness(catalog(), tab);
+  const pending = first.controller.launch(request());
+  const original = first.calls.create[0];
+  const saved = [...tab.data.values()][0];
+  assert.equal(await stale.controller.launch({ ...request(), description: "Different study" }), null);
+  assert.equal(stale.calls.create.length, 0);
+  assert.equal(stale.controller.creation.prepared.body, original.request.body);
+  assert.deepEqual([...tab.data.values()], [saved]);
+  original.reject(new RemoteOwnerHttpError(400, "definitively refused before admission"));
+  await pending;
+  assert.equal(tab.data.size, 0, "first definite refusal retires the reference");
+});
+
+test("private endpoints retain same-page retries without persisting private URLs", async () => {
+  const tab = tabFixture();
+  for (const options of [{ ...tab, source: SOURCE + "?access=private" },
+    { ...tab, source: SOURCE + "#private" }]) {
+    const h = await harness(catalog(), options);
+    const pending = h.controller.launch(request());
+    const original = h.calls.create[0];
+    assert.match(h.controller.recoveryWarning, /memory only|storage is unavailable/);
+    h.controller.reset("Reconnecting");
+    original.reject(new Error("lost"));
+    await pending;
+    h.controller.observe({ identity: { sessionId: SESSION } }, options.source);
+    h.controller.setEnabled(true);
+    await flush();
+    assert.equal(h.controller.canRetry, true);
+    assert.equal(h.controller.creation.prepared.body, original.request.body);
+    assert.equal(tab.data.size, 0);
+    h.controller.forgetLaunch();
+    assert.equal(h.controller.canLaunch, true, "an explicit local forget still works with restricted storage");
+    assert.equal(h.calls.cancel.length, 0);
+  }
+});
+
+test("an unreadable saved original blocks replacement after reload while its known request remains retryable", async () => {
+  const tab = tabFixture();
+  let readable = true;
+  const tabStorage = () => ({ ...tab.tabStorage(), getItem: (key) => {
+    if (!readable) throw new Error("read access denied");
+    return tab.data.get(key) ?? null;
+  } });
+  const h = await harness(catalog(), { tabStorage });
+  const pending = h.controller.launch(request());
+  const original = h.calls.create[0];
+  original.reject(new Error("receipt lost"));
+  await pending;
+  const saved = [...tab.data];
+  readable = false;
+  const reloaded = await harness(catalog(), { tabStorage });
+  assert.equal(reloaded.controller.canLaunch, false, "unknown saved work cannot be replaced by a new key");
+  assert.equal(await reloaded.controller.launch({ ...request(), description: "replacement" }), null);
+  assert.equal(reloaded.calls.create.length, 0);
+  assert.match(reloaded.controller.recoveryWarning, /storage.*unavailable/i);
+  const retry = h.controller.retryLaunch();
+  assert.deepEqual(h.calls.create[1].request, original.request, "the known exact original can still be retried");
+  h.calls.create[1].reject(new Error("still unconfirmed"));
+  await retry;
+  assert.deepEqual([...tab.data], saved, "read failure never overwrites the hidden original");
+  readable = true;
+  assert.equal(reloaded.controller.refreshRecovery(), true);
+  assert.equal(reloaded.controller.canRetry, true);
+  assert.equal(reloaded.controller.creation.prepared.body, original.request.body);
+  assert.equal(reloaded.calls.create.length, 0, "refresh restores a reference without submitting it");
+});
+
+test("saved owner references enforce the sixteen-owner bound across page reloads", async () => {
+  const tab = tabFixture();
+  for (let owner = 1; owner <= 16; owner += 1) {
+    const h = await harness(catalog(), { ...tab, sessionId: String(owner) });
+    const pending = h.controller.launch(request());
+    assert.equal(h.calls.create.length, 1);
+    h.calls.create[0].reject(new Error("lost response"));
+    await pending;
+  }
+  const saved = [...tab.data];
+  const extra = await harness(catalog(), { ...tab, sessionId: "17" });
+  assert.equal(extra.controller.canLaunch, false);
+  assert.equal(await extra.controller.launch(request()), null);
+  assert.equal(extra.calls.create.length, 0);
+  assert.deepEqual([...tab.data], saved);
+  const existing = await harness(catalog(), { ...tab, sessionId: "1" });
+  assert.equal(existing.controller.canRetry, true, "an existing original still has a resolution path at capacity");
+  const privateSource = await harness(catalog(), { ...tab, source: SOURCE + "?private", sessionId: "17" });
+  assert.equal(privateSource.controller.canLaunch, false, "memory-only sources share the saved-owner bound");
+});
+
+test("inventory failure blocks new owners but preserves a known original after a failed storage write", async () => {
+  const tab = tabFixture();
+  let inventoryReadable = true;
+  const tabStorage = () => ({ ...tab.tabStorage(),
+    get length() {
+      if (!inventoryReadable) throw new Error("inventory unavailable");
+      return tab.data.size;
+    },
+    setItem: () => { throw new Error("storage full"); },
+  });
+  const h = await harness(catalog(), { tabStorage });
+  const pending = h.controller.launch(request());
+  const original = h.calls.create[0];
+  original.reject(new Error("receipt lost"));
+  await pending;
+  assert.equal(tab.data.size, 0);
+  inventoryReadable = false;
+  const fresh = await harness(catalog(), { tabStorage, sessionId: "42" });
+  assert.equal(fresh.controller.canLaunch, false);
+  assert.equal(await fresh.controller.launch(request()), null);
+  assert.equal(fresh.calls.create.length, 0);
+  const retry = h.controller.retryLaunch();
+  assert.deepEqual(h.calls.create[1].request, original.request);
+  h.calls.create[1].reject(new Error("still unresolved"));
+  await retry;
+  assert.equal(h.controller.canRetry, true);
+  assert.equal(h.controller.creation.prepared.body, original.request.body);
+});
+
+test("forgetting a conflicting saved reference preserves the different in-memory original", async () => {
+  const tab = tabFixture();
+  const h = await harness(catalog(), tab);
+  const pending = h.controller.launch(request());
+  const original = h.calls.create[0];
+  original.reject(new Error("lost admission"));
+  await pending;
+  const [slot, raw] = [...tab.data][0];
+  const conflict = JSON.parse(raw);
+  conflict[1].idempotency_key = "other-original";
+  conflict[1].description = "Another unresolved study";
+  tab.data.set(slot, JSON.stringify(conflict));
+  assert.equal(await h.controller.retryLaunch(), null, "conflicting storage blocks delivery");
+  assert.equal(h.calls.create.length, 1);
+  h.controller.forgetLaunch();
+  assert.equal(tab.data.size, 0, "only the reviewed stored conflict was forgotten");
+  assert.equal(h.controller.canRetry, true, "the earlier in-memory original is still unresolved");
+  assert.equal(h.controller.creation.prepared.body, original.request.body);
+  const retry = h.controller.retryLaunch();
+  assert.deepEqual(h.calls.create[1].request, original.request);
+  h.calls.create[1].reject(new Error("still unresolved"));
+  await retry;
+});
+
+test("failed forget comparisons never authorize a later click against unreviewed replacement or deletion", async () => {
+  for (const deleted of [false, true]) {
+    const tab = tabFixture();
+    const h = await harness(catalog(), tab);
+    const pending = h.controller.launch(request());
+    const original = h.calls.create[0];
+    original.reject(new Error("lost response"));
+    await pending;
+    const [slot, raw] = [...tab.data][0];
+    const replacement = JSON.parse(raw);
+    replacement[1].idempotency_key = "changed-after-review";
+    if (deleted) tab.data.delete(slot);
+    else tab.data.set(slot, JSON.stringify(replacement));
+    const changed = [...tab.data];
+    h.controller.forgetLaunch();
+    h.controller.forgetLaunch();
+    assert.equal(h.controller.creation?.prepared.body, original.request.body,
+      "a stale observation cannot discard the known original");
+    assert.deepEqual([...tab.data], changed, "a second click is not a fresh review of the changed reference");
+    assert.match(h.controller.recoveryWarning, /changed|refresh/i);
+  }
+});
+
+test("old-session recovery exposes immutable originals and releases capacity without sending them to a replacement owner", async () => {
+  const tab = tabFixture();
+  for (let owner = 1; owner <= 16; owner += 1) {
+    const original = await harness(catalog(), { ...tab, sessionId: String(owner) });
+    const pending = original.controller.launch(request());
+    original.calls.create[0].reject(new Error("response lost"));
+    await pending;
+  }
+  const h = await harness(catalog(), { ...tab, sessionId: "17" });
+  assert.equal(h.controller.canLaunch, false);
+  assert.equal(h.controller.recoveryReferences.length, 16);
+  const reference = h.controller.recoveryReferences.find((row) => row.sessionId === "1");
+  assert.ok(Object.isFrozen(reference.request.variants));
+  assert.deepEqual(reference.request.seeds, request().seeds);
+  assert.equal(h.controller.selectRecovery(reference.referenceId), true);
+  assert.equal(h.controller.creation, null);
+  assert.equal(h.controller.source.sessionId, "17");
+  assert.equal(h.controller.forgetRecovery(), true);
+  assert.equal(tab.data.size, 15);
+  assert.equal(h.controller.recoverySelection, null);
+  assert.equal(h.controller.canLaunch, true);
+  for (const kind of ["create", "cancel", "resume", "status"]) assert.equal(h.calls[kind].length, 0);
+});
+
+test("saved and private memory-only owners share one admission bound and remain individually removable", async () => {
+  const tab = tabFixture();
+  for (let owner = 1; owner <= 8; owner += 1) {
+    const original = await harness(catalog(), { ...tab, sessionId: String(owner) });
+    const pending = original.controller.launch(request());
+    original.calls.create[0].reject(new Error("response lost"));
+    await pending;
+  }
+  const h = await harness(catalog(), { ...tab, sessionId: "100", source: SOURCE + "?private" });
+  for (let owner = 100; owner < 108; owner += 1) {
+    h.controller.observe({ identity: { sessionId: String(owner) } }, SOURCE + "?private");
+    await flush();
+    const pending = h.controller.launch(request());
+    h.calls.create.at(-1).reject(new Error("response lost"));
+    await pending;
+  }
+  assert.equal(tab.data.size, 8, "private endpoint references are never written to tab storage");
+  h.controller.observe({ identity: { sessionId: "200" } }, SOURCE);
+  await flush();
+  assert.equal(h.controller.recoveryReferences.length, 16);
+  assert.equal(h.controller.canLaunch, false);
+  const memory = h.controller.recoveryReferences.find((row) => row.sessionId === "100");
+  assert.equal(memory.possiblySaved, false);
+  h.controller.selectRecovery(memory.referenceId);
+  assert.equal(h.controller.forgetRecovery(), true);
+  assert.equal(h.controller.canLaunch, true);
+  assert.equal(tab.data.size, 8);
+  assert.equal(h.calls.create.length, 8, "forgetting performs no POST");
+});
+
+test("selected-reference removal preserves a different memory original and refuses stale bytes until explicit refresh", async () => {
+  const tab = tabFixture();
+  const h = await harness(catalog(), tab);
+  const pending = h.controller.launch(request());
+  const original = h.calls.create[0];
+  original.reject(new Error("response lost"));
+  await pending;
+  const [slot, raw] = [...tab.data][0];
+  const conflict = JSON.parse(raw);
+  conflict[1].idempotency_key = "stored-conflict";
+  tab.data.set(slot, JSON.stringify(conflict));
+  h.controller.refreshRecovery();
+  const stored = h.controller.recoveryReferences[0];
+  assert.equal(stored.request.idempotency_key, "stored-conflict");
+  h.controller.selectRecovery(stored.referenceId);
+  conflict[1].idempotency_key = "changed-after-selection";
+  tab.data.set(slot, JSON.stringify(conflict));
+  assert.equal(h.controller.forgetRecovery(), false);
+  assert.equal(h.controller.forgetRecovery(), false, "failure cannot approve the replacement for another click");
+  assert.equal(h.controller.creation.prepared.body, original.request.body);
+  h.controller.refreshRecovery();
+  assert.equal(h.controller.recoverySelection, null);
+  assert.equal(h.controller.forgetRecovery(), false, "a new observation still requires selection");
+  h.controller.selectRecovery(h.controller.recoveryReferences[0].referenceId);
+  assert.equal(h.controller.forgetRecovery(), true);
+  assert.equal(tab.data.size, 0);
+  assert.equal(h.controller.creation.prepared.body, original.request.body);
+  assert.equal(h.controller.canRetry, true);
+  assert.equal(h.controller.recoveryReferences[0].request.idempotency_key, original.request.request.idempotency_key);
+  assert.equal(h.calls.create.length, 1);
+});
+
+test("observed admission and definite refusal remain distinct from failed reference cleanup", async () => {
+  for (const refused of [false, true]) {
+    const tab = tabFixture();
+    let removable = false;
+    const tabStorage = () => ({ ...tab.tabStorage(), removeItem: (key) => {
+      if (!removable) throw new Error("cleanup denied");
+      tab.data.delete(key);
+    } });
+    const h = await harness(catalog(), { tabStorage });
+    const pending = h.controller.launch(request());
+    if (refused) h.calls.create[0].reject(new RemoteOwnerHttpError(400, "not admitted"));
+    else h.calls.create[0].resolve(status());
+    await pending;
+    assert.equal(h.controller.creation.state, refused ? "refused" : "observed");
+    assert.equal(h.controller.canRetry, false, "failed cleanup cannot reinterpret a known response as unknown admission");
+    assert.equal(h.controller.canLaunch, false, "unremoved saved references cannot be silently replaced");
+    assert.equal(h.controller.canForget, true);
+    assert.match(h.controller.recoveryWarning, /could not confirm clearing/);
+    h.controller.refreshRecovery();
+    assert.equal(h.controller.creation.state, refused ? "refused" : "observed");
+    assert.equal(tab.data.size, 1);
+    removable = true;
+    h.controller.refreshRecovery();
+    assert.equal(tab.data.size, 0);
+    assert.equal(h.controller.canLaunch, true);
+    assert.equal(h.calls.create.length, 1);
+  }
+});
+
+test("invalid saved slots remain explicitly removable without exposing request authority", async () => {
+  const tab = tabFixture();
+  const prefix = "scriptbots.experiment-admission.v1:";
+  tab.data.set(prefix + JSON.stringify([SOURCE, SESSION]), "{");
+  tab.data.set(prefix + "x".repeat(5000), "x".repeat(70000));
+  const h = await harness(catalog(), tab);
+  assert.equal(h.controller.recoveryReferences.length, 2);
+  assert.equal(h.controller.canLaunch, false);
+  for (const row of h.controller.recoveryReferences) {
+    assert.equal(row.valid, false);
+    assert.equal(row.request, null);
+    assert.ok(row.referenceId.length < 64);
+    assert.ok(row.endpoint.length <= 2048);
+  }
+  h.controller.selectRecovery(h.controller.recoveryReferences.find((row) => row.sessionId === "unknown").referenceId);
+  assert.equal(h.controller.forgetRecovery(), true);
+  assert.equal(tab.data.size, 1);
+  h.controller.selectRecovery(h.controller.recoveryReferences[0].referenceId);
+  assert.equal(h.controller.forgetRecovery(), true);
+  assert.equal(h.controller.canLaunch, true);
+  assert.equal(tab.data.size, 0);
+  assert.equal(h.calls.create.length, 0);
+});
+
+test("inconsistent or oversized storage inventories fail closed before a new POST", async () => {
+  const tab = tabFixture();
+  for (const inventory of [
+    { length: 513, key: () => "unrelated" },
+    { length: 1, key: () => null },
+    { length: 2, key: () => "duplicated-unrelated-key" },
+  ]) {
+    const h = await harness(catalog(), { tabStorage: () => ({ ...tab.tabStorage(), ...inventory }) });
+    assert.equal(h.controller.canLaunch, false);
+    assert.equal(await h.controller.launch(request()), null);
+    assert.equal(h.calls.create.length, 0);
+    assert.match(h.controller.recoveryWarning, /inventory|inventoried|changed/);
+  }
+});
+
+test("a failed explicit removal retains the original retry when its bytes may still be saved", async () => {
+  const tab = tabFixture();
+  let removable = false;
+  const tabStorage = () => {
+    const storage = tab.tabStorage();
+    return { ...storage, removeItem: (key) => {
+      if (!removable) throw new Error("storage permissions changed");
+      storage.removeItem(key);
+    } };
+  };
+  const h = await harness(catalog(), { tabStorage });
+  const pending = h.controller.launch(request());
+  const original = h.calls.create[0];
+  original.reject(new Error("admission unknown"));
+  await pending;
+  const before = [...tab.data.values()];
+  h.controller.forgetLaunch();
+  assert.equal(h.controller.creation.prepared.body, original.request.body);
+  assert.equal(h.controller.canLaunch, false);
+  assert.equal(h.controller.canRetry, true);
+  assert.match(h.controller.recoveryWarning, /could not confirm clearing/);
+  assert.deepEqual([...tab.data.values()], before);
+  removable = true;
+  h.controller.forgetLaunch();
+  assert.equal(h.controller.creation, null);
+  assert.equal(tab.data.size, 0);
+});
+
+test("the page refuses a seventeenth unresolved owner before POST and preserves the oldest request", async () => {
+  const h = await harness(catalog(), { source: SOURCE + "?private" });
+  const first = h.controller.source;
+  for (let i = 0; i < 16; i += 1) {
+    if (i) {
+      h.controller.observe({ identity: { sessionId: String(i) } }, first.token);
+      await flush();
+    }
+    const pending = h.controller.launch(request());
+    h.calls.create[i].reject(new Error("response lost"));
+    await pending;
+  }
+  h.controller.observe({ identity: { sessionId: "17" } }, first.token);
+  await flush();
+  assert.equal(h.controller.canLaunch, false);
+  assert.match(h.controller.recoveryWarning, /16 unresolved/);
+  assert.equal(await h.controller.launch(request()), null);
+  assert.equal(h.calls.create.length, 16);
+  h.controller.observe({ identity: { sessionId: first.sessionId } }, first.token);
+  await flush();
+  assert.equal(h.controller.canRetry, true);
+  assert.equal(h.controller.creation.prepared.body, h.calls.create[0].request.body);
+  h.controller.forgetLaunch();
+  h.controller.observe({ identity: { sessionId: "17" } }, first.token);
+  await flush();
+  assert.equal(h.controller.canLaunch, true);
+});
 
 test("experiment observations preserve u128 sessions and refuse malformed replacements", async () => {
   const h = await harness();
@@ -634,6 +1140,90 @@ test("one seed stays descriptive and source reset invalidates a late comparison"
   await late;
   assert.equal(h.controller.comparison, null);
   assert.equal(h.controller.selected, null);
+});
+
+test("whole-experiment comparison captures every challenger and selected endpoint in one read", async () => {
+  const h = await harness();
+  const terminal = threeArmStatus();
+  await launch(h, terminal, threeArmRequest());
+  assert.equal(h.controller.canCompareFamily, true);
+  const metrics = ["alive_agents", "total_food"];
+  const pending = h.controller.compareFamily({ baselineVariant: "treatment", metrics });
+  metrics.reverse();
+  assert.equal(h.controller.canCompareFamily, false);
+  assert.equal(h.controller.canLaunch, false);
+  assert.equal(await h.controller.compareFamily({ baselineVariant: "control", metrics }), null);
+  assert.equal(h.calls.compareFamily.length, 1);
+  const call = h.calls.compareFamily[0];
+  assert.deepEqual(call.request, { sessionId: SESSION, experimentId: "cohort", baseline_variant: "treatment",
+    challenger_variants: ["control", "third"], metrics: ["alive_agents", "total_food"] });
+  const response = familyComparison(terminal, call.request);
+  call.resolve(response);
+  const report = await pending;
+  assert.equal(report.comparisons.length, 4);
+  assert.equal(report.comparisons[2].mean_difference, -1);
+  assert.equal(report.matched_seeds[1], "18446744073709551615");
+  assert.ok(Object.isFrozen(report.comparisons[0]));
+  response.comparisons[0].mean_difference = 999;
+  assert.equal(h.controller.comparisonFamily.comparisons[0].mean_difference, -2);
+  assert.equal(h.calls.create.length, 1, "comparison never launches replacement science");
+  assert.equal(h.calls.compare.length, 0, "one family is not assembled from separate pair requests");
+});
+
+test("failed or incomplete family reads preserve the last complete observed report", async () => {
+  const h = await harness();
+  const terminal = threeArmStatus();
+  await launch(h, terminal, threeArmRequest());
+  const spec = { baselineVariant: "control", metrics: ["alive_agents", "total_food"] };
+  const initial = h.controller.compareFamily(spec);
+  h.calls.compareFamily[0].resolve(familyComparison(terminal, h.calls.compareFamily[0].request));
+  const observed = await initial;
+  const failed = h.controller.compareFamily({ ...spec, metrics: ["total_energy"] });
+  assert.equal(h.controller.comparisonFamily, observed);
+  h.calls.compareFamily[1].reject(new Error("host analysis capacity is busy"));
+  assert.equal(await failed, null);
+  assert.equal(h.controller.comparisonFamily, observed);
+  const incomplete = h.controller.compareFamily(spec);
+  const corrupt = familyComparison(terminal, h.calls.compareFamily[2].request);
+  corrupt.comparisons.pop();
+  h.calls.compareFamily[2].resolve(corrupt);
+  assert.equal(await incomplete, null);
+  assert.equal(h.controller.comparisonFamily, observed);
+  assert.match(h.controller.notice, /incomplete endpoint matrix/);
+  for (const change of [{ baselineVariant: "foreign" }, { metrics: [] }, { metrics: ["alive_agents", "alive_agents"] }]) {
+    assert.equal(await h.controller.compareFamily({ ...spec, ...change }), null);
+  }
+  assert.equal(h.calls.compareFamily.length, 3, "invalid selections never reach the host");
+  assert.equal(h.controller.comparisonFamily, observed);
+  h.controller.acceptStatus({ ...terminal, generation: terminal.generation + 1 }, "cohort");
+  assert.equal(h.controller.comparisonFamily, null, "new observed status invalidates older report evidence");
+});
+
+test("whole-experiment reports require every arm and reject late source-replaced completion", async () => {
+  const h = await harness();
+  const terminal = threeArmStatus();
+  await launch(h, terminal, threeArmRequest());
+  const pending = h.controller.compareFamily({ baselineVariant: "control", metrics: ["alive_agents"] });
+  const call = h.calls.compareFamily[0];
+  h.controller.observe({ identity: { sessionId: "7" } }, SOURCE);
+  assert.equal(call.signal.aborted, true);
+  call.resolve(familyComparison(terminal, call.request));
+  assert.equal(await pending, null);
+  assert.equal(h.controller.comparisonFamily, null);
+
+  const partial = threeArmStatus();
+  partial.status = "running";
+  partial.completed_runs -= 2;
+  for (const run of partial.runs.filter((run) => run.variant_id === "third")) {
+    Object.assign(run, { state: "pending", total_ticks: 0, checkpoint_progress: { state: "unavailable", reason: "not_started" },
+      final_digest: null, bundle_path: null });
+  }
+  const current = await harness();
+  await launch(current, partial, threeArmRequest());
+  assert.equal(current.controller.canCompare, true, "finished pairs remain available");
+  assert.equal(current.controller.canCompareFamily, false, "unfinished arms cannot disappear from whole-experiment analysis");
+  assert.equal(await current.controller.compareFamily({ baselineVariant: "control", metrics: ["alive_agents"] }), null);
+  assert.equal(current.calls.compareFamily.length, 0);
 });
 
 test("invalid input never reaches the host and an inconsistent receipt remains unconfirmed", async () => {

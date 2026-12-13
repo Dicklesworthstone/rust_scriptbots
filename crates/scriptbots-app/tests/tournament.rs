@@ -5,9 +5,10 @@
 //! qualifier that can never be lost, and the null-tournament bias probe.
 
 use scriptbots_app::tournament::{
-    EloRating, FamilyScore, MatchOutcome, MatchResult, OrderPolicy, RatingAxis, RatingError,
-    RatingOptions, TournamentError, TournamentHarness, TournamentSpec, enforce_no_config_drift,
-    plan, rate_reports, run_match, run_tournament, run_tournament_with_jobs,
+    EloRating, FamilyScore, MatchOutcome, MatchResult, OrderPolicy, PreparedTournament, RatingAxis,
+    RatingError, RatingOptions, TournamentError, TournamentHarness, TournamentSpec,
+    enforce_no_config_drift, plan, rate_reports, run_match, run_tournament,
+    run_tournament_with_jobs,
 };
 use scriptbots_brain::BrainKind;
 use scriptbots_core::ScriptBotsConfig;
@@ -38,6 +39,901 @@ fn two_family_spec(ticks: u64) -> TournamentSpec {
     }
 }
 
+fn coverage_world() -> ScriptBotsConfig {
+    ScriptBotsConfig {
+        archive_enabled: true,
+        archive_interval: 2,
+        archive_min_lifetime_ticks: 3,
+        reproduction_attempt_chance: 0.0,
+        archive_space: scriptbots_core::BehaviorSpaceV0 {
+            version: scriptbots_core::map_elites::BEHAVIOR_SPACE_SCHEMA_VERSION_V0,
+            axes: vec![
+                scriptbots_core::map_elites::Axis::new(
+                    "diet",
+                    scriptbots_core::PhenotypeFeature::DietTendency,
+                    (0.0, 1.0),
+                    4,
+                )
+                .expect("valid configured behavior grid"),
+            ],
+        },
+        ..small_world()
+    }
+}
+
+#[test]
+fn real_behavior_coverage_uses_configured_sampling_and_is_parallel_reproducible() {
+    let spec = TournamentSpec {
+        families: vec![MLP_A, MLP_B],
+        seeds: vec![17, 29],
+        cohort_size: 4,
+        ..two_family_spec(4)
+    };
+    let config = coverage_world();
+    let serial = run_tournament_with_jobs(&spec, &config, 1).expect("real coverage tournament");
+    let parallel = run_tournament_with_jobs(&spec, &config, 3).expect("parallel coverage tournament");
+    assert_eq!(
+        serde_json::to_vec(&serial).unwrap(),
+        serde_json::to_vec(&parallel).unwrap()
+    );
+    for report in &serial {
+        assert_eq!(report.behavior_coverage.len(), 2);
+        for family in &spec.families {
+            let evidence = &report.behavior_coverage[family];
+            assert_eq!(evidence.space, config.archive_space);
+            assert_eq!(evidence.sample_interval_ticks, 2);
+            assert_eq!(evidence.min_lifetime_ticks, 3);
+            assert_eq!(evidence.sampled_boundaries, 2);
+            // Tick two is sampled but its founders are too young. Tick four supplies
+            // exactly one eligible observation from each of this arm's two founders.
+            assert_eq!(evidence.eligible_observations, 2);
+            assert_eq!(evidence.total_cells, 4);
+            assert!((1..=2).contains(&evidence.occupied_cells));
+            assert_eq!(
+                report.outcome.per_family[family.as_str()].novelty_coverage,
+                evidence.coverage()
+            );
+            assert!(evidence.coverage().is_some());
+            assert!(evidence.unavailable_reason().is_none());
+        }
+    }
+    let ratings = rate_reports(
+        &serial,
+        &RatingOptions {
+            bootstrap_replicates: 0,
+            ..RatingOptions::default()
+        },
+    )
+    .expect("real observed coverage reaches rating reduction");
+    if let scriptbots_app::tournament::AxisRatingOutcome::Undetermined { reason } =
+        &ratings.axes[&RatingAxis::NoveltyCoverage]
+    {
+        // Equal observed coverage is a legitimate zero-variance result, distinct
+        // from the formerly unconditional missing-data result.
+        assert!(reason.contains("zero variance"), "{reason}");
+    }
+
+    for corruption in [
+        "missing-arm",
+        "missing-evidence",
+        "unsupported-version",
+        "different-grid",
+        "wrong-score",
+    ] {
+        let mut invalid = serial.clone();
+        let report = &mut invalid[0];
+        let family = report.plan.spawn_order[0].clone();
+        match corruption {
+            "missing-arm" => {
+                report.behavior_coverage.remove(&family);
+                report.outcome.per_family.get_mut(family.as_str()).unwrap().novelty_coverage = None;
+            }
+            "missing-evidence" => report.behavior_coverage.clear(),
+            "unsupported-version" => {
+                report.behavior_coverage.get_mut(&family).unwrap().schema_version += 1;
+            }
+            "different-grid" => {
+                for evidence in report.behavior_coverage.values_mut() {
+                    evidence.space.axes[0].domain = (0.0, 2.0);
+                }
+            }
+            "wrong-score" => {
+                report.outcome.per_family.get_mut(family.as_str()).unwrap().novelty_coverage = Some(0.0);
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(
+                rate_reports(&invalid, &RatingOptions::default()),
+                Err(RatingError::InvalidBehaviorCoverage { .. })
+            ),
+            "{corruption} must not supply a rating"
+        );
+    }
+}
+
+#[test]
+fn disabled_or_unobserved_coverage_never_becomes_a_zero_measurement() {
+    let spec = TournamentSpec {
+        cohort_size: 4,
+        ..two_family_spec(2)
+    };
+    for (name, config, expected_samples) in [
+        (
+            "disabled",
+            ScriptBotsConfig {
+                archive_enabled: false,
+                ..coverage_world()
+            },
+            None,
+        ),
+        ("too-young", coverage_world(), Some(1)),
+        (
+            "before-first-boundary",
+            ScriptBotsConfig {
+                archive_interval: 3,
+                archive_min_lifetime_ticks: 1,
+                ..coverage_world()
+            },
+            Some(0),
+        ),
+    ] {
+        let reports = run_tournament(&spec, &config).expect("bounded measurement fixture");
+        for report in &reports {
+            for family in &spec.families {
+                assert_eq!(report.outcome.per_family[family.as_str()].novelty_coverage, None);
+                if let Some(samples) = expected_samples {
+                    let evidence = &report.behavior_coverage[family];
+                    assert_eq!(evidence.sampled_boundaries, samples);
+                    assert_eq!(evidence.eligible_observations, 0);
+                    assert_eq!(evidence.occupied_cells, 0);
+                    assert!(evidence.unavailable_reason().is_some());
+                    assert!(report.outcome.warnings.iter().any(|warning| {
+                        warning.contains(family.as_str())
+                            && warning.contains("no eligible behavioral observations")
+                    }));
+                } else {
+                    assert!(report.behavior_coverage.is_empty());
+                }
+            }
+        }
+        let ratings = rate_reports(&reports, &RatingOptions::default()).unwrap();
+        assert!(
+            matches!(
+                &ratings.axes[&RatingAxis::NoveltyCoverage],
+                scriptbots_app::tournament::AxisRatingOutcome::Undetermined { reason }
+                    if reason.contains("absent or incomplete")
+            ),
+            "{name} cannot fabricate an observed zero"
+        );
+    }
+}
+
+mod recovery {
+    use super::small_world;
+    use scriptbots_app::{
+        BuildProvenanceV0,
+        tournament::{
+            LeaderboardPipelineOutcome, MatchRunReport, PreparedTournament, TournamentError,
+            TournamentSpecFile, execute_leaderboard_tournament, plan,
+        },
+    };
+    use scriptbots_brain::BrainKind;
+    use scriptbots_core::ScriptBotsConfig;
+    use std::{collections::BTreeMap, fs, path::Path, time::SystemTime};
+
+    type JournalSnapshot = BTreeMap<String, (Vec<u8>, SystemTime)>;
+
+    fn specification() -> TournamentSpecFile {
+        let mut spec =
+            TournamentSpecFile::from_toml_str(include_str!("../../../tournament/spec.toml"))
+                .expect("shipped tournament specification");
+        spec.apply_cli_overrides(Some("mlp,dwraon"), Some("17,29"), Some(2), Some(8))
+            .expect("bounded real two-family tournament");
+        spec.parameters = None;
+        spec
+    }
+
+    fn execute(
+        spec: &TournamentSpecFile,
+        config: &ScriptBotsConfig,
+        build: &BuildProvenanceV0,
+        jobs: usize,
+        journal: Option<&Path>,
+        output: Option<&Path>,
+    ) -> Result<LeaderboardPipelineOutcome, TournamentError> {
+        execute_leaderboard_tournament(
+            spec, None, true, config, build, output, None, true, jobs, journal,
+        )
+    }
+
+    fn assert_same_artifacts(
+        expected: &LeaderboardPipelineOutcome,
+        actual: &LeaderboardPipelineOutcome,
+    ) {
+        assert_eq!(actual.results_jsonl, expected.results_jsonl);
+        assert_eq!(actual.ratings_json, expected.ratings_json);
+        assert_eq!(actual.leaderboard_md, expected.leaderboard_md);
+        assert_eq!(actual.results_digest, expected.results_digest);
+        assert_eq!(actual.ratings_digest, expected.ratings_digest);
+        assert_eq!(actual.config_digest, expected.config_digest);
+        assert_eq!(actual.spec_digest, expected.spec_digest);
+        assert_eq!(actual.total_matches, expected.total_matches);
+        assert_eq!(actual.total_rows, expected.total_rows);
+        assert_eq!(actual.eligible_rows, expected.eligible_rows);
+        assert_eq!(actual.excluded_rows, expected.excluded_rows);
+    }
+
+    fn snapshot(directory: &Path) -> JournalSnapshot {
+        fs::read_dir(directory)
+            .expect("journal directory")
+            .filter_map(|entry| {
+                let entry = entry.expect("journal entry");
+                let name = entry.file_name().into_string().expect("UTF-8 journal name");
+                if name != "manifest.json"
+                    && !name.starts_with("primary-")
+                    && !name.starts_with("verification-")
+                {
+                    return None;
+                }
+                let bytes = fs::read(entry.path()).expect("committed journal bytes");
+                let modified = entry
+                    .metadata()
+                    .expect("committed record metadata")
+                    .modified()
+                    .expect("committed record modification time");
+                Some((name, (bytes, modified)))
+            })
+            .collect()
+    }
+
+    fn copy_selected(records: &JournalSnapshot, directory: &Path, keep: impl Fn(&str) -> bool) {
+        fs::create_dir(directory).expect("new recovery fixture directory");
+        for (name, (bytes, _)) in records {
+            if keep(name) {
+                fs::write(directory.join(name), bytes).expect("copy retained record");
+            }
+        }
+    }
+
+    fn assert_retained_records_unchanged(before: &JournalSnapshot, after: &JournalSnapshot) {
+        for (name, record) in before {
+            assert_eq!(
+                after.get(name),
+                Some(record),
+                "retained bytes and modification time changed for {name}"
+            );
+        }
+    }
+
+    fn assert_refused_before_output(
+        result: Result<LeaderboardPipelineOutcome, TournamentError>,
+        output: &Path,
+    ) -> TournamentError {
+        let error = result.expect_err("invalid retained state must stop the tournament");
+        assert!(matches!(&error, TournamentError::Resume { .. }), "{error}");
+        assert!(
+            !output.exists(),
+            "refused recovery published final artifacts"
+        );
+        error
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct RecordFixture {
+        schema: String,
+        journal_digest: String,
+        pass: String,
+        report: MatchRunReport,
+        checksum: String,
+    }
+
+    fn rewrite_report(path: &Path, mutate: impl FnOnce(&mut MatchRunReport)) {
+        let mut record: RecordFixture =
+            serde_json::from_slice(&fs::read(path).expect("original record"))
+                .expect("typed completed match");
+        mutate(&mut record.report);
+        let checksummed = serde_json::to_vec(&(
+            &record.schema,
+            &record.journal_digest,
+            &record.pass,
+            &record.report,
+        ))
+        .expect("canonical checksum input");
+        record.checksum = blake3::hash(&checksummed).to_hex().to_string();
+        fs::write(path, serde_json::to_vec(&record).expect("canonical record"))
+            .expect("write semantically invalid but checksummed fixture");
+    }
+
+    #[test]
+    fn complete_and_partial_journals_preserve_all_artifacts_across_worker_counts() {
+        let directory = tempfile::tempdir().expect("recovery fixtures");
+        let spec = specification();
+        let config = small_world();
+        let build = BuildProvenanceV0::current();
+        let clean = execute(&spec, &config, &build, 1, None, None).expect("clean execution");
+        assert_eq!(clean.total_matches, 4);
+        let journal = directory.path().join("complete");
+        fs::create_dir(&journal).expect("journal sharing an existing output directory");
+        let notes = journal.join("notes.txt");
+        fs::write(&notes, b"Retain these experiment notes.\n").expect("unrelated output file");
+        let first = execute(&spec, &config, &build, 2, Some(&journal), Some(&journal))
+            .expect("journal every real primary and verification match");
+        assert_same_artifacts(&clean, &first);
+        for (name, expected) in [
+            ("tournament_results.jsonl", clean.results_jsonl.as_bytes()),
+            ("ratings.json", clean.ratings_json.as_bytes()),
+            ("leaderboard.md", clean.leaderboard_md.as_bytes()),
+        ] {
+            assert_eq!(
+                fs::read(journal.join(name)).expect("published artifact"),
+                expected
+            );
+        }
+
+        let complete = snapshot(&journal);
+        assert_eq!(
+            complete.len(),
+            9,
+            "one manifest and two independent sets of four matches"
+        );
+        let nested_output = journal.join("artifacts");
+        let repeated = execute(
+            &spec,
+            &config,
+            &build,
+            1,
+            Some(&journal),
+            Some(&nested_output),
+        )
+        .expect("already complete journal with a different worker count");
+        assert_same_artifacts(&clean, &repeated);
+        let after_nested_output = execute(&spec, &config, &build, 3, Some(&journal), None)
+            .expect("a nested artifact directory must not become an unplanned match");
+        assert_same_artifacts(&clean, &after_nested_output);
+        assert_eq!(
+            fs::read(&notes).expect("preserved notes"),
+            b"Retain these experiment notes.\n"
+        );
+        assert_eq!(complete, snapshot(&journal));
+
+        let plans = plan(&spec.to_smoke_spec().expect("runtime smoke spec")).expect("match plan");
+        let last = plans.last().expect("last planned match").match_id.0;
+        let retained_primary = format!("primary-{last:016x}.json");
+        let retained_verification = format!("verification-{last:016x}.json");
+        for verification_started in [false, true] {
+            let partial = directory.path().join(if verification_started {
+                "partial-verification"
+            } else {
+                "partial-primary"
+            });
+            copy_selected(&complete, &partial, |name| {
+                name == "manifest.json"
+                    || name == retained_primary
+                    || (verification_started
+                        && (name.starts_with("primary-") || name == retained_verification))
+            });
+            // An interrupted writer's bytes are retained but can never stand in for
+            // a completed match, even when the pending JSON is truncated.
+            let pending = partial.join("pending-00000000000000000000000000000001.json");
+            fs::write(&pending, b"{\"report\":").expect("interrupted unpublished bytes");
+            let retained = snapshot(&partial);
+            let resumed = execute(&spec, &config, &build, 3, Some(&partial), None)
+                .expect("recover missing matches from a non-prefix subset");
+            assert_same_artifacts(&clean, &resumed);
+            let completed = snapshot(&partial);
+            assert_retained_records_unchanged(&retained, &completed);
+            assert_eq!(completed.len(), complete.len());
+            for (name, (bytes, _)) in &complete {
+                assert_eq!(&completed.get(name).expect("completed record").0, bytes);
+            }
+            assert_eq!(
+                fs::read(&pending).expect("preserved interrupted bytes"),
+                b"{\"report\":"
+            );
+        }
+    }
+
+    #[test]
+    fn observed_coverage_survives_resume_and_rejects_incompatible_evidence() {
+        let directory = tempfile::tempdir().expect("coverage recovery fixtures");
+        let spec = specification();
+        let config = ScriptBotsConfig {
+            archive_interval: 1,
+            archive_min_lifetime_ticks: 1,
+            ..super::coverage_world()
+        };
+        let build = BuildProvenanceV0::current();
+        let journal = directory.path().join("observed");
+        let first = execute(&spec, &config, &build, 2, Some(&journal), None)
+            .expect("completed real behavioral observations");
+        let rows = scriptbots_app::tournament::TournamentResultRow::deserialize_jsonl(&first.results_jsonl)
+            .expect("published coverage evidence round trip");
+        for row in &rows {
+            let evidence = row.behavior_coverage.as_ref().expect("one observer per entered arm");
+            assert_eq!(evidence.sampled_boundaries, row.ticks_run);
+            assert!(evidence.eligible_observations > 0);
+            assert_eq!(row.novelty_coverage, evidence.coverage());
+        }
+        assert!(first.leaderboard_md.contains("Cumulative distinct eligible cells per arm"));
+        let before = snapshot(&journal);
+        let resumed = execute(&spec, &config, &build, 1, Some(&journal), None)
+            .expect("coverage evidence is reused with its completed match");
+        assert_same_artifacts(&first, &resumed);
+        assert_eq!(before, snapshot(&journal));
+
+        let primary = before.keys().find(|name| name.starts_with("primary-")).unwrap();
+        for corruption in [
+            "missing-evidence",
+            "unsupported-version",
+            "wrong-space",
+            "wrong-cadence",
+            "wrong-total",
+            "wrong-score",
+            "old-report",
+        ] {
+            let invalid = directory.path().join(corruption);
+            copy_selected(&before, &invalid, |_| true);
+            let path = invalid.join(primary);
+            if corruption == "old-report" {
+                let mut record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                record["report"].as_object_mut().unwrap().remove("behavior_coverage");
+                fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+            } else {
+                // Recompute the checksum: refusal must come from semantic evidence
+                // validation, not merely byte corruption.
+                rewrite_report(&path, |report| {
+                    if corruption == "missing-evidence" {
+                        report.behavior_coverage.clear();
+                        for outcome in report.outcome.per_family.values_mut() {
+                            outcome.novelty_coverage = None;
+                        }
+                        return;
+                    }
+                    let family = report.plan.spawn_order[0].clone();
+                    let evidence = report.behavior_coverage.get_mut(&family).unwrap();
+                    match corruption {
+                        "unsupported-version" => evidence.schema_version += 1,
+                        "wrong-space" => evidence.space.axes[0].domain = (0.0, 2.0),
+                        "wrong-cadence" => {
+                            evidence.sample_interval_ticks = 2;
+                            evidence.sampled_boundaries = report.outcome.ticks_run / 2;
+                        }
+                        "wrong-total" => evidence.total_cells += 1,
+                        "wrong-score" => {
+                            report.outcome.per_family.get_mut(family.as_str()).unwrap()
+                                .novelty_coverage = Some(0.0);
+                        }
+                        _ => unreachable!(),
+                    }
+                });
+            }
+            let output = directory.path().join(format!("refused-{corruption}"));
+            assert_refused_before_output(
+                execute(&spec, &config, &build, 2, Some(&invalid), Some(&output)),
+                &output,
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_or_misbound_records_are_refused_before_publication() {
+        let directory = tempfile::tempdir().expect("corruption fixtures");
+        let spec = specification();
+        let config = small_world();
+        let build = BuildProvenanceV0::current();
+        let source = directory.path().join("source");
+        execute(&spec, &config, &build, 2, Some(&source), None).expect("valid source journal");
+        let complete = snapshot(&source);
+        let primary = complete
+            .keys()
+            .find(|name| name.starts_with("primary-"))
+            .expect("primary record");
+        let verification = primary.replacen("primary-", "verification-", 1);
+
+        for corruption in [
+            "truncated",
+            "checksum",
+            "wrong-pass",
+            "missing-family",
+            "missing-manifest",
+            "unplanned",
+        ] {
+            let journal = directory.path().join(corruption);
+            copy_selected(&complete, &journal, |name| {
+                corruption != "missing-manifest" || name != "manifest.json"
+            });
+            match corruption {
+                "truncated" => {
+                    let bytes = &complete[primary].0;
+                    fs::write(journal.join(primary), &bytes[..bytes.len() / 2])
+                        .expect("truncated committed record");
+                }
+                "checksum" => {
+                    let mut record: RecordFixture = serde_json::from_slice(&complete[primary].0)
+                        .expect("valid typed completed match");
+                    let first_digit = if record.checksum.starts_with('0') {
+                        "1"
+                    } else {
+                        "0"
+                    };
+                    record.checksum.replace_range(..1, first_digit);
+                    fs::write(
+                        journal.join(primary),
+                        serde_json::to_vec(&record).expect("canonical record"),
+                    )
+                    .expect("well-formed record with the wrong checksum");
+                }
+                "wrong-pass" => {
+                    fs::write(journal.join(&verification), &complete[primary].0)
+                        .expect("primary record cannot satisfy independent verification");
+                }
+                "missing-family" => {
+                    rewrite_report(&journal.join(primary), |report| {
+                        let _ = report.initial_mutation_rates.remove(&BrainKind::new("mlp"));
+                    });
+                }
+                "unplanned" => {
+                    fs::write(journal.join("primary-unplanned.json"), &complete[primary].0)
+                        .expect("unplanned record");
+                }
+                "missing-manifest" => {}
+                _ => unreachable!(),
+            }
+            let output = directory.path().join(format!("output-{corruption}"));
+            let error = assert_refused_before_output(
+                execute(&spec, &config, &build, 2, Some(&journal), Some(&output)),
+                &output,
+            );
+            if corruption == "missing-family" {
+                assert!(error.to_string().contains("family matrix"), "{error}");
+            }
+            if corruption == "checksum" {
+                assert!(error.to_string().contains("checksum"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn changed_protocol_configuration_and_build_cannot_reuse_completed_matches() {
+        let directory = tempfile::tempdir().expect("identity fixtures");
+        let spec = specification();
+        let config = small_world();
+        let build = BuildProvenanceV0::current();
+        let source = directory.path().join("source");
+        execute(&spec, &config, &build, 1, Some(&source), None).expect("valid source journal");
+        let complete = snapshot(&source);
+        let mut changed_config = config.clone();
+        changed_config.world_width += changed_config.food_cell_size;
+        let mut changed_spec = spec.clone();
+        changed_spec
+            .apply_cli_overrides(None, None, Some(3), None)
+            .expect("different tick budget");
+        let mut changed_build = build.clone();
+        changed_build.lockfile_digest = "different-compiled-dependencies".to_owned();
+        for (name, next_spec, next_config, next_build) in [
+            ("config", &spec, &changed_config, &build),
+            ("protocol", &changed_spec, &config, &build),
+            ("build", &spec, &config, &changed_build),
+        ] {
+            let journal = directory.path().join(name);
+            copy_selected(&complete, &journal, |_| true);
+            let retained = snapshot(&journal);
+            let output = directory.path().join(format!("output-{name}"));
+            assert_refused_before_output(
+                execute(
+                    next_spec,
+                    next_config,
+                    next_build,
+                    2,
+                    Some(&journal),
+                    Some(&output),
+                ),
+                &output,
+            );
+            assert_eq!(retained, snapshot(&journal));
+        }
+    }
+
+    #[test]
+    fn retained_terminal_evidence_is_required_valid_complete_and_at_the_planned_tick() {
+        let directory = tempfile::tempdir().expect("terminal evidence fixtures");
+        let spec = specification();
+        let config = small_world();
+        let build = BuildProvenanceV0::current();
+        let source = directory.path().join("source");
+        execute(&spec, &config, &build, 1, Some(&source), None)
+            .expect("real completed matches with terminal science evidence");
+        let complete = snapshot(&source);
+        let primary = complete
+            .keys()
+            .find(|name| name.starts_with("primary-"))
+            .expect("primary record");
+        let original: RecordFixture = serde_json::from_slice(&complete[primary].0)
+            .expect("completed match with a typed terminal digest");
+        let ticks = original.report.outcome.ticks_run;
+        original
+            .report
+            .final_world_digest
+            .validate_contract()
+            .unwrap();
+        assert_eq!(original.report.final_world_digest.tick.0, ticks);
+        assert!(original.report.final_world_digest.evaluator_state_covered);
+        assert!(original.report.final_world_digest.factory_state_covered);
+
+        // Produce real, self-consistent evidence that the tournament must still refuse:
+        // a different completed tick, and an explicitly opaque legacy factory.
+        let wrong_tick =
+            scriptbots_app::tournament::run_match(&original.report.plan, ticks + 1, true, &config)
+                .expect("actual match completed at a different tick")
+                .final_world_digest;
+        wrong_tick.validate_contract().unwrap();
+        let mut opaque_world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+            closed: true,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            rng_seed: Some(41),
+            ..config.clone()
+        })
+        .expect("world with a real legacy MLP factory");
+        opaque_world
+            .brain_registry_mut()
+            .expect("mutable genesis registry")
+            .register("opaque-mlp", |rng| {
+                Ok(scriptbots_brain::mlp::MlpBrain::runner(rng))
+            });
+        for _ in 0..ticks {
+            opaque_world.step().expect("empty closed-world tick");
+        }
+        let opaque = opaque_world
+            .world_digest_v1()
+            .expect("honest partial coverage");
+        opaque.validate_contract().unwrap();
+        assert_eq!(opaque.tick.0, ticks);
+        assert!(!opaque.factory_state_covered);
+        assert_eq!(
+            opaque.uncovered_factory_families,
+            vec!["opaque-mlp".to_owned()]
+        );
+
+        for corruption in ["missing", "inner-hash", "wrong-tick", "uncovered-factory"] {
+            let journal = directory.path().join(corruption);
+            copy_selected(&complete, &journal, |_| true);
+            let path = journal.join(primary);
+            match corruption {
+                "missing" => {
+                    let mut record: serde_json::Value =
+                        serde_json::from_slice(&complete[primary].0).expect("record JSON");
+                    record["report"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("final_world_digest");
+                    fs::write(&path, serde_json::to_vec(&record).unwrap())
+                        .expect("missing required science evidence");
+                }
+                "inner-hash" => rewrite_report(&path, |report| {
+                    let replacement = if report.final_world_digest.brains.starts_with('0') {
+                        "1"
+                    } else {
+                        "0"
+                    };
+                    report
+                        .final_world_digest
+                        .brains
+                        .replace_range(..1, replacement);
+                    assert!(report.final_world_digest.validate_contract().is_err());
+                }),
+                "wrong-tick" => rewrite_report(&path, |report| {
+                    report.final_world_digest = wrong_tick.clone();
+                }),
+                "uncovered-factory" => rewrite_report(&path, |report| {
+                    report.final_world_digest = opaque.clone();
+                }),
+                _ => unreachable!(),
+            }
+            let retained = snapshot(&journal);
+            let output = directory.path().join(format!("output-{corruption}"));
+            assert_refused_before_output(
+                execute(&spec, &config, &build, 2, Some(&journal), Some(&output)),
+                &output,
+            );
+            assert_eq!(
+                snapshot(&journal),
+                retained,
+                "refusal must preserve retained evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn independent_pass_refuses_different_terminal_worlds_with_identical_scorecards() {
+        let directory = tempfile::tempdir().expect("independent terminal-state comparison");
+        let spec = specification();
+        let config = small_world();
+        let build = BuildProvenanceV0::current();
+        let journal = directory.path().join("journal");
+        execute(&spec, &config, &build, 2, Some(&journal), None)
+            .expect("two actual independent executions");
+        let complete = snapshot(&journal);
+        let mut primaries = complete.keys().filter(|name| name.starts_with("primary-"));
+        let primary = primaries.next().expect("first primary match");
+        let other = primaries.next().expect("another independent match");
+        let original: RecordFixture = serde_json::from_slice(&complete[primary].0).unwrap();
+        let alternative: RecordFixture = serde_json::from_slice(&complete[other].0).unwrap();
+        let verification = primary.replacen("primary-", "verification-", 1);
+        let before: RecordFixture = serde_json::from_slice(&complete[&verification].0).unwrap();
+        assert_eq!(
+            before.report.final_world_digest,
+            original.report.final_world_digest
+        );
+        assert_ne!(
+            before.report.final_world_digest,
+            alternative.report.final_world_digest
+        );
+        assert_eq!(
+            before.report.final_world_digest.tick,
+            alternative.report.final_world_digest.tick
+        );
+        alternative
+            .report
+            .final_world_digest
+            .validate_contract()
+            .unwrap();
+
+        // Keep every score, founder observation and input identity unchanged. Supply a
+        // different valid terminal world and a fresh outer checksum, so neither row
+        // equality without this field nor a malformed-record check can catch the fault.
+        rewrite_report(&journal.join(&verification), |report| {
+            report.final_world_digest = alternative.report.final_world_digest;
+        });
+        let altered: RecordFixture =
+            serde_json::from_slice(&fs::read(journal.join(&verification)).unwrap()).unwrap();
+        assert_eq!(altered.report.outcome, before.report.outcome);
+        assert_eq!(altered.report.plan, before.report.plan);
+        assert_eq!(altered.report.config_digest, before.report.config_digest);
+        assert_eq!(
+            altered.report.initial_genome_digests,
+            before.report.initial_genome_digests
+        );
+        assert_eq!(altered.report.agents_final, before.report.agents_final);
+        let retained = snapshot(&journal);
+        let output = directory.path().join("refused-publication");
+        let error = execute(&spec, &config, &build, 1, Some(&journal), Some(&output))
+            .expect_err("equal aggregate scores must not hide a divergent terminal world");
+        assert!(
+            matches!(
+                &error,
+                TournamentError::TerminalReproducibility { match_id, differing_lanes, primary_digest, verification_digest }
+                    if *match_id == original.report.plan.match_id.0
+                        && !differing_lanes.is_empty()
+                        && primary_digest == &original.report.final_world_digest.overall
+                        && verification_digest == &altered.report.final_world_digest.overall
+            ),
+            "{error}"
+        );
+        assert!(
+            !output.exists(),
+            "divergent independent pass published artifacts"
+        );
+        assert_eq!(snapshot(&journal), retained);
+    }
+
+    #[test]
+    fn historical_rows_remain_readable_but_cannot_supply_terminal_science_evidence() {
+        use scriptbots_app::tournament::leaderboard::{
+            TournamentResultRow, validate_result_matrix,
+        };
+
+        let spec = specification();
+        let build = BuildProvenanceV0::current();
+        let outcome = execute(&spec, &small_world(), &build, 1, None, None)
+            .expect("current tournament publication");
+        let rows = TournamentResultRow::deserialize_jsonl(&outcome.results_jsonl).unwrap();
+        assert!(rows.iter().all(|row| row.final_world_digest.is_some()));
+        let runtime = spec.to_smoke_spec().unwrap();
+        let protocol = &rows[0].protocol_digest;
+        validate_result_matrix(&rows, &runtime, protocol, &build)
+            .expect("current complete terminal evidence");
+
+        let mut historical_rows = rows.clone();
+        for row in &mut historical_rows {
+            row.final_world_digest = None;
+            // Match the historical manifest contract: hash the canonical row with
+            // an empty manifest field, without inventing missing terminal evidence.
+            row.manifest_digest.clear();
+            row.manifest_digest = blake3::hash(&serde_json::to_vec(row).unwrap())
+                .to_hex()
+                .to_string();
+        }
+        let historical = TournamentResultRow::serialize_jsonl(&historical_rows).unwrap();
+        assert!(!historical.contains("final_world_digest"));
+        let decoded = TournamentResultRow::deserialize_jsonl(&historical)
+            .expect("historical aggregate-only rows remain inspectable");
+        assert!(decoded.iter().all(|row| row.final_world_digest.is_none()));
+        assert!(
+            !TournamentResultRow::serialize_jsonl(&decoded)
+                .unwrap()
+                .contains("final_world_digest")
+        );
+        let error = validate_result_matrix(&decoded, &runtime, protocol, &build)
+            .expect_err("historical scorecards cannot be promoted to terminal-state verification");
+        assert!(error.to_string().contains("terminal"), "{error}");
+    }
+
+    #[test]
+    fn open_world_recovery_keeps_unattributed_newcomers_in_population_denominators() {
+        let directory = tempfile::tempdir().expect("open-world recovery fixtures");
+        let mut spec = specification();
+        spec.apply_cli_overrides(Some("mlp-a,mlp-b"), None, None, None)
+            .expect("distinct arms sharing one registered brain family");
+        spec.tournament.closed = false;
+        spec.smoke.as_mut().expect("smoke settings").closed = false;
+        let config = ScriptBotsConfig {
+            population_minimum: 0,
+            population_spawn_interval: 1,
+            population_spawn_count: 2,
+            population_crossover_chance: 0.0,
+            reproduction_energy_threshold: 0.0,
+            reproduction_partner_chance: 0.0,
+            ..small_world()
+        };
+        let build = BuildProvenanceV0::current();
+        let runtime = spec.to_smoke_spec().expect("open-world runtime spec");
+        let reports = PreparedTournament::new(&runtime, &config)
+            .expect("admit open-world arms")
+            .run(1)
+            .expect("real injected newcomers");
+        for report in &reports {
+            let attributed = report.agents_final.values().sum::<usize>();
+            assert!(
+                attributed > 0 && attributed < report.total_agents_final,
+                "the fixture needs live founders and unattributed newcomers"
+            );
+            for family in &report.plan.spawn_order {
+                let live = report.agents_final.get(family).copied().unwrap_or(0);
+                let expected = live as f64 / report.total_agents_final as f64;
+                assert_eq!(
+                    report.outcome.per_family[family.as_str()]
+                        .survival_share
+                        .to_bits(),
+                    expected.to_bits()
+                );
+            }
+        }
+        let clean = execute(&spec, &config, &build, 1, None, None).expect("open-world baseline");
+        let journal = directory.path().join("complete");
+        let first = execute(&spec, &config, &build, 2, Some(&journal), None)
+            .expect("open-world journal accepts its actual survival denominators");
+        assert_same_artifacts(&clean, &first);
+        let resumed = execute(&spec, &config, &build, 1, Some(&journal), None)
+            .expect("open-world completed matches resume");
+        assert_same_artifacts(&clean, &resumed);
+
+        let complete = snapshot(&journal);
+        let corrupted = directory.path().join("impossible-population");
+        copy_selected(&complete, &corrupted, |_| true);
+        let primary = complete
+            .keys()
+            .find(|name| name.starts_with("primary-"))
+            .expect("primary record");
+        rewrite_report(&corrupted.join(primary), |report| {
+            report.total_agents_final = report
+                .agents_final
+                .values()
+                .sum::<usize>()
+                .checked_sub(1)
+                .expect("attributed founders remain alive");
+        });
+        let output = directory.path().join("refused-artifacts");
+        let error = assert_refused_before_output(
+            execute(&spec, &config, &build, 2, Some(&corrupted), Some(&output)),
+            &output,
+        );
+        assert!(error.to_string().contains("population"), "{error}");
+    }
+}
+
 #[test]
 fn matches_reproduce_byte_identical_outcomes() {
     let spec = two_family_spec(150);
@@ -56,6 +952,11 @@ fn matches_reproduce_byte_identical_outcomes() {
             first.config_digest, second.config_digest,
             "the config digest must be stable across invocations"
         );
+        assert_eq!(first.final_world_digest, second.final_world_digest);
+        first.final_world_digest.validate_contract().unwrap();
+        assert_eq!(first.final_world_digest.tick.0, spec.ticks);
+        assert!(first.final_world_digest.evaluator_state_covered);
+        assert!(first.final_world_digest.factory_state_covered);
     }
 }
 
@@ -149,6 +1050,10 @@ fn run_tournament_reproduces_identical_report_sets() {
     for (a, b) in first.iter().zip(second.iter()) {
         assert_eq!(a.outcome, b.outcome, "report sets are byte-identical");
         assert_eq!(a.config_digest, b.config_digest);
+        assert_eq!(
+            a.final_world_digest, b.final_world_digest,
+            "parallel execution changed terminal science"
+        );
     }
     assert!(
         first
@@ -156,6 +1061,160 @@ fn run_tournament_reproduces_identical_report_sets() {
             .all(|report| report.config_digest == first[0].config_digest),
         "every arm ran the same effective config"
     );
+}
+
+#[test]
+fn prepared_tournament_freezes_layer_contents_and_real_match_outcomes() {
+    let directory = tempfile::tempdir().expect("configuration directory");
+    let layer = directory.path().join("ecology.toml");
+    std::fs::write(&layer, "reproduction_energy_threshold = 0.0\n")
+        .expect("initial reproduction-disabled layer");
+    let mut spec = two_family_spec(1);
+    spec.seeds = vec![42, 137];
+    spec.config_layers.push(layer.clone());
+    let base = ScriptBotsConfig {
+        reproduction_cooldown: 1,
+        reproduction_attempt_interval: 0,
+        reproduction_attempt_chance: 1.0,
+        reproduction_energy_cost: 0.0,
+        reproduction_partner_chance: 0.0,
+        ..small_world()
+    };
+    let prepared = PreparedTournament::new(&spec, &base).expect("freeze original inputs");
+    assert_eq!(
+        prepared.config().reproduction_energy_threshold.to_bits(),
+        0.0_f32.to_bits()
+    );
+    let serial = prepared.run(1).expect("original independent worlds");
+    assert_eq!(serial.len(), 4, "two seeds by two order assignments");
+    assert!(serial.iter().all(|report| {
+        report
+            .outcome
+            .per_family
+            .values()
+            .all(|family| family.max_lineage_depth == 0)
+    }));
+
+    // A real file edit must affect only a new admission, not the second
+    // independent execution of an already prepared scientific protocol.
+    std::fs::write(&layer, "reproduction_energy_threshold = 0.1\n")
+        .expect("replace layer with reproduction-enabled ecology");
+    let parallel = prepared.run(2).expect("frozen inputs with two workers");
+    assert_eq!(serial.len(), parallel.len());
+    for ((first, repeated), expected_plan) in serial
+        .iter()
+        .zip(&parallel)
+        .zip(plan(&spec).expect("original match order"))
+    {
+        assert_eq!(first.plan, expected_plan);
+        assert_eq!(first.plan, repeated.plan);
+        assert_eq!(first.outcome, repeated.outcome);
+        assert_eq!(first.config_digest, repeated.config_digest);
+        assert_eq!(first.agents_final, repeated.agents_final);
+        assert_eq!(first.total_agents_final, repeated.total_agents_final);
+        assert_eq!(
+            first.initial_brain_source_scalars,
+            repeated.initial_brain_source_scalars
+        );
+        assert_eq!(
+            first.initial_genome_digests,
+            repeated.initial_genome_digests
+        );
+        assert_eq!(
+            first.initial_mutation_rates,
+            repeated.initial_mutation_rates
+        );
+    }
+
+    let fresh = PreparedTournament::new(&spec, &base).expect("admit changed ecology");
+    assert_eq!(
+        fresh.config().reproduction_energy_threshold.to_bits(),
+        0.1_f32.to_bits()
+    );
+    let changed = fresh.run(2).expect("new worlds consume the changed layer");
+    assert_eq!(changed.len(), serial.len());
+    for (original, changed) in serial.iter().zip(&changed) {
+        assert_eq!(original.plan, changed.plan);
+        assert_ne!(original.config_digest, changed.config_digest);
+        assert!(
+            changed
+                .outcome
+                .per_family
+                .values()
+                .any(|family| family.max_lineage_depth > 0),
+            "the changed layer must cause actual offspring, not merely a new label"
+        );
+    }
+}
+
+#[test]
+fn prepared_tournament_refuses_malformed_inputs_before_execution() {
+    let base = small_world();
+    let mut spec = two_family_spec(1);
+    spec.families[1] = MLP_A;
+    assert!(matches!(
+        PreparedTournament::new(&spec, &base),
+        Err(TournamentError::DuplicateFamilies { .. })
+    ));
+
+    let directory = tempfile::tempdir().expect("configuration directory");
+    let layer = directory.path().join("invalid.toml");
+    let mut spec = two_family_spec(1);
+    spec.config_layers.push(layer.clone());
+    assert!(matches!(
+        PreparedTournament::new(&spec, &base),
+        Err(TournamentError::ConfigLayer { .. })
+    ));
+    std::fs::write(&layer, "world_width = [").expect("malformed TOML");
+    assert!(matches!(
+        PreparedTournament::new(&spec, &base),
+        Err(TournamentError::ConfigLayer { .. })
+    ));
+    std::fs::write(&layer, "world_width = 0\n").expect("invalid world configuration");
+    let error = PreparedTournament::new(&spec, &base)
+        .expect_err("reject an invalid effective configuration at preparation");
+    assert!(matches!(
+        error,
+        TournamentError::UnbalancedOrders { ref reason }
+            if reason.contains("invalid tournament configuration")
+    ));
+}
+
+#[test]
+fn prepared_tournament_refuses_unavailable_families_before_execution() {
+    let base = small_world();
+    let mut spec = two_family_spec(1);
+    spec.families[1] = BrainKind::new("missing-adapter");
+    let error = PreparedTournament::new(&spec, &base)
+        .expect_err("an unknown family cannot enter an admitted tournament");
+    assert!(matches!(
+        error,
+        TournamentError::UnbalancedOrders { ref reason }
+            if reason.contains("missing-adapter") && reason.contains("no built-in adapter")
+    ));
+
+    #[cfg(not(feature = "brain-ft"))]
+    {
+        spec.families[1] = BrainKind::new("ft");
+        let error = PreparedTournament::new(&spec, &base)
+            .expect_err("Ft needs its compiled feature before admission");
+        assert!(matches!(
+            error,
+            TournamentError::UnavailableBrainFamily { ref family, ref reason }
+                if family == "ft" && reason.contains("brain-ft")
+        ));
+    }
+    #[cfg(not(feature = "neuro"))]
+    {
+        spec.families[1] = BrainKind::new("neuro");
+        let error = PreparedTournament::new(&spec, &base)
+            .expect_err("NeuroFlow needs its compiled feature before admission");
+        assert!(matches!(
+            error,
+            TournamentError::UnavailableBrainFamily { ref family, ref reason }
+                if family == "neuro" && reason.contains("neuro feature")
+        ));
+    }
 }
 
 #[test]
@@ -496,11 +1555,10 @@ fn neuroflow_leaderboard_retains_configured_topology_and_equal_parameter_refusal
         .expect("explicit NeuroFlow CLI entry");
     let config = configured_neuro_world();
     let build = BuildProvenanceV0::current();
-    let constrained =
-        execute_leaderboard_tournament(&spec, None, true, &config, &build, None, None, true, 1)
-            .expect_err(
-                "the 200-cell profile cannot certify the configured NeuroFlow architecture",
-            );
+    let constrained = execute_leaderboard_tournament(
+        &spec, None, true, &config, &build, None, None, true, 1, None,
+    )
+    .expect_err("the 200-cell profile cannot certify the configured NeuroFlow architecture");
     assert!(matches!(
         constrained,
         TournamentError::Publication { reason }
@@ -510,9 +1568,10 @@ fn neuroflow_leaderboard_retains_configured_topology_and_equal_parameter_refusal
     // Explicitly compare different architectures without retaining an equal-cell-count claim.
     spec.parameters = None;
     spec.tournament.title = "Configured NeuroFlow architecture comparison".to_owned();
-    let outcome =
-        execute_leaderboard_tournament(&spec, None, true, &config, &build, None, None, true, 2)
-            .expect("configured NeuroFlow leaderboard with an independent identical rerun");
+    let outcome = execute_leaderboard_tournament(
+        &spec, None, true, &config, &build, None, None, true, 2, None,
+    )
+    .expect("configured NeuroFlow leaderboard with an independent identical rerun");
     assert_eq!(outcome.total_matches, 4);
     assert_eq!(outcome.eligible_rows, 8);
     assert_eq!(outcome.excluded_rows, 0);
@@ -690,6 +1749,7 @@ fn ft_leaderboard_carries_topology_provenance_and_keeps_profile_constraints() {
         None,
         true,
         1,
+        None,
     )
     .expect_err("the pinned 200-cell profile is not a dense Ft architecture");
     assert!(matches!(
@@ -714,6 +1774,7 @@ fn ft_leaderboard_carries_topology_provenance_and_keeps_profile_constraints() {
         None,
         true,
         2,
+        None,
     )
     .expect("complete real Ft leaderboard and repeated-execution check");
     assert_eq!(outcome.total_matches, 4);

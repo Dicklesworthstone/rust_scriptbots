@@ -33,6 +33,20 @@ use std::io::Read;
 use std::path::PathBuf;
 
 const MAX_ANALYSIS_BUNDLE_MANIFEST_BYTES: usize = 512 * 1_024;
+/// Maximum automatic corrections after the initial experiment proposal.
+/// Every correction still consumes the session's ordinary token and iteration budgets.
+pub const MAX_PROPOSAL_REPAIR_ATTEMPTS: usize = 2;
+
+/// A rejected proposal retained with its complete canonical error set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProposalRejection {
+    /// Identity of the exact rejected tool arguments.
+    pub proposal_id: String,
+    /// Complete ordered validation errors; empty for schema or configuration refusals.
+    pub errors: Vec<SpecError>,
+    /// Actionable explanation, also sent to the model on a repair turn.
+    pub message: String,
+}
 
 /// State machine phases for autonomous lab execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -575,6 +589,15 @@ pub enum LabError {
     /// The notebook rejected statistical or run provenance.
     #[error("lab notebook failed: {0}")]
     Notebook(#[source] NotebookRenderError),
+    /// Reporting failed while preserving an earlier terminal lab failure.
+    #[error("{failure}; partial report also failed: {report}")]
+    PartialReport {
+        /// Original execution, provider, or proposal failure.
+        #[source]
+        failure: Box<Self>,
+        /// Failure to materialize the partial report.
+        report: Box<Self>,
+    },
 }
 
 /// Autonomous lab assistant state machine runner (bd-16g.1.3).
@@ -605,6 +628,10 @@ pub struct LabStateMachine {
     client: Box<dyn LlmClient>,
     executor: Box<dyn ExperimentExecutor>,
     notebook_root: Option<PathBuf>,
+    proposal_rejections: Vec<ProposalRejection>,
+    proposal_repairs_started: usize,
+    proposal_input: Option<serde_json::Value>,
+    repair_pending: bool,
 }
 
 impl LabStateMachine {
@@ -642,6 +669,18 @@ impl LabStateMachine {
         self
     }
 
+    /// Rejections retained from the initial proposal and its bounded repair turns.
+    #[must_use]
+    pub fn proposal_rejections(&self) -> &[ProposalRejection] {
+        &self.proposal_rejections
+    }
+
+    /// Repair provider calls actually started, excluding the initial proposal.
+    #[must_use]
+    pub const fn proposal_repairs_started(&self) -> usize {
+        self.proposal_repairs_started
+    }
+
     fn with_executor_and_notebook_root(
         client: Box<dyn LlmClient>,
         budget: LabBudget,
@@ -669,6 +708,10 @@ impl LabStateMachine {
             client,
             executor,
             notebook_root,
+            proposal_rejections: Vec::new(),
+            proposal_repairs_started: 0,
+            proposal_input: None,
+            repair_pending: false,
         }
     }
 
@@ -677,18 +720,33 @@ impl LabStateMachine {
     /// # Errors
     ///
     /// Returns a typed provider, validation, planning, budget, or execution
-    /// error. No executor call is possible before `Validate` succeeds.
+    /// error. A proposal refusal with phase `Propose` and a pending repair is
+    /// recoverable by the next step; [`Self::run_to_completion`] drives those
+    /// bounded corrections automatically. No executor call is possible before
+    /// `Validate` succeeds.
     pub fn step(&mut self) -> Result<LabPhase, LabError> {
-        self.iterations += 1;
-        if self.iterations > self.budget.max_iterations
-            && !matches!(self.phase, LabPhase::Report | LabPhase::Finished)
-        {
-            self.failure_reason = Some(format!(
-                "iteration budget exhausted after {} transitions (limit {})",
-                self.iterations, self.budget.max_iterations
-            ));
-            self.phase = LabPhase::Report;
-            return Ok(self.phase);
+        if self.phase == LabPhase::Propose {
+            // Reopening a session starts new scientific work. Even admission or
+            // provider failures must not reuse an earlier proposal's results.
+            // Rejected arguments and diagnostics remain available for repair.
+            self.spec = None;
+            self.validated_spec = None;
+            self.proposal_id = None;
+            self.run_summaries.clear();
+            self.analysis = None;
+            self.rendered_notebook = None;
+            self.notebook_path = None;
+        }
+        if !matches!(self.phase, LabPhase::Report | LabPhase::Finished) {
+            if self.iterations >= self.budget.max_iterations {
+                self.failure_reason = Some(self.with_proposal_rejections(format!(
+                    "iteration budget exhausted after {} transitions (limit {})",
+                    self.iterations, self.budget.max_iterations
+                )));
+                self.phase = LabPhase::Report;
+                return Ok(self.phase);
+            }
+            self.iterations += 1;
         }
 
         let transition = match self.phase {
@@ -700,10 +758,59 @@ impl LabStateMachine {
             LabPhase::Finished => Ok(()),
         };
         if let Err(error) = &transition {
-            self.failure_reason = Some(error.to_string());
+            self.failure_reason = Some(self.with_proposal_rejections(error.to_string()));
         }
         transition?;
         Ok(self.phase)
+    }
+
+    fn with_proposal_rejections(&self, reason: String) -> String {
+        if self.proposal_rejections.is_empty() {
+            return reason;
+        }
+        let mut rendered = format!(
+            "{reason}\nProposal corrections started: {} / {MAX_PROPOSAL_REPAIR_ATTEMPTS}.",
+            self.proposal_repairs_started
+        );
+        for rejected in &self.proposal_rejections {
+            rendered.push_str("\nRejected proposal ");
+            rendered.push_str(&rejected.proposal_id);
+            rendered.push_str(": ");
+            rendered.push_str(&rejected.message);
+        }
+        rendered
+    }
+
+    fn reject_proposal(&mut self, error: LabError) -> LabError {
+        let errors = match &error {
+            LabError::Validation { errors, .. } => errors.clone(),
+            _ => Vec::new(),
+        };
+        // Manual callers can reopen the public phase. Retained diagnostics still
+        // stay bounded to the initial proposal plus its two corrections.
+        if self.proposal_rejections.len() <= MAX_PROPOSAL_REPAIR_ATTEMPTS {
+            self.proposal_rejections.push(ProposalRejection {
+                proposal_id: self.proposal_id.clone().unwrap_or_default(),
+                errors,
+                message: error.to_string(),
+            });
+        }
+        self.repair_pending = self.proposal_repairs_started < MAX_PROPOSAL_REPAIR_ATTEMPTS;
+        self.phase = if self.repair_pending {
+            LabPhase::Propose
+        } else {
+            LabPhase::Report
+        };
+        tracing::warn!(
+            phase = "validate",
+            proposal_id = self.proposal_id.as_deref().unwrap_or("unavailable"),
+            repairs_started = self.proposal_repairs_started,
+            repair_limit = MAX_PROPOSAL_REPAIR_ATTEMPTS,
+            decision = if self.repair_pending { "repair" } else { "abandon" },
+            rationale = %error,
+            "lab proposal rejected without allocating scientific work"
+        );
+        error
     }
 
     fn propose(&mut self) -> Result<(), LabError> {
@@ -715,7 +822,7 @@ impl LabStateMachine {
                 allowed: self.budget.max_tokens,
             });
         }
-        let user_content = match &self.goal {
+        let mut user_content = match &self.goal {
             Some(goal) if !goal.trim().is_empty() => {
                 format!(
                     "Propose one matched-seed experiment within the supplied schema to investigate this goal:\n\n{}",
@@ -724,6 +831,27 @@ impl LabStateMachine {
             }
             _ => "Propose one matched-seed experiment within the supplied schema.".to_owned(),
         };
+        if self.repair_pending {
+            let Some(rejection) = self.proposal_rejections.last() else {
+                self.phase = LabPhase::Report;
+                return Err(LabError::State("proposal repair has no retained refusal".to_owned()));
+            };
+            let feedback = serde_json::json!({
+                "rejected_proposal": self.proposal_input,
+                "validation_errors": rejection.errors,
+                "refusal": rejection.message,
+                "remaining_runs": self.budget.max_runs.saturating_sub(self.runs_spent),
+                "remaining_ticks": self.budget.max_ticks.saturating_sub(self.ticks_spent),
+                "repair_attempt": self.proposal_repairs_started + 1,
+                "repair_limit": MAX_PROPOSAL_REPAIR_ATTEMPTS,
+            });
+            user_content.push_str(
+                "\n\nThe previous proposal was refused before any runs were started. \
+                 Correct every reported error and call propose_experiment once with a complete \
+                 replacement proposal. Rejected arguments and validator feedback follow as JSON:\n",
+            );
+            user_content.push_str(&feedback.to_string());
+        }
         let request = LlmRequest {
             system: "You propose bounded, falsifiable ScriptBots experiments. Call the offered \
                      tool exactly once; prose is not an experiment. Config factors, brain families \
@@ -742,9 +870,18 @@ impl LabStateMachine {
             tools: vec![propose_experiment_tool()?],
             max_tokens: u32::try_from(remaining_tokens.min(2_048)).unwrap_or(2_048),
         };
+        if self.repair_pending {
+            self.proposal_repairs_started += 1;
+            self.repair_pending = false;
+        }
         let response = match self.client.complete(&request) {
             Ok(resp) => resp,
             Err(err) => {
+                if let Some(usage) = err.partial_usage() {
+                    let used = usize::try_from(u64::from(usage.input) + u64::from(usage.output))
+                        .unwrap_or(usize::MAX);
+                    self.tokens_spent = self.tokens_spent.saturating_add(used);
+                }
                 self.phase = LabPhase::Report;
                 return Err(LabError::Llm(err));
             }
@@ -776,6 +913,13 @@ impl LabStateMachine {
             return Err(LabError::ProposalToolCall { found: 1 });
         }
         let proposal_id = stable_value_id(&call.arguments);
+        self.proposal_input = Some(call.arguments.clone());
+        // The newly observed arguments replace the current proposal even when
+        // schema decoding fails. Earlier refusals remain in their own history.
+        self.proposal_id = Some(proposal_id.clone());
+        self.spec = None;
+        self.validated_spec = None;
+        self.validation_errors.clear();
         let spec: ExperimentSpec = match serde_json::from_value(call.arguments) {
             Ok(spec) => spec,
             Err(error) => {
@@ -795,8 +939,7 @@ impl LabStateMachine {
                     "lab proposal failed canonical schema decoding"
                 );
                 self.proposal_id = Some(proposal_id);
-                self.phase = LabPhase::Report;
-                return Err(LabError::InvalidProposal(error.to_string()));
+                return Err(self.reject_proposal(LabError::InvalidProposal(error.to_string())));
             }
         };
         let knob_names: Vec<String> = spec.factors.iter().map(|f| f.knob_path.clone()).collect();
@@ -871,21 +1014,20 @@ impl LabStateMachine {
                     );
                 }
                 self.validation_errors.clone_from(&errors);
-                self.phase = LabPhase::Report;
-                return Err(LabError::Validation {
+                let error = LabError::Validation {
                     rendered: render_errors(&errors),
                     errors,
-                });
+                };
+                return Err(self.reject_proposal(error));
             }
         };
         for (arm_index, arm) in validated.arms.iter().enumerate() {
-            validate_scenario_arm(&arm.config_overrides).map_err(|reason| {
-                self.phase = LabPhase::Report;
-                LabError::InvalidExecutionPlan {
+            if let Err(reason) = validate_scenario_arm(&arm.config_overrides) {
+                return Err(self.reject_proposal(LabError::InvalidExecutionPlan {
                     arm: arm_index,
                     reason,
-                }
-            })?;
+                }));
+            }
         }
         if self.executed_spec_hashes.contains(&validated.spec_id) {
             self.phase = LabPhase::Report;
@@ -930,6 +1072,7 @@ impl LabStateMachine {
             );
         }
         self.validation_errors.clear();
+        self.failure_reason = None;
         self.validated_spec = Some(validated);
         self.phase = LabPhase::Execute;
         Ok(())
@@ -1085,6 +1228,9 @@ impl LabStateMachine {
     }
 
     fn report(&mut self) -> Result<(), LabError> {
+        // Reporting is terminal even if an artifact cannot be written. Preserve
+        // the in-memory report, but never advertise a path that failed admission.
+        self.phase = LabPhase::Finished;
         let (Some(validated), Some(analysis)) =
             (self.validated_spec.as_ref(), self.analysis.as_ref())
         else {
@@ -1103,32 +1249,24 @@ impl LabStateMachine {
                 Ok(rendered) => rendered,
                 Err(_) => self.generate_notebook(),
             };
+            self.rendered_notebook = Some(rendered);
             if let Some(root) = &self.notebook_root {
                 let report_id = self
                     .proposal_id
                     .as_deref()
                     .unwrap_or("unvalidated-proposal");
                 let directory = root.join(report_id).join("notebook");
-                let path = match NotebookRenderer::render_notebook(
+                let path = NotebookRenderer::render_notebook(
                     report_id,
                     goal,
                     &[],
                     &[],
                     &directory,
                     &context,
-                ) {
-                    Ok(path) => Some(path),
-                    Err(_) => {
-                        let _ = std::fs::create_dir_all(&directory);
-                        let notebook_file = directory.join("notebook.md");
-                        let _ = std::fs::write(&notebook_file, &rendered);
-                        Some(notebook_file)
-                    }
-                };
-                self.notebook_path = path;
+                )
+                .map_err(LabError::Notebook)?;
+                self.notebook_path = Some(path);
             }
-            self.rendered_notebook = Some(rendered);
-            self.phase = LabPhase::Finished;
             return Ok(());
         };
         let known_runs = run_refs(&self.run_summaries);
@@ -1279,9 +1417,19 @@ impl LabStateMachine {
         while self.phase != LabPhase::Finished {
             let phase = match self.step() {
                 Ok(phase) => phase,
+                Err(
+                    LabError::Validation { .. }
+                    | LabError::InvalidProposal(_)
+                    | LabError::InvalidExecutionPlan { .. },
+                ) if self.phase == LabPhase::Propose && self.repair_pending => continue,
                 Err(error) => {
                     if self.phase == LabPhase::Report {
-                        let _ = self.report();
+                        if let Err(report) = self.report() {
+                            return Err(LabError::PartialReport {
+                                failure: Box::new(error),
+                                report: Box::new(report),
+                            });
+                        }
                     }
                     return Err(error);
                 }
@@ -1311,6 +1459,30 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::sync::{Arc, Mutex};
+
+    type RecordedRequests = Arc<Mutex<Vec<LlmRequest>>>;
+
+    struct RecordingClient {
+        client: ScriptedClient,
+        requests: RecordedRequests,
+    }
+
+    impl LlmClient for RecordingClient {
+        fn complete(
+            &self,
+            request: &LlmRequest,
+        ) -> Result<crate::lab::llm::LlmResponse, LlmError> {
+            self.requests
+                .lock()
+                .map_err(|error| LlmError::Transport(error.to_string()))?
+                .push(request.clone());
+            self.client.complete(request)
+        }
+
+        fn model_id(&self) -> &str {
+            self.client.model_id()
+        }
+    }
 
     #[derive(Debug)]
     struct RecordingExecutor {
@@ -1429,6 +1601,423 @@ mod tests {
         )
     }
 
+    fn repair_state_machine(
+        turns: Vec<ScriptedTurn>,
+        marker: PathBuf,
+        calls: Arc<Mutex<Vec<ValidatedSpec>>>,
+    ) -> (LabStateMachine, RecordedRequests) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let client = RecordingClient {
+            client: ScriptedClient::new("offline-scripted", turns),
+            requests: Arc::clone(&requests),
+        };
+        let runner = LabStateMachine::with_executor(
+            Box::new(client),
+            LabBudget {
+                max_runs: 64,
+                max_ticks: 10_000,
+                max_tokens: 1_000,
+                max_iterations: 10,
+            },
+            Box::new(RecordingExecutor { calls, marker }),
+        );
+        (runner, requests)
+    }
+
+    #[test]
+    fn proposal_repair_sends_all_errors_and_executes_only_the_valid_replacement() {
+        let temp = tempfile::tempdir().expect("temporary repair root");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let marker = temp.path().join("accepted-only");
+        let mut rejected = valid_input();
+        rejected["falsifier"] = serde_json::json!("");
+        rejected["metrics"] = serde_json::json!(["vibes"]);
+        rejected["factors"][0]["knob_path"] = serde_json::json!("unknown.knob");
+        let (mut lab, requests) = repair_state_machine(
+            vec![tool_turn(rejected.clone()), tool_turn(valid_input())],
+            marker.clone(),
+            Arc::clone(&calls),
+        );
+        assert_eq!(lab.step().unwrap(), LabPhase::Validate);
+        let error = lab.step().expect_err("invalid proposal is observable");
+        let LabError::Validation { errors, rendered } = error else {
+            panic!("expected a canonical validation refusal");
+        };
+        assert_eq!(
+            errors.iter().map(SpecError::code).collect::<Vec<_>>(),
+            ["empty_falsifier", "unknown_metric", "unknown_knob"]
+        );
+        assert_eq!(lab.phase, LabPhase::Propose);
+        assert_eq!(lab.proposal_repairs_started(), 0);
+        assert_eq!((lab.runs_spent, lab.ticks_spent), (0, 0));
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!marker.exists());
+
+        assert_eq!(lab.step().unwrap(), LabPhase::Validate);
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[1].tools, captured[0].tools);
+        assert_eq!(captured[1].max_tokens, 990);
+        let prompt = &captured[1].messages[0].content;
+        let feedback: serde_json::Value = serde_json::from_str(
+            prompt.split_once("follow as JSON:\n").expect("repair feedback").1,
+        )
+        .unwrap();
+        assert_eq!(feedback["rejected_proposal"], rejected);
+        assert_eq!(
+            feedback["validation_errors"],
+            serde_json::to_value(&errors).unwrap()
+        );
+        assert!(feedback["refusal"].as_str().unwrap().contains(&rendered));
+        assert_eq!(feedback["remaining_runs"], 64);
+        assert_eq!(feedback["remaining_ticks"], 10_000);
+        assert_eq!(feedback["repair_attempt"], 1);
+        drop(captured);
+        assert_eq!(lab.proposal_repairs_started(), 1);
+        assert_eq!(lab.tokens_spent, 20);
+        assert_eq!(lab.step().unwrap(), LabPhase::Execute);
+        assert!(lab.validation_errors.is_empty());
+        assert!(lab.failure_reason.is_none());
+        assert_eq!(lab.run_to_completion().unwrap(), LabPhase::Finished);
+        let executed = calls.lock().unwrap();
+        assert_eq!(executed.len(), 1);
+        assert_eq!(executed[0].seeds, [41, 42]);
+        assert_eq!(executed[0].spec.metrics, ["alive_agents"]);
+        assert_eq!((lab.runs_spent, lab.ticks_spent), (4, 8));
+        assert_eq!(lab.proposal_rejections()[0].errors, errors);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn proposal_repair_abandons_after_two_corrections_and_retains_every_refusal() {
+        let temp = tempfile::tempdir().expect("temporary repair root");
+        let marker = temp.path().join("never-executed");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rejected = valid_input();
+        rejected["metrics"] = serde_json::json!(["unmeasured_outcome"]);
+        let (mut lab, requests) = repair_state_machine(
+            vec![
+                tool_turn(rejected.clone()),
+                tool_turn(rejected.clone()),
+                tool_turn(rejected),
+                tool_turn(valid_input()),
+            ],
+            marker.clone(),
+            Arc::clone(&calls),
+        );
+        assert!(matches!(
+            lab.run_to_completion(),
+            Err(LabError::Validation { .. })
+        ));
+        assert_eq!(lab.phase, LabPhase::Finished);
+        assert_eq!(lab.proposal_repairs_started(), 2);
+        assert_eq!(lab.proposal_rejections().len(), 3);
+        assert_eq!(requests.lock().unwrap().len(), 3, "fourth turn stays unused");
+        assert_eq!(lab.tokens_spent, 30);
+        assert_eq!((lab.runs_spent, lab.ticks_spent), (0, 0));
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(!marker.exists());
+        let report = lab.rendered_notebook.as_deref().unwrap();
+        assert!(report.contains("Proposal corrections started\\: 2 / 2"));
+        for rejection in lab.proposal_rejections() {
+            assert!(report.contains(&rejection.proposal_id));
+            assert_eq!(rejection.errors.len(), 1);
+            assert_eq!(rejection.errors[0].code(), "unknown_metric");
+        }
+    }
+
+    #[test]
+    fn proposal_repair_can_correct_schema_errors_without_running_malformed_input() {
+        let temp = tempfile::tempdir().expect("temporary repair root");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rejected = valid_input();
+        rejected["target_knobs"] = serde_json::json!({"food_growth_rate": 0.2});
+        let (mut lab, requests) = repair_state_machine(
+            vec![tool_turn(rejected.clone()), tool_turn(valid_input())],
+            temp.path().join("accepted-only"),
+            Arc::clone(&calls),
+        );
+        assert!(matches!(
+            lab.step(),
+            Err(LabError::InvalidProposal(message)) if message.contains("target_knobs")
+        ));
+        assert_eq!(lab.phase, LabPhase::Propose);
+        assert!(lab.spec.is_none());
+        assert!(lab.validated_spec.is_none());
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(lab.run_to_completion().unwrap(), LabPhase::Finished);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(lab.proposal_repairs_started(), 1);
+        assert_eq!(lab.proposal_rejections().len(), 1);
+        assert!(lab.proposal_rejections()[0].errors.is_empty());
+        let captured = requests.lock().unwrap();
+        let feedback: serde_json::Value = serde_json::from_str(
+            captured[1].messages[0]
+                .content
+                .split_once("follow as JSON:\n")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(feedback["rejected_proposal"], rejected);
+        assert!(feedback["refusal"].as_str().unwrap().contains("target_knobs"));
+    }
+
+    #[test]
+    fn malformed_repair_cannot_report_the_previous_proposal_as_current() {
+        let temp = tempfile::tempdir().expect("temporary repair root");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rejected = valid_input();
+        rejected["hypothesis"] = serde_json::json!("prior invalid hypothesis");
+        rejected["falsifier"] = serde_json::json!("");
+        let mut malformed = valid_input();
+        malformed["target_knobs"] = serde_json::json!({});
+        let malformed_id = stable_value_id(&malformed);
+        let (mut lab, _) = repair_state_machine(
+            vec![
+                tool_turn(rejected),
+                tool_turn(malformed.clone()),
+                tool_turn(malformed),
+            ],
+            temp.path().join("never-executed"),
+            Arc::clone(&calls),
+        );
+        assert_eq!(lab.step().unwrap(), LabPhase::Validate);
+        assert!(matches!(lab.step(), Err(LabError::Validation { .. })));
+        assert_eq!(lab.spec.as_ref().unwrap().hypothesis, "prior invalid hypothesis");
+        assert!(matches!(lab.step(), Err(LabError::InvalidProposal(_))));
+        assert_eq!(lab.proposal_id.as_deref(), Some(malformed_id.as_str()));
+        assert!(lab.spec.is_none());
+        assert!(lab.validated_spec.is_none());
+        assert!(lab.validation_errors.is_empty());
+        assert!(matches!(
+            lab.run_to_completion(),
+            Err(LabError::InvalidProposal(_))
+        ));
+        let report = lab.rendered_notebook.as_deref().unwrap();
+        assert!(report.contains("No validated experiment hypothesis is available"));
+        assert!(!report.contains("prior invalid hypothesis"));
+        assert_eq!(lab.proposal_rejections()[0].errors[0].code(), "empty_falsifier");
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!((lab.runs_spent, lab.ticks_spent), (0, 0));
+    }
+
+    #[test]
+    fn proposal_repair_provider_failures_are_terminal_and_charge_partial_usage() {
+        let cases = [
+            (ScriptedTurn::from_raw("{truncated"), "invalid response", 10),
+            (
+                ScriptedTurn::from_body(serde_json::json!({
+                    "stop_reason": "refusal",
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                    "content": []
+                })),
+                "model refused",
+                10,
+            ),
+            (
+                ScriptedTurn::from_status(
+                    500,
+                    r#"{"error":{"message":"partial response failed"},"usage":{"input_tokens":7,"output_tokens":3}}"#,
+                ),
+                "partial response failed",
+                20,
+            ),
+        ];
+        for (failure, expected, tokens) in cases {
+            let temp = tempfile::tempdir().expect("temporary repair root");
+            let marker = temp.path().join("never-executed");
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut rejected = valid_input();
+            rejected["falsifier"] = serde_json::json!("");
+            let (mut lab, requests) = repair_state_machine(
+                vec![tool_turn(rejected), failure, tool_turn(valid_input())],
+                marker.clone(),
+                Arc::clone(&calls),
+            );
+            let error = lab.run_to_completion().expect_err("provider failure is terminal");
+            assert!(matches!(error, LabError::Llm(_)));
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(requests.lock().unwrap().len(), 2);
+            assert_eq!(lab.proposal_repairs_started(), 1);
+            assert_eq!(lab.tokens_spent, tokens);
+            assert_eq!(lab.phase, LabPhase::Finished);
+            assert_eq!((lab.runs_spent, lab.ticks_spent), (0, 0));
+            assert!(calls.lock().unwrap().is_empty());
+            assert!(!marker.exists());
+            assert!(lab.rendered_notebook.as_deref().unwrap().contains("Rejected proposal"));
+            assert_eq!(lab.proposal_rejections()[0].errors[0].code(), "empty_falsifier");
+        }
+    }
+
+    #[test]
+    fn proposal_repair_respects_remaining_token_and_iteration_admission() {
+        for token_limit in [true, false] {
+            let temp = tempfile::tempdir().expect("temporary repair root");
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut rejected = valid_input();
+            rejected["falsifier"] = serde_json::json!("");
+            let (mut lab, requests) = repair_state_machine(
+                vec![tool_turn(rejected), tool_turn(valid_input())],
+                temp.path().join("never-executed"),
+                Arc::clone(&calls),
+            );
+            if token_limit {
+                lab.budget.max_tokens = 10;
+                assert!(matches!(
+                    lab.run_to_completion(),
+                    Err(LabError::TokenBudgetExceeded { used: 10, allowed: 10 })
+                ));
+            } else {
+                lab.budget.max_iterations = 2;
+                assert_eq!(lab.run_to_completion().unwrap(), LabPhase::Finished);
+                assert!(lab.failure_reason.as_deref().unwrap().contains("iteration budget"));
+            }
+            assert_eq!(requests.lock().unwrap().len(), 1, "no unfunded correction call");
+            assert_eq!(lab.proposal_repairs_started(), 0);
+            assert_eq!(lab.tokens_spent, 10);
+            assert!(lab.iterations <= lab.budget.max_iterations);
+            assert_eq!((lab.runs_spent, lab.ticks_spent), (0, 0));
+            assert!(calls.lock().unwrap().is_empty());
+            assert!(lab.rendered_notebook.is_some());
+        }
+    }
+
+    #[test]
+    fn proposal_repair_report_failure_preserves_both_errors_and_no_false_path() {
+        let temp = tempfile::tempdir().expect("temporary repair root");
+        let blocked_root = temp.path().join("existing-file");
+        fs::write(&blocked_root, b"retained evidence").unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut rejected = valid_input();
+        rejected["falsifier"] = serde_json::json!("");
+        let (mut lab, _) = repair_state_machine(
+            vec![tool_turn(rejected); 3],
+            temp.path().join("never-executed"),
+            Arc::clone(&calls),
+        );
+        lab.notebook_root = Some(blocked_root.clone());
+        let error = lab.run_to_completion().expect_err("partial report cannot be written");
+        let LabError::PartialReport { failure, report } = error else {
+            panic!("both proposal and report failures must be observable");
+        };
+        assert!(matches!(*failure, LabError::Validation { .. }));
+        assert!(matches!(*report, LabError::Notebook(_)));
+        assert_eq!(lab.phase, LabPhase::Finished);
+        assert!(lab.notebook_path().is_none());
+        assert!(lab.rendered_notebook.is_some());
+        assert_eq!(fs::read(blocked_root).unwrap(), b"retained evidence");
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reopened_session_failures_do_not_reuse_prior_science_or_report_paths() {
+        struct RefusingExecutor;
+
+        impl ExperimentExecutor for RefusingExecutor {
+            fn execute(&self, _spec: &ValidatedSpec) -> Result<ExecutionReceipt, String> {
+                Err("replacement execution failed".to_owned())
+            }
+        }
+
+        for stage in ["provider", "execution", "analysis", "iterations"] {
+            let temp = tempfile::tempdir().expect("temporary reopened session");
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut replacement = valid_input();
+            replacement["hypothesis"] = serde_json::json!("replacement hypothesis");
+            replacement["falsifier"] = serde_json::json!("replacement outcome is unchanged");
+            replacement["seeds"]["base"] = serde_json::json!(101);
+            if stage == "analysis" {
+                // The executor fixture emits only alive_agents, so a different
+                // admissible metric must be refused by the real analysis path.
+                replacement["metrics"] = serde_json::json!(["average_energy"]);
+            }
+            let second_turn = if stage == "provider" {
+                ScriptedTurn::from_status(
+                    400,
+                    r#"{"error":{"message":"replacement provider failed"}}"#,
+                )
+            } else {
+                tool_turn(replacement)
+            };
+            let (mut lab, requests) = repair_state_machine(
+                vec![tool_turn(valid_input()), second_turn],
+                temp.path().join("executed"),
+                Arc::clone(&calls),
+            );
+            assert_eq!(lab.run_to_completion().unwrap(), LabPhase::Finished);
+            let prior_spec_id = lab.validated_spec.as_ref().unwrap().spec_id.clone();
+            let prior_hashes = lab.executed_spec_hashes.clone();
+            let prior_repairs = lab.proposal_repairs_started();
+            let prior_report = lab.generate_notebook();
+            assert!(prior_report.contains("Estimator**: paired_difference"));
+            // Represent an already retained public report path without making
+            // the synthetic executor claim production bundle artifacts.
+            let prior_path = temp.path().join("prior-notebook.md");
+            fs::write(&prior_path, &prior_report).unwrap();
+            lab.notebook_path = Some(prior_path.clone());
+            if stage == "execution" {
+                lab.executor = Box::new(RefusingExecutor);
+            } else if stage == "iterations" {
+                lab.budget.max_iterations = lab.iterations;
+            }
+            lab.goal = Some("replacement hypothesis".to_owned());
+            lab.phase = LabPhase::Propose;
+
+            let result = lab.run_to_completion();
+            match stage {
+                "provider" => assert!(matches!(result, Err(LabError::Llm(_)))),
+                "execution" => assert!(matches!(result, Err(LabError::Execution(_)))),
+                "analysis" => assert!(matches!(result, Err(LabError::Analysis(_)))),
+                "iterations" => {
+                    assert_eq!(result.unwrap(), LabPhase::Finished);
+                    assert!(
+                        lab.failure_reason.as_deref().unwrap().contains("iteration budget")
+                    );
+                }
+                _ => unreachable!("the fixture declares every failure stage"),
+            }
+            assert_eq!(lab.phase, LabPhase::Finished);
+            assert!(lab.analysis.is_none(), "{stage}: old analysis survived");
+            assert!(
+                lab.notebook_path().is_none(),
+                "{stage}: old report path survived"
+            );
+            let report = lab.generate_notebook();
+            assert!(report.contains("replacement hypothesis"));
+            assert!(report.contains("No completed cohort exists to reproduce"));
+            assert!(!report.contains("Estimator**"), "{stage}: prior effect leaked");
+            assert!(!report.contains(&prior_spec_id), "{stage}: prior spec leaked");
+            assert_eq!(fs::read_to_string(prior_path).unwrap(), prior_report);
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                if stage == "iterations" { 1 } else { 2 }
+            );
+            assert_eq!(lab.proposal_repairs_started(), prior_repairs);
+            assert!(lab.executed_spec_hashes.is_superset(&prior_hashes));
+            let charges = (lab.runs_spent, lab.ticks_spent, lab.tokens_spent);
+            if matches!(stage, "provider" | "iterations") {
+                assert_eq!(charges, (4, 8, 10));
+                assert!(lab.spec.is_none());
+                assert!(lab.validated_spec.is_none());
+                assert!(lab.proposal_id.is_none());
+            } else {
+                assert_eq!(charges, (8, 16, 20));
+            }
+            if stage == "analysis" {
+                assert_eq!(lab.run_summaries.len(), 4);
+                assert!(lab.run_summaries.iter().all(|run| run.seed >= 101));
+                assert_eq!(lab.executed_spec_hashes.len(), 2);
+            } else {
+                assert!(
+                    lab.run_summaries.is_empty(),
+                    "{stage}: prior summaries survived"
+                );
+                assert_eq!(lab.executed_spec_hashes, prior_hashes);
+            }
+        }
+    }
+
     #[test]
     fn zero_completed_runs_preserve_partial_budget_and_escape_failure() {
         let temp = tempfile::tempdir().expect("temp dir");
@@ -1483,6 +2072,10 @@ mod tests {
         let marker = temp.path().join("executor-called");
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut runner = state_machine(valid_input(), marker.clone(), Arc::clone(&calls));
+        runner.client = Box::new(ScriptedClient::new(
+            "offline-scripted",
+            vec![tool_turn(valid_input()); 3],
+        ));
         runner.budget.max_runs = 1;
         runner.notebook_root = Some(temp.path().to_path_buf());
         assert!(matches!(
@@ -2175,16 +2768,17 @@ mod tests {
                 "cost_exceeds_budget",
             ]
         );
-        assert_eq!(runner.phase, LabPhase::Report);
+        assert_eq!(runner.phase, LabPhase::Propose);
         assert_eq!(runner.runs_spent, 0);
         assert_eq!(runner.ticks_spent, 0);
         assert!(runner.validated_spec.is_none());
         assert!(calls.lock().expect("calls").is_empty());
         assert!(!marker.exists());
-        assert_eq!(
-            runner.step().expect("report terminates"),
-            LabPhase::Finished
-        );
+        assert!(matches!(
+            runner.run_to_completion(),
+            Err(LabError::Llm(LlmError::FixtureExhausted))
+        ));
+        assert_eq!(runner.phase, LabPhase::Finished);
         let report = runner
             .rendered_notebook
             .as_deref()
@@ -2234,7 +2828,7 @@ mod tests {
             Err(LabError::InvalidProposal(message)) if message.contains("target_knobs")
         ));
         assert!(runner.proposal_id.is_some());
-        assert_eq!(runner.phase, LabPhase::Report);
+        assert_eq!(runner.phase, LabPhase::Propose);
         assert_eq!(runner.runs_spent, 0);
         assert_eq!(runner.ticks_spent, 0);
         assert!(calls.lock().expect("calls").is_empty());

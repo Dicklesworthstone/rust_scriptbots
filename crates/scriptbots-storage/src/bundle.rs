@@ -1,14 +1,23 @@
 //! Portable deterministic run bundle assembly and verification.
 
 use crate::{PersistenceWatermarks, RunManifestRecord, StorageError, StorageReader};
-use serde::{Deserialize, Serialize};
+use serde::de::{self, SeqAccess, Visitor};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Deserializer as _, Serialize, Serializer as _};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Schema version tag for portable run bundles.
 pub const RUN_BUNDLE_SCHEMA_VERSION: &str = "scriptbots.run-bundle.v1";
+
+/// Replay artifact format with mandatory island identity on every event.
+///
+/// The bundle container is unchanged. Its event artifact explicitly versions the
+/// richer row schema so an old unscoped export cannot be mistaken for complete
+/// archipelago evidence, including when its byte digest is valid.
+pub const RUN_BUNDLE_REPLAY_EVENTS_FORMAT: &str = "scriptbots.replay-events.v2";
 
 fn hash_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
@@ -97,6 +106,12 @@ pub enum BundleError {
         /// Run identifier in the embedded manifest.
         manifest_run_id: String,
     },
+    /// The source revision or lockfile projection disagrees with the embedded run manifest.
+    #[error("bundle provenance field {0} differs from the embedded run manifest")]
+    ProvenanceProjectionMismatch(&'static str),
+    /// A caller-supplied artifact would occupy a role owned by the bundle assembler.
+    #[error("reserved bundle artifact name or type at {0}")]
+    ReservedArtifact(PathBuf),
     /// More than one entry names the same artifact path.
     #[error("bundle manifest lists artifact path more than once: {0}")]
     DuplicateArtifactPath(PathBuf),
@@ -232,8 +247,8 @@ fn validate_relative_path(relative_path: &str) -> Result<&Path, BundleError> {
 
 /// Write one artifact into the bundle and return its manifest entry.
 ///
-/// JSON exports and caller-supplied payloads share path validation, hashing and
-/// byte accounting here. The database image is copied from its leased descriptor.
+/// Caller-supplied payloads are already materialized. Database projections use
+/// `stage_projection` instead; the database image is copied from its leased descriptor.
 fn stage_artifact(
     bundle_dir: &Path,
     relative_path: &str,
@@ -266,6 +281,105 @@ fn stage_artifact(
         bytes_len: bytes.len() as u64,
         artifact_type: artifact_type.to_owned(),
     })
+}
+
+/// Hash the bytes accepted by the buffered writer, publishing no entry until
+/// the buffer and file have both been flushed successfully.
+struct ProjectionWriter<W> {
+    file: W,
+    hash: blake3::Hasher,
+    bytes_len: u64,
+}
+
+impl<W: Write> Write for ProjectionWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        self.hash.update(&bytes[..written]);
+        self.bytes_len = self
+            .bytes_len
+            .checked_add(written as u64)
+            .ok_or_else(|| std::io::Error::other("bundle artifact byte count exceeds u64"))?;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn projection_json_error(error: serde_json::Error, path: &Path) -> BundleError {
+    if error.is_io() {
+        BundleError::Io {
+            path: path.to_path_buf(),
+            error: error.into(),
+        }
+    } else {
+        BundleError::Json(error)
+    }
+}
+
+/// Serialize records directly from one finished-run traversal. Only the current
+/// decoded record and fixed output buffer are retained by the bundle layer;
+/// individual records and the engine's query/sort state are not byte-bounded.
+fn stage_projection<T: Serialize>(
+    bundle_dir: &Path,
+    relative_path: &'static str,
+    artifact_type: &str,
+    visit: impl FnOnce(&mut dyn FnMut(T) -> Result<(), BundleError>) -> Result<(), BundleError>,
+) -> Result<(RunBundleArtifactEntry, u64), BundleError> {
+    let destination = bundle_dir.join(validate_relative_path(relative_path)?);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| BundleError::Io {
+            path: parent.to_path_buf(),
+            error,
+        })?;
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&destination)
+        .map_err(|error| BundleError::Io {
+            path: destination.clone(),
+            error,
+        })?;
+    let mut writer = ProjectionWriter {
+        file: BufWriter::with_capacity(64 * 1024, file),
+        hash: blake3::Hasher::new(),
+        bytes_len: 0,
+    };
+    let mut serializer = serde_json::Serializer::pretty(&mut writer);
+    let mut sequence = serializer
+        .serialize_seq(None)
+        .map_err(|error| projection_json_error(error, &destination))?;
+    let mut count = 0_u64;
+    visit(&mut |record| {
+        sequence
+            .serialize_element(&record)
+            .map_err(|error| projection_json_error(error, &destination))?;
+        count = count
+            .checked_add(1)
+            .ok_or(BundleError::DatabaseProjectionMismatch(relative_path))?;
+        Ok(())
+    })?;
+    sequence
+        .end()
+        .map_err(|error| projection_json_error(error, &destination))?;
+    writer
+        .flush()
+        .and_then(|()| writer.file.get_ref().sync_all())
+        .map_err(|error| BundleError::Io {
+            path: destination,
+            error,
+        })?;
+    Ok((
+        RunBundleArtifactEntry {
+            relative_path: relative_path.to_owned(),
+            blake3_hex: writer.hash.finalize().to_hex().to_string(),
+            bytes_len: writer.bytes_len,
+            artifact_type: artifact_type.to_owned(),
+        },
+        count,
+    ))
 }
 
 /// Serialize the assembled bundle to the canonical `bundle_manifest.json`.
@@ -305,8 +419,6 @@ pub fn create_run_bundle(
     reader.require_finished_bundle_state()?;
     let manifest = reader.run_manifest()?;
     let max_tick = reader.max_tick()?.unwrap_or(0);
-    let events = reader.load_replay_events()?;
-    let checkpoints = reader.load_checkpoints()?;
     let persistence_watermarks = reader.persistence_watermarks()?.into();
     let run_id = manifest.run_id.to_string();
 
@@ -331,8 +443,18 @@ pub fn create_run_bundle(
         })?
         .len();
     let db_blake3_hex = hash_file_exact_bounded(&db_path, db_bytes_len)?;
-    let events_json = serde_json::to_string_pretty(&events)?;
-    let checkpoints_json = serde_json::to_string_pretty(&checkpoints)?;
+    let (events, event_count) = stage_projection(
+        output_bundle_dir,
+        "events.json",
+        RUN_BUNDLE_REPLAY_EVENTS_FORMAT,
+        |visitor| reader.visit_finished_replay_events(visitor),
+    )?;
+    let (checkpoints, checkpoint_count) = stage_projection(
+        output_bundle_dir,
+        "checkpoints.json",
+        "checkpoints",
+        |visitor| reader.visit_finished_checkpoints(visitor),
+    )?;
 
     let artifacts = vec![
         RunBundleArtifactEntry {
@@ -341,18 +463,8 @@ pub fn create_run_bundle(
             bytes_len: db_bytes_len,
             artifact_type: "database".to_owned(),
         },
-        stage_artifact(
-            output_bundle_dir,
-            "events.json",
-            "events",
-            events_json.as_bytes(),
-        )?,
-        stage_artifact(
-            output_bundle_dir,
-            "checkpoints.json",
-            "checkpoints",
-            checkpoints_json.as_bytes(),
-        )?,
+        events,
+        checkpoints,
     ];
 
     let bundle = RunBundleV1 {
@@ -363,8 +475,8 @@ pub fn create_run_bundle(
             lockfile_digest: Some(manifest.cargo_lock_digest.clone()),
             run_id,
             max_tick,
-            event_count: events.len() as u64,
-            checkpoint_count: checkpoints.len() as u64,
+            event_count,
+            checkpoint_count,
             persistence_watermarks: Some(persistence_watermarks),
         },
         manifest,
@@ -395,6 +507,35 @@ pub fn create_run_bundle_from_artifacts(
     max_tick: u64,
     artifact_files: &[(&str, &str, &[u8])],
 ) -> Result<RunBundleV1, BundleError> {
+    let manifest = manifest.validate_and_normalize()?;
+    // Reserve the control files for the assembler. A supplied manifest used to
+    // become visible as a finished bundle even when the final create_new failed.
+    // Check the complete request before publishing any caller bytes.
+    let mut paths = std::collections::BTreeSet::new();
+    for &(relative_path, artifact_type, _) in artifact_files {
+        let path = validate_relative_path(relative_path)?;
+        let root = path
+            .components()
+            .next()
+            .and_then(|part| part.as_os_str().to_str());
+        if root.is_some_and(|name| {
+            name.eq_ignore_ascii_case("bundle_manifest.json") || name.eq_ignore_ascii_case("run.db")
+        }) || artifact_type == "database"
+        {
+            return Err(BundleError::ReservedArtifact(path.to_path_buf()));
+        }
+        if !paths.insert(path) {
+            return Err(BundleError::DuplicateArtifactPath(path.to_path_buf()));
+        }
+    }
+    for name in ["bundle_manifest.json", "run.db"] {
+        let path = output_bundle_dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Err(BundleError::ReservedArtifact(path)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(BundleError::Io { path, error }),
+        }
+    }
     fs::create_dir_all(output_bundle_dir).map_err(|error| BundleError::Io {
         path: output_bundle_dir.to_path_buf(),
         error,
@@ -430,6 +571,25 @@ pub fn create_run_bundle_from_artifacts(
     Ok(bundle)
 }
 
+/// Check projections shared by both producers, including runs without a database.
+fn verify_manifest_projections(bundle: &RunBundleV1) -> Result<(), BundleError> {
+    let run_id = bundle.manifest.run_id.to_string();
+    if bundle.digests.run_id != run_id {
+        return Err(BundleError::RunIdProjectionMismatch {
+            projected_run_id: bundle.digests.run_id.clone(),
+            manifest_run_id: run_id,
+        });
+    }
+    if bundle.digests.source_revision != bundle.manifest.source_revision {
+        return Err(BundleError::ProvenanceProjectionMismatch("source_revision"));
+    }
+    if bundle.digests.lockfile_digest.as_deref() != Some(bundle.manifest.cargo_lock_digest.as_str())
+    {
+        return Err(BundleError::ProvenanceProjectionMismatch("lockfile_digest"));
+    }
+    Ok(())
+}
+
 /// Verify the integrity, schema, and portability of a run bundle directory.
 pub fn verify_run_bundle(bundle_dir: &Path) -> Result<RunBundleVerificationResult, BundleError> {
     let manifest_path = bundle_dir.join("bundle_manifest.json");
@@ -446,7 +606,7 @@ pub fn verify_run_bundle(bundle_dir: &Path) -> Result<RunBundleVerificationResul
             error,
         })?;
 
-    let bundle: RunBundleV1 = serde_json::from_str(&manifest_data)?;
+    let mut bundle: RunBundleV1 = serde_json::from_str(&manifest_data)?;
 
     if bundle.bundle_version != RUN_BUNDLE_SCHEMA_VERSION {
         return Err(BundleError::InvalidManifest(manifest_path));
@@ -455,12 +615,7 @@ pub fn verify_run_bundle(bundle_dir: &Path) -> Result<RunBundleVerificationResul
     let mut total_bytes = 0u64;
     let mut artifact_paths = std::collections::BTreeSet::new();
 
-    if bundle.digests.run_id != bundle.manifest.run_id.to_string() {
-        return Err(BundleError::RunIdProjectionMismatch {
-            projected_run_id: bundle.digests.run_id,
-            manifest_run_id: bundle.manifest.run_id.to_string(),
-        });
-    }
+    verify_manifest_projections(&bundle)?;
 
     // Reserve filesystem ownership before hashing, but preserve hash refusals
     // before asking the engine to decode potentially corrupt database bytes.
@@ -517,6 +672,8 @@ pub fn verify_run_bundle(bundle_dir: &Path) -> Result<RunBundleVerificationResul
         || bundle.digests.checkpoint_count != 0
     {
         return Err(BundleError::MissingArtifact(PathBuf::from("run.db")));
+    } else {
+        bundle.manifest = bundle.manifest.validate_and_normalize()?;
     }
 
     Ok(RunBundleVerificationResult {
@@ -530,6 +687,134 @@ pub fn verify_run_bundle(bundle_dir: &Path) -> Result<RunBundleVerificationResul
     })
 }
 
+#[derive(Clone, Copy)]
+enum DatabaseProjection {
+    ReplayEvents,
+    Checkpoints,
+}
+
+impl DatabaseProjection {
+    const fn path(self) -> &'static str {
+        match self {
+            Self::ReplayEvents => "events.json",
+            Self::Checkpoints => "checkpoints.json",
+        }
+    }
+}
+
+enum ProjectionReadError<E> {
+    Json(E),
+    Bundle(BundleError),
+}
+
+impl<E> From<StorageError> for ProjectionReadError<E> {
+    fn from(error: StorageError) -> Self {
+        Self::Bundle(BundleError::Storage(error))
+    }
+}
+
+fn compare_projection_record<'de, T: Serialize, A: SeqAccess<'de>>(
+    record: T,
+    sequence: &mut A,
+    count: &mut u64,
+    path: &'static str,
+) -> Result<(), ProjectionReadError<A::Error>> {
+    let actual = serde_json::to_value(record)
+        .map_err(|error| ProjectionReadError::Bundle(BundleError::Json(error)))?;
+    let exported = sequence
+        .next_element::<serde_json::Value>()
+        .map_err(ProjectionReadError::Json)?;
+    // Value equality preserves the previous projection contract: unknown fields
+    // are rejected, while harmless whitespace and object key order are accepted.
+    if exported != Some(actual) {
+        return Err(ProjectionReadError::Bundle(
+            BundleError::DatabaseProjectionMismatch(path),
+        ));
+    }
+    *count = count.checked_add(1).ok_or(ProjectionReadError::Bundle(
+        BundleError::DatabaseProjectionMismatch(path),
+    ))?;
+    Ok(())
+}
+
+struct ProjectionArrayVisitor<'a> {
+    reader: &'a StorageReader,
+    projection: DatabaseProjection,
+    expected_count: u64,
+    failure: &'a mut Option<BundleError>,
+}
+
+impl<'de> Visitor<'de> for ProjectionArrayVisitor<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an array containing the complete database projection in order")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<(), A::Error> {
+        let path = self.projection.path();
+        let mut count = 0_u64;
+        let result = match self.projection {
+            DatabaseProjection::ReplayEvents => {
+                self.reader.visit_finished_replay_events(|record| {
+                    compare_projection_record(record, &mut sequence, &mut count, path)
+                })
+            }
+            DatabaseProjection::Checkpoints => self.reader.visit_finished_checkpoints(|record| {
+                compare_projection_record(record, &mut sequence, &mut count, path)
+            }),
+        };
+        if let Err(error) = result {
+            return match error {
+                ProjectionReadError::Json(error) => Err(error),
+                ProjectionReadError::Bundle(error) => {
+                    *self.failure = Some(error);
+                    Err(de::Error::custom("database projection verification failed"))
+                }
+            };
+        }
+        if count != self.expected_count || sequence.next_element::<de::IgnoredAny>()?.is_some() {
+            *self.failure = Some(BundleError::DatabaseProjectionMismatch(path));
+            return Err(de::Error::custom("database projection row count disagrees"));
+        }
+        Ok(())
+    }
+}
+
+/// Compare one exported row at a time against an independent database traversal.
+/// The engine and an individual record may still require substantial memory.
+fn verify_projection(
+    bundle_dir: &Path,
+    reader: &StorageReader,
+    projection: DatabaseProjection,
+    expected_count: u64,
+) -> Result<(), BundleError> {
+    let full_path = bundle_dir.join(projection.path());
+    let (file, _) = open_regular_bundle_file(&full_path)?;
+    let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
+    let mut failure = None;
+    let result = deserializer.deserialize_seq(ProjectionArrayVisitor {
+        reader,
+        projection,
+        expected_count,
+        failure: &mut failure,
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    result.map_err(|error| {
+        if error.is_data() {
+            BundleError::DatabaseProjectionMismatch(projection.path())
+        } else {
+            projection_json_error(error, &full_path)
+        }
+    })?;
+    // An exact prefix is insufficient: reject another JSON value or trailing garbage.
+    deserializer
+        .end()
+        .map_err(|error| projection_json_error(error, &full_path))
+}
+
 /// Reopen the materialized database and compare logical state, not just file hashes.
 fn verify_database_projection(
     bundle_dir: &Path,
@@ -538,7 +823,7 @@ fn verify_database_projection(
 ) -> Result<(), BundleError> {
     for (path, kind) in [
         ("run.db", "database"),
-        ("events.json", "events"),
+        ("events.json", RUN_BUNDLE_REPLAY_EVENTS_FORMAT),
         ("checkpoints.json", "checkpoints"),
     ] {
         if !bundle
@@ -571,34 +856,14 @@ fn verify_database_projection(
             "persistence watermarks",
         ));
     }
-    let events = reader.load_replay_events()?;
-    let checkpoints = reader.load_checkpoints()?;
-    for (path, actual, expected_count) in [
+    for (projection, expected_count) in [
+        (DatabaseProjection::ReplayEvents, bundle.digests.event_count),
         (
-            "events.json",
-            serde_json::to_value(&events)?,
-            bundle.digests.event_count,
-        ),
-        (
-            "checkpoints.json",
-            serde_json::to_value(&checkpoints)?,
+            DatabaseProjection::Checkpoints,
             bundle.digests.checkpoint_count,
         ),
     ] {
-        let full_path = bundle_dir.join(path);
-        let (mut file, _) = open_regular_bundle_file(&full_path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|error| BundleError::Io {
-                path: full_path,
-                error,
-            })?;
-        let exported: serde_json::Value = serde_json::from_slice(&bytes)?;
-        if exported != actual
-            || actual.as_array().map(|rows| rows.len() as u64) != Some(expected_count)
-        {
-            return Err(BundleError::DatabaseProjectionMismatch(path));
-        }
+        verify_projection(bundle_dir, reader, projection, expected_count)?;
     }
     Ok(())
 }
@@ -617,17 +882,11 @@ pub fn verify_run_bundle_bounded(
     let manifest_path = bundle_dir.join("bundle_manifest.json");
     let manifest_data =
         read_file_bounded(&manifest_path, limits.max_manifest_bytes, "manifest_bytes")?;
-    let bundle: RunBundleV1 = serde_json::from_slice(&manifest_data)?;
+    let mut bundle: RunBundleV1 = serde_json::from_slice(&manifest_data)?;
     if bundle.bundle_version != RUN_BUNDLE_SCHEMA_VERSION {
         return Err(BundleError::InvalidManifest(manifest_path));
     }
-    let manifest_run_id = bundle.manifest.run_id.to_string();
-    if bundle.digests.run_id != manifest_run_id {
-        return Err(BundleError::RunIdProjectionMismatch {
-            projected_run_id: bundle.digests.run_id,
-            manifest_run_id,
-        });
-    }
+    verify_manifest_projections(&bundle)?;
     if bundle.artifacts.len() > limits.max_artifacts {
         return Err(BundleError::VerificationLimitExceeded {
             resource: "artifact_count",
@@ -656,6 +915,8 @@ pub fn verify_run_bundle_bounded(
     {
         return Err(BundleError::MissingArtifact(PathBuf::from("run.db")));
     }
+
+    bundle.manifest = bundle.manifest.validate_and_normalize()?;
 
     let mut total_bytes = 0_u64;
     let mut artifact_paths = std::collections::BTreeSet::new();
@@ -858,6 +1119,360 @@ mod tests {
             .unwrap_or(0);
         path.push(format!("scriptbots-bundle-{name}-{nanos}"));
         path
+    }
+
+    fn streaming_fixture(
+        name: &str,
+        rows_per_island: u16,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use scriptbots_core::rng_domains::IslandId;
+        use scriptbots_core::{
+            AgentUid, PersistenceBatch, ReplayEvent, ReplayEventKind, Tick, TickSummary,
+        };
+
+        let path = temp_db_path(name);
+        let mut storage = Storage::create_unattributed_file(&path.to_string_lossy())?;
+        let world = scriptbots_core::WorldState::new(scriptbots_core::ScriptBotsConfig {
+            world_width: 40,
+            world_height: 40,
+            food_cell_size: 10,
+            persistence_interval: 0,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            rng_seed: Some(42),
+            ..scriptbots_core::ScriptBotsConfig::default()
+        })?;
+        for ordinal in 0..2 {
+            storage.record_checkpoint(
+                &format!("checkpoint-{ordinal}"),
+                ordinal,
+                &world.checkpoint_v1()?,
+                &serde_json::json!({"ordinal": ordinal, "note": "record\nwith escapes"}),
+            )?;
+        }
+        for tick in [1, 2] {
+            let batch = PersistenceBatch {
+                summary: TickSummary {
+                    tick: Tick(tick),
+                    agent_count: 0,
+                    births: 0,
+                    deaths: 0,
+                    total_energy: 0.0,
+                    average_energy: 0.0,
+                    average_health: 0.0,
+                    max_age: 0,
+                    spike_hits: 0,
+                },
+                epoch: 0,
+                closed: false,
+                metrics: Vec::new(),
+                events: Vec::new(),
+                agents: Vec::new(),
+                births: Vec::new(),
+                deaths: Vec::new(),
+                replay_events: (0..rows_per_island)
+                    .map(|seq| ReplayEvent {
+                        agent_uid: Some(AgentUid(7)),
+                        position: None,
+                        counterpart: None,
+                        counterpart_position: None,
+                        kind: ReplayEventKind::BrainOutputs {
+                            outputs: vec![0.25, f32::from(seq)],
+                        },
+                    })
+                    .collect(),
+                narrative_events: Vec::new(),
+                genomes: Vec::new(),
+            };
+            // Deliberately collide every tick, sequence and agent identity across islands.
+            storage.persist_barrier(&[(IslandId(7), &batch), (IslandId(0), &batch)])?;
+        }
+        storage.close()?;
+        Ok(path)
+    }
+
+    fn rehash_test_artifact(
+        bundle_dir: &Path,
+        bundle: &mut RunBundleV1,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        fs::write(bundle_dir.join(path), bytes)?;
+        let entry = bundle
+            .artifacts
+            .iter_mut()
+            .find(|entry| entry.relative_path == path)
+            .expect("fixture artifact");
+        entry.blake3_hex = hash_hex(bytes);
+        entry.bytes_len = bytes.len() as u64;
+        replace_test_manifest(bundle_dir, bundle)?;
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_bundle_preserves_large_island_projection_and_rejects_json_mutations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = streaming_fixture("streaming-projections", 257)?;
+        let source_bytes = fs::read(&source)?;
+        let reader = StorageReader::open_finished(&source.to_string_lossy())?;
+        let events = reader.load_replay_events()?;
+        let checkpoints = reader.load_checkpoints()?;
+        reader.close()?;
+        assert_eq!(events.len(), 1_028);
+        assert_eq!(checkpoints.len(), 2);
+        assert_eq!(events[0].island_id.0, 0);
+        assert_eq!(events[257].island_id.0, 7);
+        assert_eq!(events[0].seq, events[257].seq);
+        let expected_events = serde_json::to_vec_pretty(&events)?;
+        let expected_checkpoints = serde_json::to_vec_pretty(&checkpoints)?;
+        assert!(
+            expected_events.len() > 64 * 1024,
+            "exercise output-buffer flushes"
+        );
+        let output = temp_bundle_dir("streaming-projections");
+        let bundle = create_run_bundle(&source, &output)?;
+        assert_eq!(bundle.digests.event_count, 1_028);
+        assert_eq!(bundle.digests.checkpoint_count, 2);
+        assert_eq!(fs::read(output.join("events.json"))?, expected_events);
+        assert_eq!(
+            fs::read(output.join("checkpoints.json"))?,
+            expected_checkpoints
+        );
+        verify_run_bundle(&output)?;
+
+        let original: serde_json::Value = serde_json::from_slice(&expected_events)?;
+        for mutation in [
+            "missing",
+            "extra",
+            "reordered",
+            "unknown-field",
+            "missing-field",
+            "island",
+        ] {
+            let mut changed = original.clone();
+            let rows = changed.as_array_mut().expect("event array");
+            match mutation {
+                "missing" => {
+                    assert!(rows.pop().is_some());
+                }
+                "extra" => rows.push(rows.last().expect("last event").clone()),
+                "reordered" => rows.swap(0, 1),
+                "unknown-field" => rows[0]["unrecorded_fact"] = true.into(),
+                "missing-field" => {
+                    assert!(
+                        rows[0]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("island_id")
+                            .is_some()
+                    );
+                }
+                "island" => rows[0]["island_id"] = 7.into(),
+                _ => unreachable!("fixed mutations"),
+            }
+            let mut contradictory = bundle.clone();
+            // A count matching the forged export cannot conceal a DB disagreement.
+            contradictory.digests.event_count = rows.len() as u64;
+            rehash_test_artifact(
+                &output,
+                &mut contradictory,
+                "events.json",
+                &serde_json::to_vec(&changed)?,
+            )?;
+            assert!(
+                matches!(
+                    verify_run_bundle(&output),
+                    Err(BundleError::DatabaseProjectionMismatch("events.json"))
+                ),
+                "hash-valid mutation was accepted: {mutation}"
+            );
+        }
+        for non_array in ["null", "false", "42", "\"events\"", "{}"] {
+            rehash_test_artifact(
+                &output,
+                &mut bundle.clone(),
+                "events.json",
+                non_array.as_bytes(),
+            )?;
+            assert!(matches!(
+                verify_run_bundle(&output),
+                Err(BundleError::DatabaseProjectionMismatch("events.json"))
+            ));
+        }
+        let mut trailing = expected_events.clone();
+        trailing.extend_from_slice(b"\n[]");
+        rehash_test_artifact(&output, &mut bundle.clone(), "events.json", &trailing)?;
+        assert!(matches!(
+            verify_run_bundle(&output),
+            Err(BundleError::Json(_))
+        ));
+
+        let mut wrong_count = bundle.clone();
+        wrong_count.digests.event_count += 1;
+        rehash_test_artifact(&output, &mut wrong_count, "events.json", &expected_events)?;
+        assert!(matches!(
+            verify_run_bundle(&output),
+            Err(BundleError::DatabaseProjectionMismatch("events.json"))
+        ));
+
+        // Compact serialization reorders object keys; both it and trailing whitespace
+        // remain valid under the original semantic Value comparison contract.
+        let mut reformatted = serde_json::to_vec(&original)?;
+        reformatted.extend_from_slice(b"\n \t");
+        rehash_test_artifact(&output, &mut bundle.clone(), "events.json", &reformatted)?;
+        verify_run_bundle(&output)?;
+        rehash_test_artifact(
+            &output,
+            &mut bundle.clone(),
+            "events.json",
+            &expected_events,
+        )?;
+        verify_run_bundle(&output)?;
+        assert_eq!(fs::read(source)?, source_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_projection_preserves_callback_errors_and_reader_lease()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = streaming_fixture("streaming-abort", 2)?;
+        let reader = StorageReader::open_finished(&source.to_string_lossy())?;
+        let companion = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(crate::storage_writer_lock_path(&source.to_string_lossy()))?;
+        let mut visited = 0;
+        let refused = reader.visit_finished_replay_events(|_| {
+            visited += 1;
+            Err(BundleError::Io {
+                path: PathBuf::from("consumer-output"),
+                error: std::io::Error::new(std::io::ErrorKind::WriteZero, "consumer stopped"),
+            })
+        });
+        assert_eq!(
+            visited, 1,
+            "consumer failure must abort the remaining traversal"
+        );
+        assert!(matches!(
+            refused,
+            Err(BundleError::Io { path, error })
+                if path == Path::new("consumer-output")
+                    && error.kind() == std::io::ErrorKind::WriteZero
+                    && error.to_string() == "consumer stopped"
+        ));
+        assert!(matches!(
+            companion.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+
+        let engine_failure: Result<(), BundleError> = reader.visit_finished_rows(
+            "SELECT tick FROM bundle_missing_table WHERE run_id = ?1",
+            |_| Ok(()),
+            |()| panic!("a refused engine query must not deliver a row"),
+        );
+        assert!(matches!(
+            engine_failure,
+            Err(BundleError::Storage(StorageError::Database(error)))
+                if !matches!(error, crate::FrankenError::Abort)
+        ));
+        let mut event_count = 0;
+        reader.visit_finished_replay_events(|_| -> Result<(), BundleError> {
+            event_count += 1;
+            Ok(())
+        })?;
+        assert_eq!(
+            event_count, 8,
+            "the same reader remains usable after both failures"
+        );
+        let mut checkpoint_count = 0;
+        reader.visit_finished_checkpoints(|_| -> Result<(), BundleError> {
+            checkpoint_count += 1;
+            Ok(())
+        })?;
+        assert_eq!(checkpoint_count, 2);
+        assert!(matches!(
+            companion.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        reader.close()?;
+        companion.try_lock()?;
+        companion.unlock()?;
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_bundle_rejects_late_checkpoint_corruption_without_success_manifest()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = streaming_fixture("streaming-corrupt-checkpoint", 1)?;
+        let connection = crate::Connection::open(source.to_string_lossy().into_owned())?;
+        assert_eq!(
+            connection.execute(
+                "UPDATE checkpoints SET payload_digest = 'blake3:corrupt'
+                 WHERE checkpoint_id = 'checkpoint-1'"
+            )?,
+            1
+        );
+        connection.close()?;
+        let source_bytes = fs::read(&source)?;
+        let output = temp_bundle_dir("streaming-corrupt-checkpoint");
+        let result = create_run_bundle(&source, &output);
+        assert!(matches!(
+            result,
+            Err(BundleError::Storage(StorageError::InvalidData { context: "checkpoints.payload", reason }))
+                if reason.contains("checkpoint-1") && reason.contains("digest mismatch")
+        ));
+        assert!(output.join("run.db").is_file());
+        assert!(output.join("events.json").is_file());
+        assert!(output.join("checkpoints.json").is_file());
+        assert!(!output.join("bundle_manifest.json").exists());
+        assert_eq!(fs::read(&source)?, source_bytes);
+        // Failure releases both leases; inspecting retained evidence must remain possible.
+        StorageReader::open_finished(&source.to_string_lossy())?.close()?;
+        StorageReader::open_finished(&output.join("run.db").to_string_lossy())?.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn projection_writer_counts_only_successful_short_writes() -> std::io::Result<()> {
+        struct ShortWrites {
+            bytes: Vec<u8>,
+        }
+        impl Write for ShortWrites {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let remaining = 5 - self.bytes.len();
+                if remaining == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "sink full",
+                    ));
+                }
+                let count = bytes.len().min(remaining).min(3);
+                self.bytes.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("flush refused"))
+            }
+        }
+        let mut writer = ProjectionWriter {
+            file: ShortWrites { bytes: Vec::new() },
+            hash: blake3::Hasher::new(),
+            bytes_len: 0,
+        };
+        assert_eq!(writer.write(b"abcdef")?, 3);
+        assert_eq!(writer.write(b"defghi")?, 2);
+        assert_eq!(
+            writer.write(b"fgh").unwrap_err().kind(),
+            std::io::ErrorKind::WriteZero
+        );
+        assert_eq!(writer.bytes_len, 5);
+        assert_eq!(writer.file.bytes, b"abcde");
+        assert_eq!(writer.hash.finalize(), blake3::hash(b"abcde"));
+        assert_eq!(writer.flush().unwrap_err().to_string(), "flush refused");
+        assert_eq!(writer.bytes_len, 5);
+        assert_eq!(writer.hash.finalize(), blake3::hash(b"abcde"));
+        Ok(())
     }
 
     #[test]
@@ -1486,6 +2101,141 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(bundle_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_only_verification_requires_matching_source_and_lockfile()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_bundle_dir("artifact-provenance");
+        let mut manifest = RunManifestRecord::unattributed(scriptbots_runtime::RunId::new(41));
+        manifest.source_revision = Some("source-a".to_owned());
+        manifest.cargo_lock_digest = "lock-a".to_owned();
+        let bundle = create_run_bundle_from_artifacts(
+            &dir,
+            manifest,
+            5,
+            &[("summary.json", "export", b"{}")],
+        )?;
+        let limits = RunBundleVerificationLimits {
+            max_manifest_bytes: 1024 * 1024,
+            max_artifacts: 1,
+            max_artifact_bytes: 2,
+            max_total_artifact_bytes: 2,
+        };
+        for (field, value) in [
+            ("source_revision", Some("source-b".to_owned())),
+            ("source_revision", None),
+            ("lockfile_digest", Some("lock-b".to_owned())),
+            ("lockfile_digest", None),
+        ] {
+            let mut changed = bundle.clone();
+            if field == "source_revision" {
+                changed.digests.source_revision = value;
+            } else {
+                changed.digests.lockfile_digest = value;
+            }
+            replace_test_manifest(&dir, &changed)?;
+            for observed in [
+                verify_run_bundle(&dir),
+                verify_run_bundle_bounded(&dir, limits),
+            ] {
+                assert!(
+                    matches!(observed, Err(BundleError::ProvenanceProjectionMismatch(actual)) if actual == field)
+                );
+            }
+        }
+        replace_test_manifest(&dir, &bundle)?;
+        assert_eq!(verify_run_bundle(&dir)?.total_bytes_verified, 2);
+        assert_eq!(
+            verify_run_bundle_bounded(&dir, limits)?.total_bytes_verified,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_only_provenance_cannot_claim_unreconstructable_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_bundle_dir("unreconstructable-artifact");
+        let mut manifest = RunManifestRecord::unattributed(scriptbots_runtime::RunId::new(43));
+        manifest.reproducible = true;
+        let rejected = |error: BundleError| {
+            matches!(
+                error,
+                BundleError::Storage(StorageError::InvalidData {
+                    context: "runs.reproducible",
+                    ..
+                })
+            )
+        };
+        let result = create_run_bundle_from_artifacts(&dir, manifest.clone(), 0, &[]);
+        assert!(rejected(result.unwrap_err()));
+        assert!(!dir.exists());
+
+        manifest.reproducible = false;
+        let mut bundle = create_run_bundle_from_artifacts(&dir, manifest, 0, &[])?;
+        bundle.manifest.reproducible = true;
+        replace_test_manifest(&dir, &bundle)?;
+        let limits = RunBundleVerificationLimits {
+            max_manifest_bytes: 1024 * 1024,
+            max_artifacts: 0,
+            max_artifact_bytes: 0,
+            max_total_artifact_bytes: 0,
+        };
+        assert!(rejected(verify_run_bundle(&dir).unwrap_err()));
+        assert!(rejected(
+            verify_run_bundle_bounded(&dir, limits).unwrap_err()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn artifact_only_assembly_reserves_manifest_and_database_before_staging()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let manifest = RunManifestRecord::unattributed(scriptbots_runtime::RunId::new(42));
+        for (path, kind) in [
+            ("bundle_manifest.json", "export"),
+            ("bundle_manifest.json/nested", "export"),
+            ("run.db", "export"),
+            ("run.db/nested", "export"),
+            ("different.bin", "database"),
+        ] {
+            let dir = temp_bundle_dir("reserved-artifact");
+            let result = create_run_bundle_from_artifacts(
+                &dir,
+                manifest.clone(),
+                0,
+                &[("earlier", "export", b"ok"), (path, kind, b"payload")],
+            );
+            assert!(
+                matches!(result, Err(BundleError::ReservedArtifact(actual)) if actual == Path::new(path))
+            );
+            assert!(!dir.exists());
+        }
+
+        // The runner pre-creates its staging directory. Preserve that contract,
+        // and preserve existing evidence if it is already a bundle or a database.
+        for name in ["bundle_manifest.json", "run.db"] {
+            let dir = temp_bundle_dir("existing-control-file");
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join(name), b"retained")?;
+            let result = create_run_bundle_from_artifacts(
+                &dir,
+                manifest.clone(),
+                0,
+                &[("earlier", "export", b"ok")],
+            );
+            assert!(
+                matches!(result, Err(BundleError::ReservedArtifact(path)) if path == dir.join(name))
+            );
+            assert_eq!(fs::read(dir.join(name))?, b"retained");
+            assert!(!dir.join("earlier").exists());
+        }
+        let dir = temp_bundle_dir("empty-staging");
+        fs::create_dir_all(&dir)?;
+        create_run_bundle_from_artifacts(&dir, manifest, 0, &[("exports/data", "export", b"ok")])?;
+        assert_eq!(verify_run_bundle(&dir)?.total_bytes_verified, 2);
         Ok(())
     }
 

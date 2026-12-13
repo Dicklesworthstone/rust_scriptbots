@@ -240,7 +240,7 @@ fn analysis_input_digest(summary: &RunSummary) -> String {
 }
 
 /// Multiple comparison adjustment correction methods.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Correction {
     None,
@@ -283,7 +283,7 @@ impl TestName {
 pub(crate) const MAX_EXACT_SIGN_FLIP_PAIRS: usize = 12;
 
 /// Procedure used to obtain a p-value for each matched effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PValueProcedure {
     /// Complete enumeration of at most 4,096 paired sign assignments.
@@ -303,7 +303,7 @@ impl PValueProcedure {
 }
 
 /// Procedure used to obtain an interval for each matched mean difference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfidenceIntervalProcedure {
     /// Empirical 2.5th and 97.5th percentiles of paired bootstrap means.
@@ -320,7 +320,7 @@ impl ConfidenceIntervalProcedure {
 }
 
 /// Direction declared before a hypothesis test is run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AlternativeHypothesis {
     /// Either positive or negative changes count as evidence.
@@ -385,7 +385,7 @@ impl UnderpoweredReason {
 }
 
 /// Reproducible choices governing a matched-seed analysis.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AnalysisParams {
     pub alpha: f64,
     pub correction: Correction,

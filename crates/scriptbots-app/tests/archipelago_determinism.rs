@@ -290,3 +290,122 @@ fn bd_0dmc_setting_rayon_num_threads_at_runtime_does_not_change_the_pool() {
         .expect("bounded pool");
     assert_eq!(pool.install(rayon::current_num_threads), 2);
 }
+
+/// A closed world with no replenishment cannot exercise migration unless the checker
+/// actually installs the requested founders. Assert the final digest boundary itself.
+#[test]
+fn cli_checks_the_requested_horizon_with_resolved_scenario_seed_and_founders() {
+    let scenarios = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenarios");
+    let run = |scenario: &str, ticks: &str, extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_scriptbots-app"))
+            .arg("--scenario")
+            .arg(scenarios.join(scenario))
+            .args(["--brain", "mlp", "--det-check-archipelago", ticks])
+            .args(extra)
+            .env("SCRIPTBOTS_RNG_SEED", "137")
+            .output()
+            .expect("run the archipelago diagnostic")
+    };
+    let meadow = "food_funded_meadow_v1.scenario.toml";
+    let evidence = |ticks: &str, extra: &[&str]| {
+        let output = run(meadow, ticks, extra);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("scenario=food_funded_meadow_v1, seed=137, brain=mlp"));
+        assert!(stdout.contains(&format!(
+            "founders={}",
+            scriptbots_app::FounderRecipe::CornerGrid.id()
+        )));
+        assert!(stdout.contains("moves compared"));
+        let digests: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.starts_with("island="))
+            .collect();
+        assert_eq!(digests.len(), 8, "{stdout}");
+        for (island, line) in digests.iter().enumerate() {
+            assert!(
+                line.starts_with(&format!("island={island} tick={ticks} digest=")),
+                "{line}"
+            );
+        }
+        digests.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    evidence("1", &[]);
+    let plain = evidence("3", &[]);
+    evidence("7", &[]);
+    assert_ne!(
+        plain,
+        evidence("3", &["--island-overlay", r#"0:{"rng_seed":557}"#])
+    );
+
+    let corridor = |edge: &str| {
+        let output = run(
+            meadow,
+            "3",
+            &[
+                "--migration-interval",
+                "2",
+                "--migration-emigrants",
+                "2",
+                "--migration-selection",
+                "youngest",
+                "--migration-edge",
+                edge,
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("(4 moves compared)"), "{stdout}");
+        let policy: serde_json::Value = serde_json::from_str(
+            stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("migration_policy="))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(policy["interval_ticks"], 2);
+        assert_eq!(policy["selection_rule"], "youngest");
+        assert_eq!(policy["emigrants_per_directed_edge"], 2);
+        stdout
+            .lines()
+            .filter(|line| line.starts_with("island="))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let first = corridor("0:1");
+    let second = corridor("2:0");
+    assert_eq!(first.len(), 8);
+    assert_eq!(second.len(), 8);
+    assert_ne!(
+        first[1], second[1],
+        "island 1 participates only in the first corridor"
+    );
+    assert_ne!(
+        first[2], second[2],
+        "island 2 participates only in the second corridor"
+    );
+    assert_eq!(
+        first[3..],
+        second[3..],
+        "untreated isolated islands are matched controls"
+    );
+    let short = run(meadow, "3", &["--migration-interval", "4"]);
+    assert!(!short.status.success());
+    assert!(String::from_utf8_lossy(&short.stderr).contains("exceeds the requested"));
+
+    let zero = run(meadow, "0", &[]);
+    assert!(!zero.status.success());
+    assert!(String::from_utf8_lossy(&zero.stderr).contains("positive tick count"));
+
+    let timed = run("drought_recovery.scenario.toml", "1", &[]);
+    assert!(!timed.status.success());
+    assert!(String::from_utf8_lossy(&timed.stderr).contains("scheduled scenario interventions"));
+}

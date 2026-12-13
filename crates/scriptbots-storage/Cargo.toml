@@ -15,6 +15,7 @@ libc = { workspace = true }
 miniz_oxide = { workspace = true }
 postcard = { workspace = true }
 rmp-serde = { workspace = true }
+same-file = "1.0.6"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

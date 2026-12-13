@@ -163,6 +163,7 @@ enum SchedulePerturbation {
 // scenario resolver, and its sort. Each perturbation must change the result.
 fn schedule_reference(
     perturbation: SchedulePerturbation,
+    seed: u64,
 ) -> (Vec<serde_json::Value>, Vec<scriptbots_core::WorldDigestV1>) {
     use scriptbots_app::{
         brains::{BrainPreset, install_brains},
@@ -170,7 +171,7 @@ fn schedule_reference(
     };
     use scriptbots_core::{ScriptBotsConfig, WorldState};
     let config = ScriptBotsConfig {
-        rng_seed: Some(4242),
+        rng_seed: Some(seed),
         world_width: 600,
         world_height: 600,
         food_cell_size: 50,
@@ -232,6 +233,7 @@ fn schedule_reference(
             "epoch": world.epoch(),
             "agent_count": world.agents().len(),
             "spike_hits": world.last_spike_hits(),
+            "average_energy": f64::from(world.history().next_back().unwrap().average_energy),
         }));
         digests.push(world.world_digest_v1().expect("reference boundary digest"));
     }
@@ -451,7 +453,7 @@ fn headless_scenario_schedule_matches_manual_science_across_bootstrap() {
     let scenario = directory.join("scheduled.scenario.toml");
     write_unsorted_schedule(&scenario);
     let (report, manifest, stderr) = launch_scheduled_terminal(&directory, &scenario);
-    let (expected_frames, expected_digests) = schedule_reference(SchedulePerturbation::None);
+    let (expected_frames, expected_digests) = schedule_reference(SchedulePerturbation::None, 4242);
     assert_scheduled_terminal_trace(&report, &manifest, &expected_frames, &expected_digests);
     assert_scheduled_determinism_trace(&directory, &scenario, &expected_frames, &expected_digests);
     for (label, perturbation) in [
@@ -462,13 +464,186 @@ fn headless_scenario_schedule_matches_manual_science_across_bootstrap() {
         ),
         ("late recovery", SchedulePerturbation::DelayRecovery),
     ] {
-        let (_, wrong) = schedule_reference(perturbation);
+        let (_, wrong) = schedule_reference(perturbation, 4242);
         assert_ne!(
             wrong[5].overall, expected_digests[5].overall,
             "the digest oracle must detect {label}"
         );
     }
     assert_scheduled_patch_logs(&stderr);
+}
+
+#[test]
+fn storage_profile_records_the_science_in_its_scenario_manifest() {
+    let directory = tempdir().unwrap();
+    let scenario = directory.path().join("scheduled.scenario.toml");
+    write_unsorted_schedule(&scenario);
+    let database = directory.path().join("profile.sqlite");
+    let output = headless_command()
+        .env("SCRIPTBOTS_STORAGE_PATH", &database)
+        .arg("--scenario")
+        .arg(&scenario)
+        .args([
+            "--brain",
+            "mlp",
+            "--profile-storage-steps",
+            "5",
+            "--storage",
+            "file",
+        ])
+        .output()
+        .expect("run storage profile");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reader =
+        scriptbots_storage::StorageReader::open_finished(database.to_str().unwrap()).unwrap();
+    assert_eq!(
+        reader.run_manifest().unwrap().scenario_id,
+        "bootstrap-schedule-parity"
+    );
+    let rows = reader.recent_ticks(5).unwrap();
+    let (frames, _) = schedule_reference(SchedulePerturbation::None, 4242);
+    assert_eq!(rows.len(), frames.len());
+    for (row, expected) in rows.iter().zip(frames) {
+        assert_eq!(Some(row.tick), expected["tick"].as_u64());
+        assert_eq!(
+            Some(row.average_energy),
+            expected["average_energy"].as_f64()
+        );
+    }
+}
+
+#[test]
+fn direct_profile_modes_stop_at_an_invalid_scheduled_treatment() {
+    let directory = tempdir().unwrap();
+    let scenario = directory.path().join("invalid.scenario.toml");
+    write_unsorted_schedule(&scenario);
+    let mut contents = fs::read_to_string(&scenario).unwrap();
+    contents.push_str("\n[[interventions]]\ntick = 2\nset = { food_cell_size = 0 }\n");
+    fs::write(&scenario, contents).unwrap();
+    for mode in ["--profile-steps", "--profile-storage-steps"] {
+        let output = headless_command()
+            .arg("--scenario")
+            .arg(&scenario)
+            .args(["--brain", "mlp", "--storage", "memory", mode, "5"])
+            .output()
+            .expect("run profile with refused intervention");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{mode}");
+        assert!(
+            message.contains("intervention at tick 2 failed"),
+            "{mode}: {message}"
+        );
+    }
+}
+
+#[test]
+fn determinism_self_check_uses_the_resolved_world_in_both_processes() {
+    let directory = tempdir().unwrap();
+    let scenario = directory.path().join("scheduled.scenario.toml");
+    write_unsorted_schedule(&scenario);
+    for (seed, cli_threads, env_threads, workers) in [
+        (4242, Some("2"), Some("1"), 2),
+        (u64::MAX, None, Some("2"), 2),
+        (4242, None, None, 1),
+    ] {
+        let (_, expected) = schedule_reference(SchedulePerturbation::None, seed);
+        let mut command = headless_command();
+        if let Some(threads) = cli_threads {
+            command.args(["--threads", threads]);
+        }
+        if let Some(threads) = env_threads {
+            command.env("SCRIPTBOTS_MAX_THREADS", threads);
+        }
+        let output = command
+            .env("RAYON_NUM_THREADS", "1")
+            .env("SCRIPTBOTS_CONFIG_OVERRIDES", "world_width=800")
+            .arg("--scenario")
+            .arg(&scenario)
+            .args([
+                "--set",
+                "world_width=600",
+                "--brain",
+                "mlp",
+                "--det-check",
+                "5",
+                "--rng-seed",
+            ])
+            .arg(seed.to_string())
+            .output()
+            .expect("launch determinism check");
+        assert!(
+            output.status.success(),
+            "seed {seed}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(&format!("workers 1 vs {workers},")),
+            "{stdout}"
+        );
+        if workers == 1 {
+            assert!(
+                stdout.contains("Single-worker repeatability check passed"),
+                "{stdout}"
+            );
+            assert!(
+                !stdout.contains("Determinism self-check passed"),
+                "{stdout}"
+            );
+        }
+        assert!(
+            stdout.contains(&format!("digest {})", expected[5].overall)),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
+fn explicit_zero_bootstrap_starts_a_scenario_at_tick_zero() {
+    let dir = tempdir().expect("scenario bootstrap fixture");
+    let scenario = dir.path().join("warmup.scenario.toml");
+    fs::write(
+        &scenario,
+        r#"schema = "scriptbots.scenario.v1"
+schema_version = 1
+id = "warmup"
+bootstrap_ticks = 3
+"#,
+    )
+    .unwrap();
+    for (case, env_ticks, cli_ticks, expected) in [
+        ("document", None, None, 3),
+        ("explicit-zero", None, Some("0"), 0),
+        ("env-zero", Some("0"), None, 0),
+        ("cli-over-env", Some("2"), Some("1"), 1),
+    ] {
+        let report_path = dir.path().join(format!("{case}.json"));
+        let mut cmd = headless_command();
+        cmd.args(["--storage", "memory", "--rng-seed", "42", "--threads", "1"])
+            .arg("--scenario")
+            .arg(&scenario)
+            .env("SCRIPTBOTS_TERMINAL_HEADLESS_FRAMES", "1")
+            .env("SCRIPTBOTS_TERMINAL_HEADLESS_REPORT", &report_path);
+        if let Some(value) = env_ticks {
+            cmd.env("SCRIPTBOTS_BOOTSTRAP_TICKS", value);
+        }
+        if let Some(value) = cli_ticks {
+            cmd.args(["--bootstrap-ticks", value]);
+        }
+        let output = cmd.output().expect("start headless scenario");
+        assert!(
+            output.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&fs::read(report_path).unwrap())
+            .expect("headless scenario report");
+        assert_eq!(report["initial"]["tick"], expected, "{case}");
+    }
 }
 
 #[test]

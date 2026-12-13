@@ -71,18 +71,26 @@ fn source_inventory(root: &Path) -> io::Result<(String, Vec<(String, String)>)> 
     if cargo_config.try_exists()? {
         paths.push(cargo_config);
     }
-    paths.sort();
+    // The recipe checks portable path strings. PathBuf orders components,
+    // which puts a module directory before the sibling "module.rs" path.
+    let mut named_paths = paths
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .strip_prefix(root)
+                .map_err(io::Error::other)?
+                .to_str()
+                .ok_or_else(|| io::Error::other("source path is not UTF-8"))?
+                .replace('\\', "/");
+            Ok((name, path))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    named_paths.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
     let mut hash = OFFSET;
     feed(&mut hash, b"scriptbots.browser-source-inventory.v1\0");
-    let mut inventory = Vec::with_capacity(paths.len());
-    for path in paths {
+    let mut inventory = Vec::with_capacity(named_paths.len());
+    for (name, path) in named_paths {
         println!("cargo:rerun-if-changed={}", path.display());
-        let name = path
-            .strip_prefix(root)
-            .map_err(io::Error::other)?
-            .to_str()
-            .ok_or_else(|| io::Error::other("source path is not UTF-8"))?
-            .replace('\\', "/");
         let bytes = fs::read(path)?;
         feed(&mut hash, &(name.len() as u64).to_le_bytes());
         feed(&mut hash, name.as_bytes());

@@ -820,15 +820,24 @@ pub(super) fn render_live_experiments_screen(
     );
     frame.render_widget(Clear, body);
     let mut lines = vec!["EXPERIMENT LAB — matched-seed studies".to_owned()];
-    if !workflows.composing_experiment {
+    if !workflows.composing_experiment && workflows.comparison_family.is_none() {
         lines.push("Up/Down select · Enter inspect · R refresh · PgUp/PgDn scroll".into());
     }
     if workflows.submit.is_none() {
         lines.push("Experiment services are unavailable on this source.".into());
     } else if workflows.composing_experiment {
         lines.extend(lab.composer_lines());
+    } else if workflows.comparison_family.is_some() {
+        lines.push("JOINT EXPERIMENT COMPARISON — complete retained report".into());
+        lines.push("[ / ] or Left/Right page · Home/End first/last · Up/Down or PgUp/PgDn scroll".into());
+        lines.push("Esc or B comparison setup · A catalog · R refresh source · X discard pending result".into());
+        lines.extend(workflows.comparison_family_lines());
     } else if let Some(batch) = &workflows.batch {
         lines.push("A catalog · B baseline · V challenger · M or [/] metric · C compare · X discard pending result".into());
+        lines.push(format!(
+            "g all other arms at this endpoint · G all other arms × all {} endpoints (one joint correction)",
+            LabMetric::ALL.len(),
+        ));
         lines.push("N new experiment · D cancel batch · U resume retained batch".into());
         if workflows.failed_experiment_retry_action().is_some() {
             lines.push("F retry failed runs from saved continuations; completed results and prior failures are retained".into());
@@ -1169,15 +1178,14 @@ pub(super) fn render_live_replay_screen(
     frame: &mut ratatui::Frame<'_>,
     lab: &super::TerminalReplayLab,
     active_study: Option<&crate::control::CheckpointBranchStatusDto>,
+    displayed_replay: Option<&scriptbots_runtime::lab_workflows::LabReplaySummary>,
     live_tick: u64,
     style: ratatui::style::Style,
 ) {
-    use ratatui::{
-        layout::Rect,
-        text::Line,
-        widgets::{Clear, Paragraph, Wrap},
+    use ratatui::{layout::Rect, widgets::Clear};
+    use scriptbots_runtime::lab_workflows::{
+        LabCheckpointView, branch_report_lines, replay_summary_lines,
     };
-    use scriptbots_runtime::lab_workflows::{LabCheckpointView, branch_report_lines};
 
     let workflows = &lab.workflows;
     let selected = lab.selected_row.as_deref();
@@ -1189,9 +1197,76 @@ pub(super) fn render_live_replay_screen(
         area.height.saturating_sub(3 + SHELL_FOOTER_ROWS),
     );
     frame.render_widget(Clear, body);
+    if workflows.viewing_artifacts {
+        let lines = terminal_artifact_lines(lab);
+        render_live_replay_lines(frame, body, lines, style, lab.scroll);
+        return;
+    }
+    if workflows.viewing_replay {
+        let mut lines = vec![
+            "EXACT-TICK CHECKPOINT REPLAY".to_owned(),
+            "Digits append · Backspace erase · Delete clear · paste replaces target".into(),
+            "Left/Right -1/+1 · Down/Up -10/+10 · Home saved tick · PgUp/PgDn scroll".into(),
+            "Enter seek · R refresh limits · X discard read · Esc saved cuts · G live canvas"
+                .into(),
+            format!(
+                "Target tick: {}_",
+                workflows.replay_tick_text.escape_debug()
+            ),
+            format!(
+                "Seek: {}. Observed live canvas tick: {live_tick}.",
+                if workflows.can_seek_replay() {
+                    "ready"
+                } else if workflows.is_busy() {
+                    "waiting for the occupied read worker"
+                } else {
+                    "unavailable for this target and source"
+                }
+            ),
+        ];
+        if let Some(checkpoint) = &workflows.replay_checkpoint {
+            lines.push(format!(
+                "Selected saved source: {} at tick {} · {} agents · {} bytes",
+                checkpoint.checkpoint_id,
+                checkpoint.tick,
+                checkpoint.agent_count,
+                checkpoint.byte_size,
+            ));
+            lines.push(format!(
+                "Saved scientific digest: {}",
+                checkpoint.world_digest
+            ));
+        }
+        if let Some(capabilities) = &workflows.replay_capabilities {
+            lines.push(format!(
+                "Application source {} · observed tick {} · complete-interval limit {} ticks",
+                capabilities.session_id.get(),
+                capabilities.observed_tick,
+                capabilities.max_verification_ticks,
+            ));
+        } else {
+            lines.push(
+                "Current replay limits are unavailable. R requests the actual source bounds."
+                    .into(),
+            );
+        }
+        lines.push("A later target is shown only after the complete saved-source interval matches the captured current scientific digest. This check does not locate a first divergent tick.".into());
+        if workflows.parsed_replay_tick().is_none() {
+            lines.push("Invalid target: enter one unsigned 64-bit decimal tick (0 through 18446744073709551615).".into());
+        }
+        if let Some(notice) = &workflows.notice {
+            lines.push(notice.clone());
+        }
+        if let Some(summary) = displayed_replay {
+            lines.push("Displayed historical frame (independent of the editable target):".into());
+            lines.extend(replay_summary_lines(summary));
+        }
+        render_live_replay_lines(frame, body, lines, style, lab.scroll);
+        return;
+    }
     let mut lines = vec![
         "SAVED CHECKPOINTS & BRANCH STUDIES".to_owned(),
-        "Up/Down select · R refresh · PgUp/PgDn scroll · G live canvas".into(),
+        "Up/Down select · R refresh · F2 retained files · PgUp/PgDn scroll · G live canvas".into(),
         format!("Observed live tick: {live_tick}. Browsing leaves the live owner unchanged."),
     ];
     if let Some(study) = active_study {
@@ -1224,7 +1299,7 @@ pub(super) fn render_live_replay_screen(
     match workflows.checkpoint_view {
         LabCheckpointView::SavedCuts => {
             lines.push(
-                "Enter reviews saved canvas · K save · N new study · B retained studies".into(),
+                "Enter saved canvas · T exact-tick replay · K save · N new study · B retained studies".into(),
             );
             lines.push("[ first checkpoint page · ] next page".into());
             if let Some(page) = &workflows.checkpoints {
@@ -1348,13 +1423,106 @@ pub(super) fn render_live_replay_screen(
     if let Some(notice) = &workflows.notice {
         lines.push(notice.clone());
     }
+    if let Some(summary) = displayed_replay {
+        lines.push("Displayed historical frame:".into());
+        lines.extend(replay_summary_lines(summary));
+    }
+    render_live_replay_lines(frame, body, lines, style, lab.scroll);
+}
+
+fn terminal_artifact_lines(lab: &super::TerminalReplayLab) -> Vec<String> {
+    use scriptbots_runtime::lab_workflows::{
+        LAB_MAX_ARTIFACT_BYTES, LabAction, artifact_export_lines,
+    };
+
+    let workflows = &lab.workflows;
+    let mut lines = vec!["RETAINED FILES".to_owned()];
+    if let Some(LabAction::ExportArtifact {
+        session_id,
+        artifact,
+        export_directory,
+    }) = &lab.export_draft
+    {
+        lines.extend([
+            "Enter exports this file into a new request directory · Esc cancels".into(),
+            "Up/Down scroll one row · PgUp/PgDn scroll six rows".into(),
+            format!("Source {} · {}", session_id.get(), artifact.artifact_id),
+            format!("File: {} · {} bytes", artifact.filename, artifact.byte_size),
+            format!("Destination: {export_directory}"),
+            format!("SHA-256: {}", artifact.checksum_sha256),
+            format!("BLAKE3: {}", artifact.checksum_blake3),
+        ]);
+        return lines;
+    }
+    lines.extend([
+        "Up/Down select · E review export · Esc back · PgUp/PgDn scroll".into(),
+        "[ first page · ] next page · R refresh".into(),
+    ]);
+    if let Some(page) = &workflows.artifacts {
+        lines.push(format!("Destination: {}", page.export_directory));
+        if let Some(selected) = workflows.selected_artifact_metadata() {
+            lines.push(format!(
+                "Selected: {} · {} bytes",
+                selected.filename, selected.byte_size
+            ));
+            if selected.byte_size > LAB_MAX_ARTIFACT_BYTES as u64 {
+                lines.push(format!(
+                    "Exceeds the {LAB_MAX_ARTIFACT_BYTES}-byte export limit."
+                ));
+            }
+        }
+        if page.items.is_empty() {
+            lines.push("No retained files on this page.".into());
+        } else {
+            lines.push(format!(
+                "Files {}–{} of {}",
+                page.offset + 1,
+                page.offset + page.items.len(),
+                page.total
+            ));
+            for row in &page.items {
+                let marker = if workflows.selected_artifact.as_ref() == Some(&row.artifact_id) {
+                    ">"
+                } else {
+                    " "
+                };
+                lines.push(format!("{marker} {} · {}", row.filename, row.artifact_id));
+            }
+        }
+    } else {
+        lines.push("Artifact catalog unavailable. R requests a page.".into());
+    }
+    if workflows.is_busy() {
+        lines.push("Waiting for the file service…".into());
+    }
+    if let Some(notice) = &workflows.notice {
+        lines.push(notice.clone());
+    }
+    if let Some(export) = &workflows.latest_artifact_export {
+        lines.extend(artifact_export_lines(export));
+    }
+    lines
+}
+
+fn render_live_replay_lines(
+    frame: &mut ratatui::Frame<'_>,
+    body: ratatui::layout::Rect,
+    lines: Vec<String>,
+    style: ratatui::style::Style,
+    scroll: u16,
+) {
+    use ratatui::{
+        text::Line,
+        widgets::{Paragraph, Wrap},
+    };
+
     let paragraph = Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>())
         .style(style)
         .wrap(Wrap { trim: false });
     let maximum_scroll = paragraph
         .line_count(body.width)
         .saturating_sub(usize::from(body.height));
-    let scroll = u16::try_from(usize::from(lab.scroll).min(maximum_scroll)).unwrap_or(u16::MAX);
+    let scroll = u16::try_from(usize::from(scroll).min(maximum_scroll)).unwrap_or(u16::MAX);
     frame.render_widget(paragraph.scroll((scroll, 0)), body);
 }
 

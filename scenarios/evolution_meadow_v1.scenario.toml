@@ -1,0 +1,40 @@
+schema = "scriptbots.scenario.v1"
+schema_version = 1
+id = "evolution_meadow_v1"
+description = "An open meadow where meals fund reproduction. Sparse food pulses and slower regrowth reward finding and using food."
+hypothesis = "Food-earned births and modest movement costs sustain a resident population with grazing and predation. Immigration below the population floor and periodic arrivals remain part of this open-world treatment."
+seeds = [42, 137, 11]
+
+[config]
+locomotion_model = "solid"
+initial_food = 0.035
+food_growth_rate = 0.0002
+food_decay_rate = 0.0005
+food_diffusion_rate = 0.02
+food_respawn_interval = 15
+food_respawn_amount = 0.5
+movement_drain = 0.0003
+metabolism_boost_penalty = 0.00032
+reproduction_rate_herbivore = 0.0
+reproduction_rate_carnivore = 0.0
+reproduction_cooldown = 7
+reproduction_attempt_interval = 15
+reproduction_attempt_chance = 0.1
+reproduction_food_bonus = 3.0
+reproduction_fertility_bonus = 0.0
+reproduction_energy_threshold = 0.65
+reproduction_energy_cost = 0.25
+reproduction_child_energy = 0.25
+reproduction_partner_chance = 0.0
+closed = false
+population_minimum = 64
+population_spawn_interval = 100
+population_spawn_count = 1
+population_crossover_chance = 0.5
+
+[envelope]
+ticks = 10000
+population_min = 64
+population_max = 1024
+births_min = 1
+deaths_min = 1

@@ -4,9 +4,63 @@ ScriptBots is a modern Rust reimagining of Andrej Karpathy’s classic agent-bas
 
 The authoritative roadmap is `PLAN_TO_REARCHITECT_AND_REVIVE_RUST_SCRIPTBOTS.md`. The older GPUI port plan is retained as historical design evidence, and a sibling WebAssembly plan lives in `PLAN_TO_CREATE_SIBLING_APP_CRATE_TARGETING_WASM.md`.
 
+### Play Meadow in your browser
+
+[Open ScriptBots](https://scriptbots.org/) to watch Evolved Meadow resume at
+tick 31,750,000 with 348 living creatures on the full 6,000 × 3,000 field.
+Orbit, pan, zoom and follow individual creatures. The Rust simulation runs
+locally in WebAssembly and keeps running in the loaded tab after it goes
+offline. The [website source and build instructions](web/README.md) live in
+this repository.
+
+Grazing and carcass meals earn progress toward the next birth. The parent
+pays the child’s starting energy. To start from founders, choose **Evolution
+Meadow** in Lab for an open world with arrivals, **Food-funded Meadow** for
+a closed study, or **Timed Meadow** to reproduce the original web scenario.
+
+Use **Fast-forward** in the browser or Bevy control dock to suspend 3D
+drawing and run at up to 32×. **Pause** still holds the current tick.
+**Show field** resumes drawing the same world at the normal playback speed.
+The fast-forward view shows the highest living generation separately from
+the completed tick. For the Bevy window, use FastMCP's `set_native_view` with
+`fast_forward: true` or `false`. `get_native_view` reports the applied mode.
+
+Open **Lab › Presets** in the browser or **Presets** in the Bevy dock to
+continue an evolved population. Closed Basin and Closed Meadow restart at
+ticks 1,000,000 and 350,000. The two-sided hunt opens following hunter 24631
+at tick 400,574. Step through 400,594 and 400,602 to see the two strikes.
+Bevy opens presets in new paused windows. The browser can also save a paused
+world as a named local preset. To open a portable scientific world cut from a
+file, use `scriptbots-app open-preset path/to/world.sbworld`.
+To continue a cut without a window and keep the result, run
+`scriptbots-app open-preset evolved-meadow-42 --headless-ticks 100000 --output evolved-next.sbworld`.
+
+Start a fresh experiment and save its final world with the same renderless path.
+This runs the production scenario from founding with no graphics or journal.
+The requested tick count must finish after every scheduled config patch.
+The command prints the seed, completed tick, births, deaths, highest living
+generation and world digest. Bevy opens the output directly. The browser's
+Lab imports worlds whose brain families are supported by its engine.
+
+```sh
+scriptbots-app evolve --scenario scenarios/evolution_meadow_v1.scenario.toml \
+  --rng-seed 42 --ticks 100000 --output meadow-42.sbworld
+scriptbots-app open-preset meadow-42.sbworld
+```
+
+For a Mixed-brain world you plan to import in the browser, add
+`--config browser-world.toml` to `evolve` with these settings.
+
+```toml
+[neuroflow]
+enabled = false
+```
+
 ### First-run Lab guide
 
-The opt-in terminal and GPUI walkthrough connects the live world, organism
+The terminal and GPUI open the Lab guide on the first interactive launch with a
+writable user profile. Both frontends share that preference. Later launches
+open directly into the lab. The walkthrough connects the live world, organism
 inspector, Pause, one scientific tick, a food-growth change, a fresh checkpoint,
 and a control/intervention study. In the terminal, open it with **F1** or
 **First-run Lab Guide** in the command palette; **Esc** hides it while retaining
@@ -23,10 +77,29 @@ Progress follows the actual owner, command identity, applied publication and
 journal receipt. A memory-only commitment is labelled `CommittedVolatile`.
 Saving requires a fresh request/result pair; the study must match that saved
 cut and its verified two-arm report. Its outcome describes one seed and does
-not establish a general effect. This is an optional guided path; automatic
-first-install onboarding and full native acceptance under `bd-2z0.10.4` remain
-open. The guide's newly authored tests and native builds have not been executed
-in the current implementation session.
+not establish a general effect. Full native journey acceptance under
+`bd-2z0.10.4` remains open.
+
+### Native iPhone and iPad build
+
+The iOS app runs the 3D Bevy field, creature inspector and Observatory on
+device in landscape. It uses the Rust simulation with the MLP brain family,
+food-funded reproduction, and an in-memory run. Tap a creature to inspect and follow it. Drag
+with one finger to orbit. Move two fingers together to pan or pinch to zoom.
+
+Build on an Apple Silicon Mac with Xcode and the repository's pinned Rust
+toolchain. Add the Apple targets with `rustup target add aarch64-apple-ios-sim
+aarch64-apple-ios`, then run the packaging script through the local DSR check
+with a fresh output path.
+
+```sh
+bash scripts/build_ios_app.sh simulator /absolute/output/ScriptBots.app
+```
+
+The `simulator` build is signed for local testing. Use `device` for the
+iPhone or iPad binary. Physical device installation requires signing and a
+provisioning profile from your Apple development team. Desktop Lab services,
+network control servers and durable run storage are outside this iOS build.
 
 ### Philosophy & purpose
 - **Why this exists**: ScriptBots is a minimalist artificial life laboratory. By rebuilding the original simulator with rigorously deterministic Rust systems, we can observe, measure, and reproduce emergent behavior at scale—without undefined behavior or global state muddying results.
@@ -160,6 +233,14 @@ Data flows left-to-right; control surfaces are orthogonal and non-invasive:
 
 ## Current status
 - Workspace scaffolding, shared lints, and profiles are in place.
+- The autonomous Lab can correct a rejected experiment proposal up to twice. Each
+  correction receives the exact rejected arguments, complete canonical validation
+  errors, and remaining run/tick budgets; no scientific work starts until the
+  replacement passes validation. Corrections consume the ordinary token and
+  iteration budgets. Provider failures remain terminal at this layer, with any
+  reported partial token usage charged. Partial-report write failures preserve
+  both errors instead of advertising a notebook that was not written. This is
+  proposal repair; the broader Decide/refine/expand research loop remains open.
 - `scriptbots-core`: World state, agent runtime, staged tick, reproduction/combat hooks, history summaries, and brain registry integration are implemented; parity tasks are tracked in the plan doc.
 - `scriptbots-runtime`: the protocol boundary, typed command/revision/status domains, schema-v1 lifecycle evidence, opaque client ports, cursors, manual-drive contract, sole-owner `HostCore`, pure fixed-deadline driver, and optional current-thread Asupersync lifecycle are implemented. The app uses `HostCore` through its owner thread and channel ports. The `bd-2z0.5.2` lifecycle work and the `bd-pcfj` frontend cutover are closed.
 - `scriptbots-render`: GPUI World + tabbed Lab windows with camera controls, selection highlights, scrollable diagnostics, and optional `kira` audio.
@@ -226,6 +307,47 @@ SCRIPTBOTS_MAX_THREADS=8 cargo run -p scriptbots-app -- --profile-steps 1000
 # With storage (memory) and tuned flush thresholds
 SCRIPTBOTS_MAX_THREADS=8 cargo run -p scriptbots-app -- --profile-storage-steps 3000 --storage memory --storage-thresholds 128,4096,1024,1024
 ```
+
+#### Finite recorded server runs
+
+Use a positive terminal world tick for a server that shuts down after a known
+amount of science:
+
+```bash
+SCRIPTBOTS_CONTROL_REST_ENABLED=false \
+SCRIPTBOTS_CONTROL_MCP=disabled \
+SCRIPTBOTS_STORAGE_PATH=finite-run.db \
+cargo run -p scriptbots-app -- \
+  --mode server --storage file --brain mlp --threads 1 \
+  --rng-seed 42 --run-ticks 10000
+```
+
+`--run-ticks N` is an inclusive terminal tick, so
+`--bootstrap-ticks 200 --run-ticks 10000` leaves 9,800 ticks after bootstrap.
+If bootstrap reaches the limit, the run drains and exits without launching
+control services. If bootstrap exceeds it, startup fails before storage is
+created. The option requires `--mode server` and accepts values from 1 through
+9,223,372,036,854,775,807. The manifest records the requested budget.
+
+The simulation owner enforces the limit across automatic catch-up and queued
+commands, then uses the normal ordered shutdown to retain the final partial
+persistence batch and await its required receipt. Storage or shutdown failures,
+and a server stopped before the requested tick, return a nonzero exit status.
+REST/MCP controls can remain enabled; pausing still pauses the run until resumed.
+For a disk budget, add `--storage-stop-bytes 4294967296` to any file-backed native
+run (TUI, GPUI, Bevy, or server). This requests an orderly stop once the database and its engine sidecars
+reach 4 GiB combined. The owner checks during bootstrap and polls every 250 ms while running or paused.
+The application also checks before launching live controls. Allow headroom for writes between
+samples and the final storage drain. The process prints the file path, observed
+tick and measured bytes when the limit triggers. If this prevents an explicitly
+requested bootstrap or terminal tick from completing, the command exits nonzero
+and retains the recorded prefix. `SCRIPTBOTS_STORAGE_STOP_BYTES` also sets the limit.
+Use `runs footprint DATABASE` to inspect the same byte count. The JSON groups
+parallel WAL segments under `-wal-seg-*` and active WAL-FEC staging files under
+`-wal-fec.tmp.*`. Fixed engine sidecars appear under their exact suffix. The
+measurement covers the active recording and its engine files, excluding archived
+migration backups and the ambiguous legacy `stem.wal-fec.tmp` filename.
+It does not change the in-memory storage scaling described above.
 
 
 Set logging verbosity with `RUST_LOG`, for example:
@@ -309,6 +431,17 @@ RUST_LOG=info cargo run -p scriptbots-app
   and population must agree before it is shown. Loading runs in the background;
   `x`, navigation or selection changes discard a pending result, and `g` returns
   to the live canvas. Live controls and status continue to address the live owner.
+  Press `T` on a selected saved cut to open exact-tick replay. Type decimal digits
+  or paste the complete target tick; Backspace erases and Delete clears it.
+  Left/Right changes the target by one, Down/Up by ten, and Home restores the
+  saved tick. `R` refreshes the source's actual replay limits; Enter requests the
+  selected target. Invalid, overflowing or unavailable targets cannot start a seek.
+  An accepted result opens the historical World canvas with its saved source and
+  verified-through boundary. The Replay screen also retains the displayed frame's
+  full verification evidence independently of the editable target. `X` discards
+  the pending read, Esc returns to saved cuts, and `G` returns to the live canvas.
+  Tick editing consumes unrelated character shortcuts, and cancelled or stale
+  replies cannot replace a later presentation. Replay leaves the live owner unchanged.
   This exact-cut review supports current application brain registries; custom
   registries and general recorded-input event replay remain outside it. The canvas labels
   reconstructed checkpoint state separately from cached frames: original arena
@@ -355,6 +488,16 @@ RUST_LOG=info cargo run -p scriptbots-app
   for MLP, DWRAON, Assembly, Mixed, and the optional Frankentorch and configured
   NeuroFlow presets. Custom registries and the existing restrictions on raw
   scientific checkpoints still apply.
+- To record from the first frame, add `--checkpoint-at-start` to a fresh file-backed
+  launch. The owner commits `genesis-t0` after founders and scheduled interventions
+  are initialized and before the first bootstrap step. This works with
+  `--checkpoint-interval 0` for short finite runs. A refused initial checkpoint
+  stops startup before science advances.
+- Export a chosen interval from a finished single-world recording with
+  `scriptbots-app reel --db runs/history.sqlite --run-id "$RUN_ID" --from 100 --to 140 --stride 1 --format gif --out ticks-100-139.gif`.
+  This renders ticks 100 through 139 even when the narrative detector found no events.
+  Omit the two tick bounds to export ranked highlights. A full owner checkpoint
+  must cover the start and a recorded digest must cover the last selected tick.
 - Auto selection: `SCRIPTBOTS_MODE=auto` (default) chooses only a renderer compiled into the binary—GPUI first, then Bevy—and only in a real native graphical session; otherwise it uses the terminal. Linux/Unix sessions require a display environment; local macOS sessions use the native window system without X11 variables, while SSH sessions choose the terminal.
 - Auto-mode policy overrides:
   - `SCRIPTBOTS_FORCE_TERMINAL=1` → choose terminal in Auto mode even when a display server is present.
@@ -377,7 +520,17 @@ RUST_LOG=info cargo run -p scriptbots-app
   SCRIPTBOTS_TERMINAL_HEADLESS_REPORT=terminal_report.json \
   cargo run -p scriptbots-app -- --storage memory --threads 2
   ```
-  This renders offscreen for N frames and writes a JSON summary (frames, ticks, births/deaths, energy stats) to `terminal_report.json`.
+  This executes 24 acknowledged science ticks, renders 24 offscreen frames and
+  writes the observations to `terminal_report.json`. For a longer study, also set
+  `SCRIPTBOTS_TERMINAL_HEADLESS_TICKS=10000`: the simulation executes all 10,000
+  ticks while capturing only 24 evenly spaced frames, including the final tick.
+  Birth/death totals, spike hits and energy statistics cover every executed tick,
+  including ticks between captures. The report's `budget` distinguishes the
+  requested science horizon from its capture limit; `summary.world_digest`, when
+  available, is verified against the final observed owner, tick and revisions.
+  Invalid or excessive budgets return an error instead of silently shortening a run.
+  A scientific fault also fails the run, including one on the final requested
+  tick; that failed tick cannot be presented or written as a successful report.
   The top-level `schema` is `"scriptbots.terminal-headless.v1"`; check it before
   interpreting or comparing reports. `scenario.schema_version` describes the
   scenario inputs and does not identify the report format. V1 keeps the existing
@@ -578,6 +731,36 @@ cargo run -p scriptbots-app --features neuro
 ```
 Valid activations: `tanh`, `sigmoid`, `relu`.
 
+### Generate and select GPU sensing evidence
+
+`sb-sense-parity` runs the canonical CPU/GPU comparison on the same native adapter
+selection path used by the application. In a DSR-managed native environment, use
+both executables from the same source and build configuration, with complete
+embedded provenance:
+
+```bash
+sb-sense-parity --output runs/host-sense-parity.json
+scriptbots-app --sense-backend gpu --sense-parity-report runs/host-sense-parity.json
+```
+
+The default comparison runs 1,000 ticks. The command writes the report to a new
+file and stdout, including completed divergent or unqualified observations; it
+refuses to overwrite existing reports. Exit `0` means the complete production
+adapter/build/evidence matcher accepted the observed report. Exit `1` retains a
+completed comparison that did not qualify. Exit `2` indicates an argument,
+adapter, execution or output failure. A shorter positive `--ticks N` is diagnostic
+only; `--fault perturb-channel` exercises a real dispatch followed by an injected
+accumulator difference.
+
+`--sense-parity-report FILE` also works with `--sense-backend auto`, which chooses
+GPU only when the report matches the actual initialized adapter. The report is
+loaded once before initialization; missing or malformed explicit files refuse
+startup before storage is created. Software adapters, incomplete build provenance,
+stale adapter/driver/build identities and short diagnostics cannot qualify. See
+[the GPU lane guide](docs/gpu-lane.md) for required build provenance and the
+remaining hardware and performance acceptance. This workflow does not establish
+those broader acceptance criteria.
+
 ### Commands cheat sheet
 ```bash
 # Build the whole workspace
@@ -604,22 +787,31 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
   - `bevy`: require the Bevy frontend and fail clearly unless built with the `bevy_render` application feature.
   - `terminal`: force emoji TUI.
 - `--bootstrap-ticks N`: explicitly run `N` science ticks after seeding and before frontend launch (default `0`, so ordinary startup launches at tick zero).
+- `--run-ticks N`: stop a `--mode server` run at terminal world tick `N`, including bootstrap, and drain storage before exit. Accepts positive storage-representable ticks; incompatible with replay, profiling, and checkpoint handoff/continuation modes.
+ - `--sense-backend {cpu|gpu|auto}`: select fixed-point CPU sensing (default), require GPU sensing, or choose a certified GPU with CPU fallback.
+ - `--sense-parity-report FILE`: select retained comparison evidence for `gpu` or `auto` (env `SCRIPTBOTS_SENSE_PARITY_REPORT`). The production matcher revalidates the actual adapter and build before allowing reproducible GPU execution.
+ - `--allow-approximate-sense`: explicitly allow an uncertified GPU lane with `gpu`; its manifest remains non-reproducible. This does not repair a missing or malformed explicitly selected report.
  - `--checkpoint-handoff CHECKPOINT_ID`: after explicit bootstrap, save a paused
    owner checkpoint and retire the owner without closing its host session. Requires
    `--storage file`. This bounded continuation candidate still has open native qualification
    under `bd-2z0.5.13`.
  - `--continue-host-db FILE --host-checkpoint-id CHECKPOINT_ID --continue-ticks N`:
    restore that exact handoff, advance a positive number of ticks, and hand off again in
-   the same run and session. Supply the original `--brain` preset; the prepared executable
-   registry must match the checkpoint. Configuration overrides and frontend options are
-   refused rather than silently replacing saved state. The JSON result names the new
-   checkpoint and observed admitted/applied/durable watermarks.
+   the same run and session. The app reconstructs the saved brain registry using its compiled
+   adapters. An explicit `--brain` or `SCRIPTBOTS_BRAIN` must match the checkpoint.
+   For a multi-run database, supply the handoff report’s `run_id` with
+   `--continue-host-run-id RUN_ID`. The JSON result names the new checkpoint and
+   observed admitted/applied/durable watermarks. Configuration overrides and frontend
+   options are refused.
  - `--compare-host-db EXPECTED --compare-host-checkpoint-id ID --host-candidate-db ACTUAL
    --host-candidate-checkpoint-id ID`: compare two settled full-host artifacts at the same
    tick. Requires complete retained tick-one-to-boundary stage traces and covered brain
-   state. It reports the first observed divergent tick/stage and both artifact identities;
-   divergence exits nonzero.
- - `--checkpoint-interval TICKS`: record a `WorldCheckpointV1` plus a replay digest into the run database every TICKS ticks of an interactive run (default 1000; `0` disables; env `SCRIPTBOTS_CHECKPOINT_INTERVAL`). `--replay-db FILE --checkpoint-start` later verifies the run from the latest one.
+   state. Use `--compare-host-run-id RUN_ID` to select the expected run and
+   `--host-candidate-run-id RUN_ID` to select the candidate when the corresponding
+   database contains multiple runs. It reports both artifact identities and the first
+   observed divergent tick and stage. Divergence exits nonzero.
+ - `--checkpoint-interval TICKS`: record a full owner replay checkpoint at the first quiescent boundary observed after each interval (default 1000 ticks, `0` disables, env `SCRIPTBOTS_CHECKPOINT_INTERVAL`). The checkpoint retains the applied command position, schedule and recording state for `--replay-db FILE --checkpoint-start` and `reel`. Its `auto-tN` identity names the captured tick. Automatic recordings support historical review. Use `--checkpoint-handoff` to continue the original live session.
+ - `--journal-stall-timeout-secs SECONDS`: bound the native live owner's observed wait for its oldest outstanding journal batch (default 180; accepted range 1–86400; env `SCRIPTBOTS_JOURNAL_STALL_TIMEOUT_SECS`). The budget starts at the first owner observation after work is created. This covers repeated queue-full refusals before the storage adapter's accepted-receipt timeout can start. Only the owner's required commitment settles a batch; unrelated requests, newer receipts and volatile acknowledgements on a durable journal cannot extend its deadline. Expiry reports `journal_stalled` with the affected batch identity, stops the owner, and leaves unresolved command journal states unresolved. The runtime retains exact pending work while the owner exists; application exit does not turn it into a resumable checkpoint or prove a rollback. Bootstrap and storage-operation deadlines remain separate. The limit cannot interrupt a synchronous call already executing, and it does not cover a fully committed event ring blocked solely by unavailable reader history.
  - `--checkpoint-max-count COUNT` and `--checkpoint-max-bytes BYTES`: retention limits (defaults 256 and 268435456; env `SCRIPTBOTS_CHECKPOINT_MAX_COUNT` / `SCRIPTBOTS_CHECKPOINT_MAX_BYTES`). Every producer shares the storage owner's per-run and whole-database limits. SQL bytes include hexadecimal payloads and UTF-8 metadata. API artifact files have a separate budget with the same limits; downloads read through files without retaining a payload cache. Zero refuses new captures. Existing checkpoints remain intact, and exact retries reuse their row and file. Optional interval capture disables itself on quota exhaustion while science and controls continue.
  - `--dump-png <FILE>` (GUI builds): write an offscreen PNG and exit (no UI). Pair with `--png-size WxH`.
  - `--png-size WxH` (GUI builds): snapshot size for `--dump-png` (e.g., `1280x720`).
@@ -633,6 +825,10 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
  - `--profile-sweep N`: run a sweep of configurations for profiling and print a summary.
  - `--auto-tune N`: quick sweep to pick threads/thresholds for the chosen storage, then continue.
  - `--det-check N`: run determinism self-check (1-thread vs N-threads summaries comparison).
+ - `--det-check-archipelago TICKS` checks eight islands across four thread counts and a
+   reversed island order. Pass the recorder's migration interval, selection, emigrant count,
+   topology and edge flags to check the same treatment. The checker prints the resolved
+   policy and compares each island's terminal digest and every realized migration.
  - `--run-archipelago N --archipelago-db FILE --archipelago-ticks TICKS`: record bounded
    populations through sole-owner hosts in one new database. Requires an explicit
    `rng_seed` and `persistence_interval=1`. Islands step in ascending order with separate
@@ -648,12 +844,15 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
    Migration is disabled by default. `--migration-interval N` enables it every N ticks
    for two or more islands. Optional `--migration-emigrants N` (default 1),
    `--migration-selection random|fittest|youngest|wanderer` (default `fittest`) and
-   `--migration-topology ring|fully-connected` (default `ring`) use the existing
-   deterministic runtime policy. Connectivity is **bidirectional**: each ring connection
-   permits movement in both directions. Actual moves and all island science are persisted
+   `--migration-topology ring|fully-connected|custom` select the deterministic migration
+   policy. The default is a ring. Repeat `--migration-edge A:B` to define a custom
+   graph of bidirectional connections. For four islands, `--migration-edge 0:1
+   --migration-edge 1:2` permits migration along a chain while island 3 remains isolated.
+   Actual moves and all island science are persisted
    in the same complete-barrier transaction; the manifest records the exact policy.
-   Tick summaries describe the tick before migration; final membership and world digests
-   describe the state after migration. Result fields label these phases and report the
+   Persisted tick summaries and replay digest anchors describe the tick before migration;
+   final membership and world digests in the launcher result describe the state after
+   migration. Result fields label these phases and report the
    number of moves persisted, which can be zero if no migration falls within the run.
    This mode currently has no scheduled interventions or bootstrap. The JSON result
    reports the observed database durability watermarks.
@@ -673,9 +872,53 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
    # Add --migration-interval 25 --migration-selection random for gene flow.
    cargo run -p scriptbots-app -- report-archipelago runs/islands.sqlite \
      --verify-conservation --json runs/islands-report.json
+   cargo run -p scriptbots-app -- replay-archipelago runs/islands.sqlite \
+     --brain mlp --threads 2
    cargo run -p scriptbots-app -- continue-archipelago runs/islands-t100.checkpoint \
      --barriers 100 --brain mlp --threads 2 --output runs/islands-t200.checkpoint
    ```
+
+   Add `--run-id ID` to `report-archipelago` when a database contains several runs.
+   Its conservation audit reports the observed summary range and any coverage gaps
+   for each island. Verification requires two summaries per island. Recordings made
+   with `--run-archipelago` must also contain every promised tick for every configured
+   island. Other archives can have sparse summaries, with each consecutive pair
+   defining one measured interval. Inspect `coverage` for missing evidence and
+   `breaches` for measured population discrepancies.
+
+   To trace an organism across migration barriers, select the island and UID shown
+   in the report. For example, `trace-archipelago runs/islands.sqlite --island-id 1
+   --agent-uid 4` writes its pedigree as JSON. Add `--run-id ID` for a multi-run database.
+   Each migration node links the new local identity to the same organism on its source
+   island. Each arrival lists its recorded parents. The root table distinguishes seeded
+   and injected ancestors and reports their expected pedigree shares. Two parents
+   receive half the weight each, a single parent receives all of it, and migration
+   preserves it. These are ancestry expectations rather than measurements of inherited
+   loci. The reader refuses incomplete links and pedigrees exceeding `--max-agents`
+   (default 4,096 distinct island/UID identities).
+
+   `replay-archipelago` reconstructs the original seeded owners, heterogeneous island
+   configurations, founder recipe and migration policy, then re-executes the complete
+   recorded horizon. It compares every retained tick-summary field, canonical typed
+   replay event, per-island per-tick digest anchor and ordered applied migration record,
+   including moves at the final barrier. Summaries and digest anchors are compared
+   before migration; movement records are compared after that barrier's transfers.
+   Choose the original `--brain` preset and use the same executable build; `--threads`
+   may differ from the recorded thread count. Add `--run-id ID` to select one run in a
+   database containing several runs.
+
+   The command emits JSON with `matched`, the verified horizon, comparison counts,
+   source provenance and `first_divergence`. A difference includes its tick, island,
+   sequence, expected/actual evidence and up to three preceding migrations, and exits
+   unsuccessfully. Missing digest coverage, incomplete summaries, unsupported construction
+   metadata and inconsistent run identity refuse verification. The original database
+   is opened read-only through a finished-run lease. The default work budget is one
+   million aggregate island transitions; `--max-island-transitions N` may raise it to
+   ten million. Additional limits admit at most 64 islands, 64 replay threads, 262,144
+   replay events, 64 MiB of serialized event evidence and 262,144 migration records.
+   These are work and retained-evidence limits, not bounds on database-engine memory
+   or time spent in an individual simulation tick. Successful comparison preserves
+   any incomplete source-provenance qualifiers in the recording.
 
    `continue-archipelago` advances exactly the requested additional barriers using
    the saved cadence and migration policy. Choose the original `--brain` preset;
@@ -688,6 +931,15 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
    to 256 MiB and 64 islands, with at most 10 million aggregate island transitions
    per invocation. Deterministic comparisons remain within the same executable lane.
 
+   At the runtime API, transient journal-capacity pressure during a migration
+   preserves the frozen plan, completed transfers and current command identity.
+   A later explicit `Archipelago::step_to_barrier` call retries the retained owner
+   batch once and continues that same migration. Selection and scientific stepping
+   are not repeated, and the last complete barrier remains the published view.
+   World, digest, census and checkpoint reads refuse the incomplete barrier until
+   transfer and conservation checks settle. Terminal journal or scientific failures
+   remain latched with their actual organism-ownership evidence.
+
  - `--set PATH=VALUE`: dotted-path configuration override in TOML syntax, repeatable (e.g., `--set world_width=800 --set neuroflow.enabled=true`; string values use TOML quotes). Configuration layers apply defaults → `--config` files (in order) → environment → CLI; every applied layer appends a kind-tagged content digest to the run manifest's `scenario.ordered_config_layer_digests`, and any field where one explicit layer displaced another is recorded in the manifest's `config_overrides`.
 - `--quality TIER`: visual quality shortcut for `--set render.quality=TIER`, validated at parse time (`auto|potato|low|medium|high|ultra`). The unified `render.*` settings (quality tier, post stack bloom/vignette/fog/AA, day/night cycle, TUI theme, accessibility palette) are consumed by every frontend; `None` values defer to per-tier frontend defaults.
  - `--dump-png FILE` + `--png-size WxH` (GUI builds): write an offscreen PNG and exit.
@@ -699,6 +951,7 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
    - `--auto-pause-below COUNT` (or `SCRIPTBOTS_AUTO_PAUSE_BELOW`) pauses when population ≤ COUNT
    - `--auto-pause-age-above AGE` (or `SCRIPTBOTS_AUTO_PAUSE_AGE_ABOVE`) pauses when any agent’s age ≥ AGE
    - `--auto-pause-on-spike` (or `SCRIPTBOTS_AUTO_PAUSE_ON_SPIKE=true`) pauses on first spike hit event
+   - Press **Run** or **Space** to continue through an active automatic pause. The configured rules can pause again after the current conditions clear.
 - `--brain {mixed|mlp|dwraon|assembly|ft|neuro}`: select which brain family(ies) to install for the run (default `mixed`). `mixed` registers MLP, DWRAON, and Assembly unconditionally; it additionally registers Frankentorch `FtBrain` only when the binary is built with `--features brain-ft`, and registers the optional NeuroFlow brain only when built with `--features neuro` (see `SCRIPTBOTS_NEUROFLOW_*` below for runtime toggles). `mlp`, `dwraon`, and `assembly` install only that single family. `neuro` explicitly selects the legacy NeuroFlow runner; registration in `mixed` does not admit it to mixed founding populations. `ft` installs only the Frankentorch family and **fails closed** with a typed error when the `brain-ft` feature is not enabled — it never silently substitutes another family. The flag is an application-layer CLI choice and is NOT a `ScriptBotsConfig` field, so `--config` files and `SCRIPTBOTS_CONFIG_OVERRIDES` cannot override it; precedence is `default → SCRIPTBOTS_BRAIN env var → --brain CLI flag`.
 
 Bevy terrain uses the verified canonical biome atlas for roughness detail in
@@ -728,8 +981,10 @@ endpoint captures keep their existing contract.
 - `SCRIPTBOTS_MODE` — `auto|gui|bevy|terminal|server` (frontend or server-only selection).
 - `SCRIPTBOTS_FORCE_TERMINAL` / `SCRIPTBOTS_FORCE_GUI` — override Auto-mode renderer detection (`1|true|yes`); explicit `--mode` remains authoritative.
 - `SCRIPTBOTS_BOOTSTRAP_TICKS` — explicit pre-frontend science ticks (default `0`, equivalent to `--bootstrap-ticks`; set a nonzero value only when an intentional warmup is part of the run).
+- `SCRIPTBOTS_RUN_TICKS` — optional terminal world tick for `--mode server` (equivalent to `--run-ticks`; unset keeps an open-ended live run).
 - `SCRIPTBOTS_TERMINAL_HEADLESS` — render TUI to an in-memory buffer for CI smoke tests.
-- `SCRIPTBOTS_TERMINAL_HEADLESS_FRAMES` — number of frames to render in headless mode (default 12; max 360).
+- `SCRIPTBOTS_TERMINAL_HEADLESS_FRAMES` — maximum evenly spaced frames to render and retain in headless mode (default 12; range 1–360). The final tick is always captured. Without an explicit tick budget, this also selects the number of science ticks, preserving one tick per frame.
+- `SCRIPTBOTS_TERMINAL_HEADLESS_TICKS` — explicit scientific tick budget (range 1–1,000,000), independent of the frame limit. Every tick passes through the real host's Step acknowledgement and publication barrier. A run that cannot complete its requested horizon fails instead of reporting partial success.
 - `SCRIPTBOTS_TERMINAL_HEADLESS_REPORT` — file path to write a JSON summary from a headless run. It includes the final observed typed `narrative_events` ring and its `narrative_dropped_events` count. The same ring is logged at info level; zero dropped events is required before treating it as the complete run timeline.
 - `SCRIPTBOTS_MAX_THREADS` — explicit application thread budget, below `--threads` and above auto-tune or low-power defaults. Startup passes the resolved number directly to Rayon. Standalone core callers retain the physical-CPU-capped default when `RAYON_NUM_THREADS` is absent; world construction never rewrites either variable.
   Full-host checkpoint continuation restores the launch manifest's resolved budget, when present, before reconstructing the world. The debug observation reports pool capacity at science-step entry, rather than busy-worker utilization.
@@ -768,7 +1023,7 @@ SCRIPTBOTS_STORAGE_PATH=runs/continued.sqlite scriptbots-app \
   --set persistence_interval=1 --set replay_event_tick_cap=65536 \
   --set population_minimum=20 --set food_growth_rate=0.0005
 scriptbots-app --continue-host-db runs/continued.sqlite \
-  --host-checkpoint-id first-cut --continue-ticks 11 --brain mlp
+  --host-checkpoint-id first-cut --continue-ticks 11
 ```
 
 The second command is a bounded continuation from tick 7 to tick 18. It requires a
@@ -777,6 +1032,18 @@ resume an arbitrary interrupted or already shut-down host. Keep the returned che
 ID for the next continuation. Opaque factory state, corrupt checkpoints and stale cuts
 are refused. Ordinary launch manifests retain `checkpoint_replay_guarantee=false`;
 the handoff report's scoped guarantee does not discharge the remaining native acceptance.
+
+Full-owner artifacts retain the successful scientific-command observations used by
+historical event review, including their original application boundaries. Continuation
+therefore preserves the available spawn, crossover, mutation-rate and intervention
+inputs alongside the saved configuration audit. The existing entry and byte limits
+still apply: evicted, oversized or unsupported inputs leave gaps, and review refuses
+any interval whose inputs are incomplete. Restoring the history does not reapply its
+commands or change the saved scientific state. Owner-envelope codec revision 6
+requires this history and the exact automatic-pause reason from the saved stopped
+publication, validated against the retained latch and completed tick summary.
+Earlier owner-envelope revisions, including revision 5, are explicitly refused.
+Scientific world checkpoints and remote binary frame layouts are unchanged.
 
 Source IDs are embedded at build time. RCH's plain hexadecimal commit stamp supplies
 the revision when `SCRIPTBOTS_SOURCE_REVISION` was not supplied; explicit ScriptBots
@@ -807,6 +1074,16 @@ promote incomplete build provenance to reproducibility. Database-free experiment
 report zero database-persisted events/checkpoints even though their final owner cut is included.
 A failed export retains partial files without a success manifest.
 
+Database-backed event and checkpoint projections are written and independently
+verified one record at a time. The bundle layer no longer retains complete decoded
+histories and JSON copies together; individual checkpoints and database query/sort
+state can still require substantial memory. Replay artifacts declare
+`scriptbots.replay-events.v2` and retain each event's island identity in canonical
+tick/island/sequence order. Semantic verification rejects hash-valid omissions,
+extra rows, reordered records and changed fields, while accepting harmless JSON
+whitespace and object-key ordering. Hard-bounded verification still refuses
+database-backed bundles rather than claiming an engine memory or time bound.
+
 ### Dual-window mode (GUI)
 - ScriptBots opens two GPUI windows as one transactional launch and tiles them inside the primary display's visible frame: a flexible World window and a narrow `ScriptBots Lab` companion. The Lab's Overview, Inspect, Analytics, Timeline, Experiments, Checkpoints and Maps tabs keep one task-focused surface visible at a time, with dense diagnostics closed by default and the active section vertically scrollable. On narrow displays the pair stacks without overlap. This is the optional GPUI route, built with `--features gui` and selected with `--mode gui`.
 - Display-local controls—agents, food, outlines, follow, camera fit, zoom, pan, debug overlays, palette, narration, and settings—stay in the World window they affect. Shared run controls—pause, step, speed, spawning, environment, and presets—live in the Lab. If either window cannot be created (for example because of window-manager or remote-session limits), ScriptBots terminates the partial application lifetime and returns an actionable error; it never silently changes the requested layout. GPUI uses `QuitMode::LastWindowClosed`, and closing either member of the pair closes the application rather than leaving an orphaned window or hidden process.
@@ -815,11 +1092,12 @@ A failed export retains partial files without a success manifest.
   running and failed counts for every variant, stop active execution or resume
   unfinished runs. Catalog and active-batch observations refresh every two seconds;
   manual Refresh is also available. Variant paging keeps all 64 admitted arms
-  reachable even when each has many seeds. Choose a baseline and challenger, then
-  **Compare verified population endpoints** to analyze `alive_agents` through the
-  shared bundle/checkpoint verifier. The result shows challenger minus baseline,
-  endpoint tick, paired sample count, confidence interval, p values and paired
-  effect size, including explicit descriptive-only and undefined outcomes.
+  reachable even when each has many seeds. Choose a baseline, challenger and
+  endpoint to compare one verified pair, or use **Compare all arms** for a complete
+  jointly corrected family with the selected endpoint or all eight endpoints.
+  Families require two to eight complete arms. The separate report pages every
+  comparison while retaining the shared source and correction; it shows estimates,
+  intervals, raw and adjusted p-values, paired effects and explicit limitations.
 - **Checkpoints** lists retained scientific cuts in pages of 12. Select a cut and
   **Review selected checkpoint in World** to reconstruct its verified historical
   frame. **Return World to live** restores the current view; a later World-window
@@ -845,13 +1123,12 @@ Deterministic, staged tick pipeline (six seeded, domain-separated RNG streams; e
 9. History and persistence projection (batched to the bounded FrankenSQLite worker)
 10. Preserve the final persistence tail and reset transient runtime flags
 
-### Legacy mechanics
+### Legacy parity (what matches the C++ original and what does not)
 
-The [headless C++ probe](scripts/legacy_mechanics_probe.cpp) compiles the preserved world and its
-default MLP with C++11. It captures 28 bounded fixtures for comparison with Rust. Each engine uses
-seed 42 with its own random stream protocol. The enabled-temperature fixture supplies a rate to the
-original equation. The offspring fixtures begin at an eligible birth and compare the resulting
-lineage and genome changes. These are mechanic-level comparisons on the pinned toolchain.
+The [headless C++ probe](scripts/legacy_mechanics_probe.cpp) compiles the preserved world and its default MLP with C++11. It captures 28 bounded fixtures for comparison with Rust. Each engine uses seed 42 with its own random stream protocol.
+
+- **Transcribed from the C++:** the exact two-rotation locomotion (the default model), the 25-input sensor layout (four eyes, smell, sound, hearing, blood, clocks, temperature), carcass sharing (spiked kills only, maturity multiplier, `numaround^1.25` split) and the temperature-discomfort formula.
+- **Deliberately different:** combat runs every tick with reach `spike radius + spike length`, multiplicative damage bonuses and partial spike retraction, where the C++ checks every second tick for `d < 2r` within π/8 and snaps the spike to zero; health and energy are separate budgets; reproduction may take a partner (with probability `partner_chance`, the oldest other agent) and yields one child, where the C++ is asexual with `BABIES=2`; the population floor defaults to `population_minimum = 0` instead of topping up to `NUMBOTS=70`; food also regrows continuously in every cell (`food_growth_rate = 0.05`), where the C++ only refills one random cell to `FOODMAX` every 15 ticks.
 
 | Mechanic | Preserved behavior in the fixtures | Intentional policy differences in Rust |
 | --- | --- | --- |
@@ -862,7 +1139,8 @@ lineage and genome changes. These are mechanic-level comparisons on the pinned t
 | Population and food | The periodic-only Rust fixture refilled one empty cell to 0.5 on tick 15, as in C++. | Rust also supports continuous growth and a configurable population floor, which defaults to zero in the core. The C++ open world adds a creature when it drops below 70. |
 | Reproduction | Both MLPs carried the parent genome at zero mutation, changed it at nonzero mutation, and advanced the offspring generation. | Rust produces one offspring and can use a second parent. The original produced two asexual offspring even with a neighbor present. |
 
-- **Launch ecology vs core defaults:** a launch without `--scenario` (`scriptbots-app-default-v2` / `-layered-v2`) uses predominantly food-driven reproduction, retaining a small timer contribution of `0.0001` per tick for both diets, lowers food regrowth to `0.0005`, sets a floor of 20 agents, and places its 20 founders at seeded uniform positions across the whole world (`seeded-uniform-spread-20-registered-brain-v1`) instead of the 4x4 corner grid that scenario documents keep. Measured with spread founders (seeds 11, 42, 137): 185–290 agents at tick 30,000, with 45–63 births per 1,000 ticks (the grid founders gave 180–288 and 42–73). A 60,000-tick run reached 449–575 agents and was still growing slowly, so no plateau has been observed yet. The core `ScriptBotsConfig::default()`, which every scenario document builds on, still advances the reproduction counter every tick and gives each child full energy at no cost to the parent; with the same founders it passes 3,000 agents between ticks ~5,900 and ~7,900. `scenarios/meadow.scenario.toml` passes its 360-tick envelope but passes 3,000 agents by tick ~1,200 on all three declared seeds. Tracked in `bd-vgsx`.
+- **Launch ecology:** native graphical launches without `--scenario` (`scriptbots-app-default-v4` / `-layered-v4`) use the reproduction and resource rules from [Evolution Meadow](scenarios/evolution_meadow_v1.scenario.toml) with the native spread founder recipe. The browser starts from the evolved Closed Basin checkpoint. Scenario-free headless launches keep the recorded v2 recipe and explicit scenarios supply their own configuration. The library defaults and the Timed Meadow control still use time-funded births. Their historical trajectories and the change in graphical defaults are tracked in `bd-lmk6`.
+
 - **Explicit food-funded experiment:** select `--scenario scenarios/food_funded_meadow_v1.scenario.toml` to make both reproduction rates exactly zero. Grazing and spiked-carcass rewards must earn the seven progress units required for a birth; elapsed ticks contribute nothing. This closed scenario has no population-floor or scheduled injections, no random food respawn, regrowth `0.0005`, and a parent debit equal to the child's `0.25` starting energy. Its declared 10,000-tick envelope across seeds 11/42/137 is an acceptance study awaiting execution, permits extinction, and makes no equilibrium claim. Five production core tests cover earned births, food-free waiting, carcass eligibility, newborn reset, separate injection accounting and unchanged timed arithmetic. Custom configurations must set both diet rates to zero or both positive; mixed zero/positive pairs are rejected. Existing defaults and the original meadow remain unchanged.
 
 ### Design principles & determinism
@@ -1236,6 +1514,37 @@ It retains completed results and prior failure evidence; a lost or mismatched
 reply requires fresh status before another explicit retry. The experiment CLI
 and API remain available for larger scripted designs.
 
+For a complete comparison family, GPUI and Bevy offer **Compare all arms: [endpoint]**
+and **Compare all arms and all endpoints**. These actions compare every other
+admitted arm against the selected baseline, using either the selected endpoint
+or all eight endpoints in one jointly corrected analysis. The complete batch
+must contain two to eight arms, with every planned run completed. Wider or
+incomplete batches are refused; the interface never silently selects a subset.
+
+The family opens a separate report with eight comparisons per page. **Previous
+comparison rows**, **Next comparison rows** and **Back to comparison setup**
+navigate the retained result without running another analysis. Every cell shows
+the named endpoint and units, challenger-minus-baseline estimate, 95% interval,
+raw and jointly adjusted p-values, paired effect size, and available limitation
+reasons. Common evidence includes the exact seed cohort, endpoint tick, plan and
+status generation, correction scope, resampling parameters and observed inference
+procedures. One seed pair remains descriptive. Intervals are individual 95%
+intervals; the joint p-value correction does not make them simultaneous intervals.
+
+In the terminal's selected experiment, press **g** for all other arms at the
+current endpoint or **G** for all endpoints. In the report, **[ / ]** or
+**Left/Right** changes pages, **Home/End** selects the first/last page, and
+**Up/Down** or **PageUp/PageDown** scrolls the current page. **Esc** or **B**
+returns to comparison setup. The terminal uses the same complete-family
+validation and evidence as the graphical panes.
+
+Native report admission checks the complete ordered matrix, shared cohort and
+source, supported inference metadata and the reported joint correction. A source
+or selection change invalidates the displayed family and pending result; a
+refresh with the same verified generation preserves the report and current page.
+All comparisons use the existing verified-bundle service without changing the
+live simulation.
+
 The saved-checkpoint pane can **save the current live world**, list retained
 scientific cuts and reconstruct a selected cut for inspection. A completed save
 reports its exact checkpoint ID, tick and world digest and selects that saved cut
@@ -1249,6 +1558,34 @@ Live organism picking and simulation commands are disabled during review. Click
 the banner, choose **Return live**, or press Escape with the panel closed to
 restore the newest live publication. Review does not replace or rewind the owner.
 
+Both native panes also support **Replay / seek from selected checkpoint**. Select
+a saved cut, open this view, and enter an exact decimal tick or use the -10, -1,
++1 and +10 controls. **Clear target** clears the draft; Backspace edits it.
+While editing, Ctrl+A selects the draft in Bevy and clears it in GPUI.
+Seek explicitly or press Enter in the target field.
+The selected checkpoint remains the source even if a newer checkpoint appears.
+Successful seeks keep the controls open for further navigation, and **Return live**
+restores the newest live publication.
+
+The pane shows the saved base tick, the observed live tick and the maximum
+verification interval. A later target requires complete retained configuration,
+scientific-command and schedule evidence from that base through a captured current
+boundary. The whole verification interval, including ticks after the displayed
+target, is bounded to 1,024 ticks. Selecting a more recent saved cut can keep that
+interval within the bound. Exact saved-cut inspection remains available outside
+that interval; cold-recovered cuts do not invent the previous owner's missing
+continuation history.
+
+The returned evidence distinguishes **Saved cut** verification from a reconstructed
+interval checked through the captured current tick and digest. That endpoint can
+be later than the historical world displayed. Historical boundaries can retain
+pending inputs, so the pane does not invent a standalone target digest or a
+first-divergent-tick oracle. Invalid or overflowing tick text remains invalid.
+Editing the target, changing the source or returning live invalidates a pending
+frame; a failed or stale seek preserves the previously displayed world. Seeking
+changes the historical presentation without rewinding or issuing commands to the
+independent live owner.
+
 A selected scientific cut can also seed a saved-checkpoint study: choose an
 unchanged continuation or the offered whole-world treatment, review its source
 and future horizon, then launch it through the application service. Retained
@@ -1258,17 +1595,50 @@ and health, extinction/recovery and available first-divergence evidence. These
 outcomes describe one saved founding seed. Fresh matched-seed experiments provide
 the independent founding-seed replication.
 
-Both native frontends share one bounded workflow model. Discarding a pending
-result keeps its worker slot occupied until the operation finishes; changing
-session, panel or selection invalidates its result. File reads and experiment
-verification run outside the render loop. Bevy retains at most one saved
-presentation and one newest live publication, and reuses a bounded pool of UI
-rows.
+From either **Experiments** or **Saved checkpoints**, open **Artifacts / export**
+to browse the application's retained artifacts in pages of twelve. Select a file
+to inspect its source path, creation time, byte count, BLAKE3 and SHA-256 checksums.
+The destination is displayed before **Export selected** becomes available.
+Export reads and verifies the retained file; it does not regenerate a report or
+change the live simulation.
+
+Each explicit export creates a new request folder containing the exact artifact
+and `export-manifest.json`. The versioned manifest records the complete catalog
+descriptor, original application session, request identity and output paths.
+Existing configuration and toolchain provenance inside a copied bundle is preserved
+with its bytes; the sidecar records the copy's source and checksums. Successful
+completion requires synced files, independent readback verification and matching
+file identities. Unix also syncs the created directory entries. This receipt is
+separate from host-journal durability or a fresh scientific validation of the
+artifact's contents.
+
+By default, exports go to `exports/` beneath the application's startup working
+directory. Set `SCRIPTBOTS_EXPORT_DIR` before launching to choose a destination;
+relative values resolve against that same working directory. The provider freezes
+this location once and shows its absolute path. Parent traversal, aliased
+directories and existing request folders are refused. Listing artifacts creates
+no export files. Artifacts larger than 64 MiB remain inspectable but cannot be
+exported through this pane.
+
+Both native frontends share one bounded workflow model. File reads, verification
+and writes run outside the render loop. Discarding a pending view keeps its worker
+slot occupied until the operation finishes. A file export may still complete
+after navigation, cancellation of the view, or a source-session change; its
+original source and observed outcome remain available under **Artifacts / export**.
+The pane distinguishes pending, verified, failed and unconfirmed outcomes. Failed
+exports preserve any partial files and do not retry automatically. A subsequent
+explicit export gets a fresh folder. The latest receipt is retained in memory;
+the exported manifest remains on disk. Ordinary inspection results still obey
+the existing session, panel and selection invalidation rules. Bevy retains at most
+one saved presentation and one newest live publication, and reuses a bounded pool
+of UI rows.
 
 These panes cover experiment creation/comparison, saved-checkpoint studies and
-review, and reconstruction at a selected narrative event tick under `bd-2z0.7.6.1`
-and `bd-ji3a`. General replay seeking, native artifact export and full native/GPU
-acceptance remain unfinished parts of those workflows.
+review, artifact export, exact-tick seeking from a selected saved source, and
+reconstruction at a selected narrative event tick under `bd-2z0.7.6.1` and
+`bd-ji3a`. Full native/GPU acceptance remains unfinished. The export and replay
+reducer, application-provider and GPUI/Bevy component regressions are authored;
+compilation and execution qualification remain pending.
 Normal simulation epoch progression preserves a saved view; a change of host
 session invalidates stale observations and results.
 
@@ -1383,6 +1753,18 @@ DSR dependency checks and repeated workspace outages blocked executable qualific
 No physical-device, native-journey or performance pass is claimed. The browser frontend
 does not enable this native audio feature.
 
+### Render a soundtrack from a recorded island
+
+Choose a recorded run and island, then export a half-open tick interval. For example, this renders ticks 100 through 399 to WAV and writes per-second telemetry to a companion CSV.
+
+```bash
+control_cli narrative islands --db runs/islands.sqlite --run-id "$RUN_ID"
+cargo run -p scriptbots-app -- render-audio --run runs/islands.sqlite --run-id "$RUN_ID" \
+  --island-id 7 --from 100 --to 400 --out island-7.wav --stats island-7.csv
+```
+
+A missing tick in the selected island stops the render. An overlapping tick in another population cannot fill the gap. Reconstructed cues use the counts in the recorded summaries and events. If the recorder aggregated an interval, its counts belong to that interval. Cached audio timelines are checked against the requested scope and recording metadata before playback. A single-run, island-zero database can omit both selectors.
+
 ### Terminal mode
 The interactive frontend runs FrankenTUI's `Program` and retains Ratatui widgets; headless mode uses its buffer adapter. Automatic selection chooses terminal mode only before launch; an explicit GPUI/Bevy request or a native window launch failure is surfaced rather than silently changing products.
 
@@ -1429,6 +1811,22 @@ keep their fixed evidence palette independently of the invoking terminal.
 - **Lock-free frontend reads:** the worker atomically publishes immutable `Arc<AnalyticsSnapshot>` latest-value state. GUI, TUI, and API consumers load it without a mutex and may skip stale snapshots; they never run SQL while rendering.
 - **Hard-bounded SQL is refused:** the dependency migration does not establish a guaranteed wall-clock stop across engine work or blocking I/O on the `!Send + !Sync` connection-owner worker. `AsyncReadLane::open(path, maximum_duration)` therefore still always returns a typed `ReadExecutionBoundUnavailable` before the path is opened or inspected; there is no async SQL escape hatch. Use `AnalyticsSnapshotProvider::snapshot()` for lock-free, non-SQL frontend latest-state access. Offline/reporting callers that can wait may use the synchronous, create-free, read-only `StorageReader`; its row limits bound results and allocation, not scan, aggregation, sort, open, close, or wall-clock work.
 
+### List and recover recorded runs
+
+Use the offline run catalog to find the exact ID before recovering a multi-run database.
+
+```sh
+scriptbots-app runs footprint runs/study.sqlite
+scriptbots-app runs list runs/study.sqlite --offset 0 --limit 25
+scriptbots-app runs recover runs/study.sqlite 00000000000000000000000000000007
+```
+
+`runs footprint` reports the database length, each present FrankenSQLite sidecar by suffix, and their combined logical bytes. It reads filesystem metadata without opening the database, so it can be used during recording. A live writer may change these sizes between observations.
+
+`runs list` reads one validation-backed page, newest launch first. The default page size is 50 and the maximum is 4096. Each JSON row includes the canonical 32-character hexadecimal run ID, launch time, scenario and manifest versions, experiment and variant IDs when recorded, and the run’s reproducibility flag. Increase the offset by the number of rows returned to read another page. An empty page marks the end.
+
+`runs recover` opens the original database path under the storage writer lease, repairs only the named run’s outbox, and exits after the worker acknowledges shutdown. Its JSON receipt reports the bound run ID, committed tick, persistence guarantee, analytics revision and admitted, applied and durable batch watermarks. Empty prefixes are `null`. Use `--continue-host-db` when the objective is to advance a recorded simulation.
+
 ### Tables and query examples
 
 The V6 base schema run-scopes scientific and operational tables for matched-seed experiments. V7 adds the canonical host archive/ledger, V8 adds per-scientific-boundary domain evidence, and V9 adds normalized command records with separate application/storage transitions. Later migrations through the current V19 (`SCRIPTBOTS_SCHEMA_VERSION`) add replay interaction edges, command claims, full-text narrative search rebuilds, and the MAP-Elites archive. Unsupported pre-release data is refused rather than guessed or destructively rewritten. Use the result- and allocation-bounded typed command/domain readers above for journal evidence; those bounds do not promise a wall-clock execution deadline. The SQL below illustrates explicitly unbounded, run-scoped scientific reporting only.
@@ -1439,8 +1837,10 @@ Representative SQLite-compatible query shapes include:
 -- Latest metrics snapshot
 select name, value
 from metrics
-where run_id = ?1
-  and tick = (select max(tick) from metrics where run_id = ?1)
+where run_id = ?1 and island_id = ?2
+  and tick = (
+    select max(tick) from metrics where run_id = ?1 and island_id = ?2
+  )
 order by name;
 
 -- Top predators by average energy
@@ -1464,7 +1864,191 @@ order by kind;
 
 JSON replay payloads are validated by ScriptBots and stored as ordinary `TEXT`. Integer flags are decoded at the storage boundary into Rust booleans.
 
-### Search narratives from a selected run
+### Investigate metrics for one island
+
+Use `sb-analyze runs/islands.sqlite run resource-episodes --params island_id=0`
+to find food shortages and recoveries in a finished run. By default, two consecutive
+recorded `food.total` observations at or below half the preceding peak establish a
+collapse. The first observation reaching 80% of that peak records recovery. Set
+`low_fraction`, `recovery_fraction`, and `low_samples` with `--params` to change
+those thresholds. Each episode includes the measured peak, first low observation,
+confirmation, trough and any observed recovery. The output includes the maximum
+gap between samples and identifies older observations beyond the 4,096-sample window.
+
+`metric-summary`, `metric-distribution` and `metric-changepoints` accept
+`--params island_id=N` to analyze one recorded island in the selected run:
+
+```bash
+sb-analyze runs/islands.sqlite --run-id "$RUN_ID" run metric-summary --params island_id=7 --json island-7-summary.json
+control_cli export metrics --db runs/islands.sqlite --run-id "$RUN_ID" --island-id 7 --last 4096 --out island-7-metrics.csv
+```
+
+Use the canonical run ID returned by run discovery; omit `--run-id` only when
+the database contains a single run. Island IDs are unsigned 32-bit integers.
+Explicit island zero is supported, and a requested island must have retained
+configuration, tick, metric or narrative evidence in that run. A recorded island with no
+metrics produces an empty result; an unknown island is an error.
+
+Without an island selector, scalar readers still refuse any nonzero-island
+science in the selected run before applying the row limit. A short recent page
+cannot conceal older foreign-island evidence, and other runs in the same database
+do not affect selection. Scope validation and row retrieval share one deferred
+read transaction, including for a live CSV reader. `run-summary` and tick CSV
+exports also accept an explicit island selector; without it, they continue to
+refuse mixed-island or nonzero-island runs.
+
+Reports analyze the newest 4,096 metric rows, filtered by run and island before
+limiting. `machine.source` and Markdown expose the selected run/island, explicit
+selection, row count and ceiling, observed first/last tick and whether older rows
+were omitted. One additional row establishes truncation; exactly 4,096 available
+rows do not imply missing history. A cutoff can include only part of the oldest
+tick. The top-level `latest_tick` retains its existing whole-run meaning.
+
+Metrics CSV now has the header `run_id,island_id,tick,name,value`, with scope on
+every data row, and warns when the selected recent-row window omits history.
+`--island-id` is available for metrics and tick exports; other export kinds
+refuse it. These bounds limit returned rows, not database execution time.
+
+### Investigate one island's population and lifecycle
+
+`run-summary` accepts the same explicit island selector, and tick CSV now
+retains the selected run and island on every row:
+
+```bash
+sb-analyze runs/islands.sqlite --run-id "$RUN_ID" run run-summary --params island_id=7 --json island-7-population.json
+control_cli export ticks --db runs/islands.sqlite --run-id "$RUN_ID" --island-id 7 --last 512 --out island-7-ticks.csv
+```
+
+The population report separates whole-island retained lifecycle totals from its
+bounded recent population/energy window. Biological births exclude founders and
+spawned arrivals; inbound and outbound migrations are reported separately.
+Persisted tick-summary counts describe rows, not elapsed simulation ticks.
+The source metadata includes the actual selected run/island, observed tick range
+and lookahead-confirmed truncation. Persistence watermarks are explicitly
+labelled as whole-run observations. The report's envelope schema is version 2.
+
+Tick exports include `run_id,island_id` before their existing columns and warn
+when older summaries were omitted. Explicit island zero, known empty islands,
+run isolation and unknown-island refusals follow the same rules as metric pages.
+
+### Discover recorded runs for narrative investigation
+
+Discover the stored identities and manifest metadata before choosing a narrative
+search scope:
+
+```bash
+control_cli narrative runs --db runs/study.sqlite --limit 16 --json
+control_cli narrative runs --limit 16 --json
+```
+
+The first command reads an existing database directly; the second reads the
+running service's configured database. Omit `--json` for a table. Pass the exact
+`next_cursor` from one JSON page as `--cursor` to request the next page. A null
+cursor marks the end observed by that request. The default page size is 16 and
+the maximum is 32. Invalid bounds or cursors refuse before file or network access.
+
+REST exposes `GET /api/narrative/runs?limit=16` with an optional `cursor`;
+MCP exposes `narrative_runs` with the same parameters. The response schema is
+`scriptbots.narrative-run-catalog.v1`. Each entry contains its canonical run ID,
+scenario and manifest versions, optional experiment/variant IDs, exact decimal
+launch time and the manifest's declared reproducibility flag. That flag does not
+certify replay or reproduction. Rows are ordered by descending launch time and
+run ID; the cursor uses both fields so equal launch times and newly appended
+runs do not shift an existing continuation.
+
+A catalog page reads stored metadata without selecting a run, advancing science,
+or using the live event ring. It does not establish that a run is finished,
+durable, or contains narrative events. Pages are separate observations of the
+database, rather than a frozen export. Responses are limited to 64 KiB and refuse
+oversized metadata pages without truncation; this output bound is not a SQL
+execution deadline. The existing `scriptbots-app runs list` offset catalog remains
+available for offline recovery workflows.
+
+### Discover recorded islands before investigating a population
+
+After selecting a retained run, discover its configured or observed islands:
+
+```bash
+control_cli narrative islands --db runs/islands.sqlite --run-id "$RUN_ID" --limit 16 --json
+control_cli narrative islands --run-id "$RUN_ID" --after-island-id 7 --limit 16 --json
+```
+
+The first command reads an existing database; omit `--db` to use the connected
+service. Omit `--json` for an evidence table. The response always names the
+actual selected run. A multi-run database requires an explicit run ID.
+
+REST exposes `GET /api/narrative/islands` and MCP exposes `narrative_islands`,
+with `run_id`, `after_island_id` and `limit` parameters. The schema
+`scriptbots.narrative-island-catalog.v1` returns ascending island IDs, optional
+bounded configuration labels, configuration presence, retained tick-summary,
+metric and narrative row counts, and the observed first/last tick across those
+rows. Counts and ticks are exact decimal strings, including values beyond
+JavaScript's safe integer range. Configured islands with no observations remain
+visible with zero counts and no invented tick range.
+
+Pages default to 16 islands and permit at most 64. A non-null
+`next_after_island_id` is the last returned ID after a lookahead row proves
+there is another page; pass it unchanged to continue. Island zero and the full
+unsigned 32-bit range are supported. Pages read narrow retained evidence without
+loading full configurations. Each page is one read transaction; subsequent
+requests may observe newer storage. The 64 KiB response cap and row limits do
+not promise a database execution deadline or a complete/durable run.
+
+In the browser's narrative investigation panel, choose or enter an exact stored
+run, then use **Discover islands in this run**. Inspect a page's retained evidence and apply
+an island explicitly with **Use selected island**. Browsing pages
+does not change the active search scope. Source changes and cancellation fence
+late replies, while an outstanding read retains its request slot until it
+settles.
+
+### Inspect recorded population history
+
+In the browser, open **Investigate recorded populations and events**, choose a
+stored run and island, then select **Load recorded population**. The table shows
+population, births, deaths, energy, health, epoch and closed-world state at each
+recorded tick. Choose 64, 128 or 256 summaries; **Events at tick** opens narrative
+context for that exact tick in the same run and island. Enter a **Through tick**
+to inspect a historical window ending at or before that tick. **Older** follows
+the recorded continuation, **Back** revisits a prior window and **Newest** returns
+to the latest observations. **Population at tick** on a recorded narrative opens
+the same population's history through that event's tick.
+
+The CLI reads either a local database or the service at `CONTROL_URL`:
+
+```bash
+control_cli narrative population --db runs/islands.sqlite --run-id "$RUN_ID" --island-id 7 --limit 64 --json
+control_cli --base-url "$CONTROL_URL" narrative population --run-id "$RUN_ID" --island-id 7 --limit 128
+control_cli narrative population --db runs/islands.sqlite --run-id "$RUN_ID" --island-id 7 --through-tick 600 --json
+```
+
+Set `RUN_ID` to an identity discovered above and `CONTROL_URL` to the running
+service's base URL. Omit `--json` for a table. Every population request requires
+both a canonical nonzero run ID and an explicit island ID, including island zero.
+REST exposes `GET /api/narrative/population?run_id=<run-id>&island_id=7&limit=64`;
+append `&through_tick=600` for a historical window. MCP exposes
+`narrative_population` with `run_id`, `island_id` and optional `limit` and
+`through_tick`. The upper bound is inclusive and uses a canonical decimal u64
+string; omit it to select the latest window.
+
+The `scriptbots.narrative-population.v2` response identifies the selected run,
+island and `row_limit`, echoes `through_tick`, and includes chronological `ticks`,
+`truncated` and `next_through_tick`. Both tick-bound fields are always present:
+`through_tick: null` means latest, and `next_through_tick: null` means no older
+summary was observed beyond this window. Otherwise, use `next_through_tick` as
+the next request's `through_tick` (CLI `--through-tick`) to continue backward
+without repeating a row. The continuation is one less than the oldest returned
+tick and exists only when an additional older summary was actually observed.
+The service returns the newest 64 recorded summaries by default, with a limit of 1–256 rows
+and a 128 KiB response cap. Each page reads the currently retained evidence; a
+sequence of pages is not a frozen database snapshot. Tick, epoch, population,
+birth and death values are exact decimal strings. Gaps between recorded ticks
+are preserved; births and deaths belong to
+each summary, not the interval between rows. Known islands without summaries
+return an empty window; unknown islands fail. These reads do not advance the
+live world, interpolate missing observations, or certify complete or durable
+history. Result bounds do not impose a database execution deadline.
+
+### Search narratives from a selected run and island
 
 `control_cli narrative search` reads the stored full-text index, and
 `control_cli narrative around` reads a chronological window. Select a run in a
@@ -1473,19 +2057,31 @@ multi-run database with its canonical 32-character lowercase hexadecimal ID:
 ```bash
 control_cli narrative search population --db runs/example.sqlite --run-id 00000000000000000000000000000001 --from-tick 100 --to-tick 500 --limit 32 --json
 control_cli narrative around 250 --db runs/example.sqlite --run-id 00000000000000000000000000000001 --window 50 --json
+control_cli narrative search population --db runs/archipelago.sqlite --island-id 7 --limit 32 --json
 ```
 
-Replace the example ID with the retained run's actual ID. Omit `--db` to query
-the running service; `--run-id` is forwarded in that mode too. REST accepts
-`run_id` on `GET /api/narrative/search` and
-`GET /api/narrative/around/{tick}`. MCP tools `narrative_search` and
-`narrative_around` accept the same optional `run_id` string.
+Replace the example run and island IDs with retained identities. Omit `--db`
+to query the running service; `--run-id` and `--island-id` are forwarded in that
+mode too. REST accepts optional `run_id` and `island_id` parameters on
+`GET /api/narrative/search` and `GET /api/narrative/around/{tick}`.
+MCP tools `narrative_search` and `narrative_around` accept the same selectors:
+a run ID string and an unsigned 32-bit island number.
 
-An omitted selector is accepted for a single-run database. A multi-run database
-requires a selection; an unknown or malformed ID is an error. Explicit run
-selection always requires accessible stored evidence and never falls back to
-the live event ring. Search `limit: 0` still verifies an explicitly selected
-run; an around-query `window: 0` selects the exact tick.
+An omitted run selector is accepted for a single-run database. A multi-run
+database requires a run selection; an unknown or malformed run ID is an error.
+Omitting the island searches every island in the selected run. An unknown but
+valid island number returns no matches. Island filtering happens before the
+search limit and before the around-window density ceiling, so neighboring islands
+cannot consume the selected island's result budget. BM25 scores still use
+database-wide corpus statistics.
+
+Stored results retain `island_id` and `metric` alongside tick, kind, severity,
+text and optional rank. Table output displays both identity fields. An unscoped
+live-snapshot result retains its metric and reports an unknown island, because
+the bare event ring does not carry that identity. Explicit run or island selection
+always requires accessible stored evidence and never falls back to that ring,
+including island `0` and search `limit: 0`. An around-query `window: 0` selects
+the exact tick.
 
 ### Offline narrative timelines
 
@@ -1495,10 +2091,11 @@ evidence:
 
 ```bash
 sb-analyze runs/example.sqlite run narrative-timeline --params limit=100 --json narrative.json --md narrative.md
+sb-analyze runs/islands.sqlite run narrative-timeline --params island_id=7 --params from_tick=100 --params to_tick=500 --params page=first --params limit=100 --json page1.json
 sb-analyze runs/example.sqlite run replay-timeline --params limit=100 --json replay.json
 ```
 
-`narrative-timeline` uses report schema **2** and reads the typed `run_events` stream.
+`narrative-timeline` uses report schema **3** and reads the typed `run_events` stream.
 Each JSON event contains `identity` and the complete `record`; `run_id` identifies the
 selected run. Its newest bounded page is returned in canonical chronological order.
 `event_counts_scope: "returned_page"` makes the kind-count coverage explicit, and
@@ -1506,11 +2103,36 @@ selected run. Its newest bounded page is returned in canonical chronological ord
 limit is 1,024; the maximum is 4,095, leaving one SQL row for that truncation check.
 An empty stream and an explicitly requested zero-length page are reported separately.
 
-The former low-level replay payload remains available through `replay-timeline` at
-schema **1**, including whole-run replay-kind counts and individual replay records.
-This is the schema migration for the narrative timeline; unrelated reports retain
-their existing versions. Both reports use the create-free finished-reader lease.
-For a multi-run database, select its canonical ID with `--run-id`.
+Use either or both tick bounds to select history. `from_tick` is inclusive and
+`to_tick` is exclusive. The query applies the island and tick filters before
+the limit, including the lookahead used to detect more events. With
+`page=first`, the report starts at the earliest matching event and requires a
+positive limit. Each nonfinal forward page includes `machine.next_page`, which
+retains its selection and exact last event identity, including the island. To
+continue the example above, use the same database and run:
+
+```bash
+sb-analyze runs/islands.sqlite run narrative-timeline --params "page=$(jq -c '.machine.next_page' page1.json)" --params limit=100 --json page2.json
+```
+
+A null `next_page` ends forward traversal. Each continuation checks the saved
+run, configuration, manifest and complete cursor event before reading more rows.
+
+Use `replay-timeline` to inspect the individual replay records behind an event.
+The version-3 report accepts an inclusive `from_tick`, an exclusive `to_tick` and
+an optional `island_id`. Kind counts cover every matching record, even when the
+display limit is zero. The default view shows the newest matching records in
+chronological order. Start at the oldest with `page=first`, then pass the
+opaque `next_page` string back verbatim until it is null.
+
+```bash
+sb-analyze runs/islands.sqlite run replay-timeline --params island_id=7 --params from_tick=90 --params to_tick=110 --params page=first --params limit=100 --json replay1.json
+sb-analyze runs/islands.sqlite run replay-timeline --params "page=$(jq -r '.machine.next_page' replay1.json)" --params limit=100 --json replay2.json
+```
+
+Each continuation verifies the run manifest, selection and complete previous
+event. Both timeline reports use a finished-reader lease. For a multi-run
+database, select its canonical ID with `--run-id`.
 
 To reconstruct the narrative independently from the complete recorded detector
 inputs, use:
@@ -1524,8 +2146,12 @@ bounded pages, preserves the recorded cadence and history, and returns the newes
 events in canonical order. Its event counts cover the complete run, including
 events evicted from the live event ring. The default output limit is 1,024 and the
 maximum is 4,096; `limit=0` still validates and reconstructs the entire input stream.
-The version-2 JSON includes input provenance, coverage, output truncation, eviction
-counts, the number of effective policy changes and the final detector policy.
+Use `--params from_tick=90 --params to_tick=110` to view events at ticks 90
+through 109. Either bound can be used alone. The window applies to the tick
+attributed to each event, including transitions detected on a later pass.
+Version-3 JSON echoes the selection and reports `events_matching_selection`
+before the output limit. It retains input provenance, coverage, output truncation,
+eviction counts, policy-change count and final detector policy.
 Journal-authenticated changes to detector interval, history capacity and event
 capacity are applied at their completed tick boundaries. Shrinking a buffer keeps
 its newest entries; growing it preserves the available history. Disabling and
@@ -1534,6 +2160,131 @@ Missing, corrupt or unauthenticated inputs are refused, so older databases witho
 canonical detector inputs cannot use this report. Reconstruction uses the current
 detector implementation and does not assert historical equality across source
 revisions. Saved narrative outputs never supply its reconstructed events.
+
+To compare the complete reconstructed stream with every saved narrative event,
+including events outside the timeline's newest-event limit, use:
+
+```bash
+sb-analyze runs/example.sqlite verify-narrative --json verification.json --md verification.md
+```
+
+The verifier holds a finished-run reader lease, independently pages canonical
+detector inputs and saved events, and compares complete records in
+tick/kind/metric/island order. It applies authenticated policy changes and retains
+retrospective detector outputs until their chronological position is established.
+The JSON result includes complete input/event counts, source binding, length-framed
+BLAKE3 digests, and the first missing, unexpected, or changed record with both
+versions. All output fields participate in comparison, including numeric evidence,
+subjects and deterministic prose. The CLI writes requested reports before returning
+a nonzero exit status on an observed difference. A quiet, complete input stream can
+verify with zero events; missing input evidence is a refusal.
+
+`--run-id` selects one run in a multi-run file. For an archipelago, select one
+island with `verify-narrative --island-id 7`, or compare every configured island
+independently with `verify-narrative --all-islands`. Without either selector,
+mixed-island input streams are refused. Input and event reads
+use 256-record pages; recorded history and event-ring capacities and pending sort
+entries are each limited to 65,536. Larger policies are refused rather than replayed
+with altered retention. These are record-count bounds, not a database-engine byte
+allocation or execution-time guarantee. Equality is an observed comparison with
+the current detector; it does not qualify scenario budgets, a historical source
+revision, or the full cross-platform narrative acceptance.
+
+### Statistical analysis of island narratives
+
+Analyze the exact before/after detector inputs around saved events, including an
+explicitly selected island in an archipelago:
+
+```bash
+sb-analyze runs/example.sqlite run narrative-validate --params window=30 --json statistics.json
+sb-analyze runs/islands.sqlite run narrative-validate --params island_id=7 --params window=30 --params limit=100 --json island-statistics.json
+```
+
+The version-4 report binds every statistical row to its island. Selected-island
+reports also retain the effective construction configuration digest and that
+island's complete input boundary. Event limits apply after island selection, so
+activity in another island cannot crowd out the requested evidence. Inputs and
+events are paged with bounded retained windows; missing input ticks anywhere in
+the selected stream cause a typed refusal. Unknown island IDs are refused even
+with `limit=0`. A zero limit deliberately performs no statistical analysis and
+does not claim to have checked detector-input continuity.
+
+Shift intervals and significance tests resample temporal blocks. The report
+records its window, block length, resampling counts and nominal
+Benjamini–Hochberg threshold. These are exploratory statistics for events chosen
+from the same observations, not a correction for detector selection or proof of
+causation. An incomplete window is reported as skipped rather than shortened or
+filled from another island.
+
+### Founder ancestry and lineage fitness
+
+```bash
+sb-analyze runs/example.sqlite run lineage-fitness --params top_founders=20 --json lineage.json
+sb-analyze runs/islands.sqlite run lineage-fitness --params island_id=7 --json island-lineage.json
+sb-analyze runs/islands.sqlite run lineage-structure --params island_id=7
+sb-analyze runs/islands.sqlite run dynasty-communities --params island_id=7 --params seed=42
+sb-analyze runs/islands.sqlite export-graph --graph lineage --format graphml --params island_id=7 --out island-lineage.graphml
+sb-analyze runs/islands.sqlite export-graph --graph dynasty --format edgelist --params island_id=7 --out island-dynasty.edgelist
+```
+
+The lineage reports and graph exports use one recorded island's complete retained
+arrival/death ledger. Agent UIDs are local to that island: two populations can both
+contain agent 1 without sharing an organism or a founder. Supply `island_id` for an
+archipelago; omission is accepted only for an island-zero-only run. An unknown
+island or misspelled selector is refused. Add `--run-id RUN_ID` to select a run in a
+multi-run database.
+
+JSON and Markdown identify the selected run/island, retained manifest digest,
+arrival/death counts and observation horizon. A later tick on another island does
+not extend a surviving founder's measured lifespan. The fitness report uses schema
+v3; lineage-structure and dynasty-communities use v2. Their underlying genealogy
+and diversity calculations are unchanged. GraphML carries the same provenance
+in graph attributes. Edge lists carry a JSON comment header, including isolated
+node IDs so founders with no edges are not silently lost.
+
+These reports currently refuse recorded migration involving the selected island.
+Applied host-journal migrations also cause refusal because that journal has no
+island attribution. A rejected or failed migration command alone does not count
+as an applied movement. Cross-island migratory ancestry and departure-adjusted
+survival require further analysis support; departures are never invented as
+deaths or treated as continued local survival. These complete offline reads are
+not bounded interactive pages.
+
+The version-3 lineage report distinguishes two measurements. `contribution_share`
+is the fraction of living agents descended from a founder; sexual descendants can
+belong to several founders, so these coverage fractions can sum to more than one.
+`pedigree_share` is the mean fractional recorded ancestry across living agents:
+one-parent children inherit that parent's shares, and two-parent children average
+both parents' shares. Each parentless arrival starts a new founder lineage.
+
+Shannon diversity, Simpson diversity and maximum founder dominance use pedigree
+shares. For two dead founders with one shared living child, coverage is 100% for
+each founder but pedigree ancestry is 50% each, yielding Simpson diversity 0.5.
+Empty or extinct populations have zero diversity. The report identifies the
+weighting rule and reconciles total pedigree ancestry to one for a nonempty
+population. These are genealogical weights, not measured genome fractions.
+
+Generation depth follows the longest parent-to-descendant path, including when
+sexual ancestry joins paths of different lengths. Core lineage fitness, the
+lineage report and dataframe summaries use the same retained-graph calculation.
+Summary exports include founders with no offspring, with zero descendants and
+zero depth. Missing or malformed ancestry produces a typed error.
+
+### Protecting analytics input files
+
+`sb-analyze` checks report, summary, graph and table-export destinations against
+the input database, its manifest, SQLite sidecars and writer-lock path. Comparison
+reports also protect every database actually read and their cohort specification.
+Hard-link aliases, symbolic-link destinations, duplicate output paths and nested
+file/directory conflicts are refused. This includes generated summary filenames
+and table-export destinations, so an output cannot replace its own source evidence.
+
+Unrelated existing regular report files can still be replaced. The command stages
+all requested reports before publishing them; CSV, Arrow and Parquet tables finish
+generation and optional `--verify` checks before replacing their destinations.
+Staged tables are copied as streams rather than collected in memory. Publication
+is atomic for each file, but a late filesystem error can leave an output set with
+some files already published; it is not a transaction across all destinations.
 
 ### Streaming demographic and metric summaries
 
@@ -1623,7 +2374,7 @@ null p-values and no FDR discoveries. Unknown or mismatched seed provenance is
 explicit in `seed_pairing`. Differences use shared endpoint metrics; conditionally
 emitted metrics found in only one run are disclosed in `control_only_metrics` or
 `treatment_only_metrics` and retained in that source's values. `compare-runs` now
-uses report envelope schema **2** and machine schema `scriptbots.run-comparison.v3`.
+uses report envelope schema **3** and machine schema `scriptbots.run-comparison.v4`.
 Each inferential row records `p_value_procedure` and `sign_assignments_evaluated`:
 cohorts of at most twelve independent seed pairs enumerate all `2^n` sign
 assignments; larger cohorts retain seeded Monte Carlo sampling. The configured
@@ -1632,6 +2383,45 @@ evaluation count. Descriptive rows have no procedure and evaluate zero assignmen
 Both paired tests require within-pair exchangeability under the null; matched
 seeds alone do not establish that assumption. Consumers of the old trajectory-based
 inference must migrate to the cohort contract.
+
+### Descriptive island comparisons
+
+Select an exact island from each source with `control_island_id` and
+`treatment_island_id`. Island IDs accept the full unsigned 32-bit range. Each
+mixed-island source requires an explicit selector; omitting one retains the
+island-zero-only refusal. The same source can supply two different islands:
+
+```bash
+sb-analyze runs/archipelago.sqlite run compare-runs --params treatment_db=runs/archipelago.sqlite --params control_island_id=0 --params treatment_island_id=7 --params endpoint_tick=600 --json islands.json
+```
+
+To compare islands recorded in different runs or files, combine the selectors
+with the existing database and run selection options:
+
+```bash
+sb-analyze runs/control.sqlite run compare-runs --params treatment_db=runs/treatment.sqlite --params control_island_id=7 --params treatment_island_id=7 --params endpoint_tick=600 --json island-pair.json
+```
+
+The default endpoint is the selected islands' common terminal tick. If those
+ticks differ, declare `endpoint_tick` explicitly. A longer-lived neighboring
+island cannot supply missing observations or extend the selected island's
+terminal tick. Unknown islands, empty endpoints and selecting the same run and
+island twice are refused.
+
+Two islands in one run report `seed_pairing: "shared_run"`,
+`inference_status: "shared_run_not_independent"` and `independent_pairs: 0`.
+Shared conditions and possible migration prevent treating these islands as
+independent seed replication. Their observed differences remain descriptive,
+with null confidence intervals and p-values. Cohort v1 continues to require
+independent runs and refuses island selectors.
+
+Each v4 source records its `island_id`, `explicit_island_selection`, selected
+`terminal_tick` and whole-run `run_terminal_tick`. Retained construction metadata
+provides the validated `island_config` and `island_config_digest`; missing island
+configuration stays absent. `uses_run_configuration` identifies the fallback
+available only for an attributable island-zero-only run. The separately named
+`run_config_digest` and `run_condition_digest` describe the run manifest, not a
+neighboring island's configuration.
 
 ### Pipeline and maintenance
 
@@ -1750,6 +2540,9 @@ For an interactive run, ScriptBots parses the control environment and transactio
     A build without `brain-ft` refuses these arms before starting a worker or writing files.
   - `POST /api/v1/experiments/{id}/compare` → compare one canonical endpoint metric
     across two completed variant cohorts using verified bundles and exact matched seeds.
+  - `POST /api/v1/experiments/{id}/compare-family` → compare one to seven completed
+    challenger cohorts and one to eight endpoint metrics against a shared baseline,
+    with one joint correction across the complete requested matrix.
   - `GET /api/v1/experiments/{id}/runs/{run_id}/artifacts` → discover the manifest
     and all indexed files for one verified completed run. The response binds its
     plan, status generation, run identity and final digest, with immutable
@@ -2024,6 +2817,46 @@ commands and has no atomic retry identity. For retryable batches, submit one
 step per distinct key. Unkeyed batches remain available and return only the
 last step's receipt, which does not establish the outcome of the whole batch.
 
+#### Recover a retained browser step batch
+
+In **Run a batch of server steps**, **Refresh Saved Batch Reference** rereads this
+tab's saved reservation without contacting the server or continuing work. A lost
+reply retains the original step count, request key, endpoint, owner session and
+any observed batch ID. **Resume Retained Batch** continues that same owner-bound
+request; **Refresh Batch Outcome** reads its progress without advancing science.
+
+An unreadable or conflicting saved reference blocks a new reservation. Refresh
+the saved reference to observe it explicitly. A valid conflict is displayed with
+its complete endpoint, session, request key, count and batch ID. **Clear Batch
+Reference** removes only the observed saved value; another change requires a
+fresh reread. Clearing a saved conflict preserves any different original held
+in this page. Clearing references never cancels or undoes server work.
+
+If saving cannot be confirmed, keep the tab open and copy its batch ID before
+reloading. Endpoints containing private query parameters or fragments remain
+in memory only; inspecting them never erases another saved reference.
+
+A connected native owner can export a saved checkpoint and the scientific inputs
+through its captured endpoint as one portable replay package. Select the saved
+checkpoint in the browser Lab and choose **Download replay package**, or request
+`GET /api/v1/checkpoints/{checkpoint_id}/replay-package?session_id={session_id}`
+with the exact decimal session of that owner. The export requires complete
+retained input history and a matching endpoint digest.
+
+After disconnecting the host, choose any tick between the saved cut and the
+exported endpoint, inclusive. For example, a package spanning tick 100 through
+tick 150 can reconstruct tick 125 with:
+
+```sh
+scriptbots-app replay --package meadow.sbreplay --target-tick 125 --out tick-125.json
+```
+
+The native executable restores an independent world, applies the recorded
+inputs, and checks the complete endpoint before writing the target observation.
+Open the output under **Recorded observation JSON** in the browser Lab. The
+package preserves the original checkpoint, so the same file can be reused to
+inspect another tick within its interval.
+
 `GET /api/v1/checkpoints` also reports actual file/SQL usage, observed file high-water counts,
 pending request identities, retained directory leases and their limit, and inventory/query errors. Checkpoint quota exhaustion returns
 HTTP 507; an unconfirmed file/storage receipt returns HTTP 503 and retains the exact request
@@ -2262,6 +3095,14 @@ reports `cancelled`; its unfinished run records retain `running`, with actual
 progress in validated owner/journal cuts for resume. A batch that finishes before
 the request takes effect still reports `completed`.
 
+Dropping the final owner of shared `DataServices`, including standalone control
+handles, requests cancellation for all admitted experiment and checkpoint-branch
+workers before joining them. Cleanup waits for current cooperative work,
+including checkpoint and file publication, to finish; it has no hard
+interruption deadline. Retained cuts and completed bundles remain available for
+later discovery or resume. Explicit runtime shutdown reports worker errors to
+its caller; destruction logs cleanup errors.
+
 Read per-run checkpoint progress through `GET /api/v1/experiments/{id}`, MCP
 `experiment_status`, or `control_cli experiment status ID`. Each run includes
 `target_ticks`, the validated plan's requested horizon, and a separate typed
@@ -2336,6 +3177,50 @@ multiplicity adjustment. A one-seed result has `descriptive_only: true` and
 null inferential fields. Zero-spread standardized effects and small cohorts
 retain their explicit undefined/underpowered reasons. Each request analyzes
 one metric and one variant pair; separate requests are separate analyses.
+
+To analyze an entire sweep as one family, use `compare-family`:
+
+```bash
+curl -s -X POST http://127.0.0.1:8088/api/v1/experiments/food-sweep/compare-family \
+  -H 'content-type: application/json' \
+  -d '{"baseline_variant":"control","challenger_variants":["low-food","high-food"],"metrics":["alive_agents","total_food"]}'
+```
+
+The control CLI sends the same complete family in one request and prints its
+versioned report, including the joint correction and common provenance:
+
+```bash
+cargo run -p scriptbots-app --bin control_cli -- experiment compare-family food-sweep \
+  --baseline control --challenger low-food,high-food \
+  --metric alive_agents,total_food
+
+```
+
+Repeat the `--challenger` or `--metric` flag instead of commas if preferred.
+The CLI preserves the requested order, rejects duplicate or oversized families
+before HTTP, and bounds the complete successful response to 256 KiB. Omitting
+`--metric` selects `alive_agents`; it never silently splits a family into
+separate pairwise analyses.
+
+MCP `experiment_compare_family` accepts the same fields plus `experiment_id`.
+The versioned response contains every challenger-by-metric cell in requested
+order, the exact shared seed cohort, endpoint tick, plan digest, observed status
+generation, analysis parameters and inference procedure. Each selected run is
+verified once, including the shared baseline. All requested p-values enter one
+Benjamini–Hochberg correction; separate pair requests are not combined after the
+fact. Confidence intervals remain individual 95% paired-bootstrap intervals,
+not simultaneous intervals for the family. The paired sign-flip test assumes
+independent seed differences symmetric about zero under its null; matching
+seeds alone does not establish that assumption. Shared-control dependence and
+post-hoc endpoint selection also limit interpretation of the nominal correction.
+
+The family accepts one to seven distinct non-baseline challengers and one to
+eight distinct canonical metrics, with a 4 KiB request and 256 KiB response
+limit. Every selected arm must contain all planned completed seeds at the same
+endpoint. Unavailable metrics or corrupt selected artifacts refuse the entire
+family; no partial table or zero-filled estimate is returned. A single seed
+returns descriptive cells and `inference: null`. The existing single-pair
+endpoint remains available for focused comparisons.
 
 Comparison work shares a single admission slot across terminal, REST and MCP
 callers. An occupied slot returns REST 503 or an actionable MCP tool result with
@@ -2464,6 +3349,29 @@ cargo run -p scriptbots-app --bin scriptbots-app -- experiment \
   --plan experiment-plan.json --out runs/matched-experiment
 ```
 
+After the two arms complete, compare an endpoint from their saved bundles:
+
+```bash
+cargo run -p scriptbots-app --bin scriptbots-app -- experiment \
+  --plan experiment-plan.json --out runs/matched-experiment \
+  --compare mlp dwraon alive_agents
+```
+
+The comparison reopens the bundles and verifies the final checkpoints for every
+declared seed in both arms. Its JSON reports challenger minus baseline, the
+matched seeds, the plan digest and the status generation. A single matched seed
+yields a descriptive difference. An incomplete cohort or a damaged bundle
+causes the command to fail without changing the experiment.
+
+To analyze several endpoints together, give `--compare` a comma-separated metric
+list, for example `--compare mlp dwraon alive_agents,total_food,total_energy`.
+Each bundle is verified once per comparison. The JSON contains the analysis
+parameters and one result per endpoint in the requested order. The default
+Benjamini–Hochberg adjustment uses all requested endpoints as one family.
+Define the endpoints before inspecting outcomes when using these results for
+inference. Duplicate names or an unavailable endpoint on any seed refuse the
+entire comparison. A single metric retains its original JSON format.
+
 The example is an editable MLP/DWRAON study. Its strict version-1 plan declares
 `experiment_id`, `cohort_id`, exact integer `seeds`, `variants`, `ticks_per_run`,
 and `max_concurrency`. Variants use the same configuration overrides and ordered
@@ -2556,6 +3464,28 @@ retained under `status.json.retries/generation-<20-digit-generation>.json`.
 History is bounded to 16 retry generations; reaching that limit refuses another
 retry and preserves the evidence. Interrupted publication can recover only when
 the retained failure record, successor status and executable continuations agree.
+
+#### Recover an unconfirmed browser experiment request
+
+In **Matched-seed experiments**, open **Recover unresolved experiment requests**,
+choose **Refresh recovery storage**, then select a retained original. The panel
+shows its endpoint, owner session, request key, complete seed list, settings and
+ordered changes for every arm. A retained reference records the question that
+was sent; it does not establish whether the server admitted it.
+
+Reconnect to the exact original endpoint and owner session before using
+**Retry exact request**. After a host restart, inspect its retained experiment
+catalog to find any admitted work. Selecting an old-session reference leaves the
+current connection unchanged. **Forget selected reference** removes the reviewed
+local reference without cancelling server work. A changed stored value requires
+a fresh refresh and selection; any different original held in memory is retained.
+
+The tab retains at most sixteen unresolved owner references across page memory
+and saved slots. If storage cannot be read, a fresh request is blocked because
+an earlier original may still exist. A known original remains available for an
+exact retry. If saving fails, keep the page open to preserve its in-memory copy.
+A confirmed response with failed local cleanup keeps creation blocked until the
+reference can be cleared; refreshing recovery storage retries that cleanup.
 
 #### Download a completed experiment run
 
@@ -2711,18 +3641,129 @@ an explicit cutoff, full-run comparison still checks the entire candidate,
 including extra trailing ticks. A nonzero prefix needs recorded canonical
 digest evidence within its window.
 
+For a database containing several runs, pass `--replay-run-id RUN_ID` to
+verify the selected run's checkpoints, recorded inputs and events. Select the
+second run independently with `--compare-db FILE --compare-run-id RUN_ID`.
+Both paths can refer to the same database. The output identifies both runs.
+
 ### MCP HTTP server (Model Context Protocol)
 - Default: `127.0.0.1:8090` over HTTP; disable with `SCRIPTBOTS_CONTROL_MCP=disabled`.
 - Override bind address: `SCRIPTBOTS_CONTROL_MCP_HTTP_ADDR=127.0.0.1:9090`.
 - Implemented with `fastmcp-rust`; the server shares the same `ControlHandle` as REST.
+- In the native field, left-drag around the point you grab, right-drag to pan,
+  and scroll to zoom. Click a creature to select and follow it. Hold Ctrl for
+  finer movement or Alt while right-dragging to dolly.
+- Open **Observatory** from the native World toolbar or press `O`. **Population**
+  compares living health, reserves, speed, spike reach, plant bias, age, joint
+  stress and boost across diets, generations or age bands. Select a cell
+  to compare its group with the rest of the measured creatures. Both histogram
+  series use the same percentage scale. A bin shows the exact counts and a
+  living representative you can follow. **Time & place** opens six synchronized
+  history tracks and the live habitat atlas. Click a
+  time column to pin its readings, use either arrow to step across buckets,
+  and select **Latest** to return to the live edge. The atlas has crowding,
+  forage, stress, and movement layers. Select a region to compare its diet,
+  health, reserves, food and speed, then use **Visit region** to move the camera.
+  Scroll down to the joint health and energy census and the share of each diet
+  and generation with both low health and low reserves. Choose a
+  diet, pick a bin, and follow the lowest-health creature in that bin. Scroll
+  down for recent shifts, energy distributions by diet, or districts with
+  unusually low reserves. Click a district to visit it. **Lineages** stacks
+  living generation counts through time, shows first-parent founder families and
+  recent reproductive parents, and charts unusually high or low health and
+  energy. Click a living row to open that creature's dashboard in the field.
+  **History** shows the timelines and density map. **Methods** shows the inputs,
+  calculations, and limits behind the analysis.
+  **Back to field** or `Escape` returns to the running scene. Changing the displayed
+  window does not change the underlying simulation.
 - Tools exposed:
   - Configuration: `list_knobs` → array of knob entries; `get_config` → full config snapshot;
     `apply_updates` → accepts `{ updates: [{ path, value }, ...] }`; `apply_patch` → accepts `{ patch: { ... } }`
   - Scenarios: `list_presets` → available scenario presets; `apply_preset` → accepts `{ name }`; `intervene` → scheduled intervention
   - Playback: `pause`, `resume`, `step` (accepts `{ count, idempotency_key }`), `set_speed`, `shutdown`.
     The first four expose optional `idempotency_key` in tool discovery; a keyed step requires `count: 1`.
+    Use `create_step_batch`, `advance_step_batch`, and `get_step_batch` for retained multi-step operations.
   - Observation: `get_status` → current simulation status; `get_command_status` → two-axis status by command ID;
     `narrative_search`, `narrative_around` → narrative events; `get_version`, `get_schema`
+  - Ecosystem: `get_observatory` takes a bounded `window` of completed samples, defaulting
+    to 480. The same `cohorts` and `analysis` objects feed the native view.
+    Cohort profiles include measured counts, means, bins and decimal creature
+    UIDs for the lowest UID in each occupied bin. Each profile compares its
+    group with all measured creatures outside it using the share of cross-group
+    pairs in a higher bin, with half credit for a tie, and the shared mass of
+    their normalized histograms. Trait scales and profile order are in
+    `cohorts.definitions`. Counts include every eligible living creature in
+    the named publication. The `analysis.condition` census
+    pairs valid 0–2 health and energy readings
+    for the same creature. Quarter-unit bins include their upper endpoints.
+    The report counts health ≤ 0.50 and energy ≤ 0.25 separately and together,
+    and compares the joint count with the count expected if the two cutoff
+    events were independent within the cohort. The Pearson correlation is
+    available with at least three paired readings and variation on both axes.
+    Both summaries describe the published census. The reserve histogram also
+    uses finite values from 0 to 2 and defines low reserve as at most 0.25. It includes the
+    number measured, cohort histograms, estimated nearest-rank quantiles, and
+    Wasserstein-1 distances. With 16 equal bins, rounding changes a quantile by
+    at most 0.0625 energy units and a distance by at most 0.125.
+    The `atlas` aggregates the current snapshot into 50 equal-area regions.
+    Food means use cell centers and a bounded grid of at most 7,200 samples.
+    Effective regions is the reciprocal of the sum of squared population
+    shares. A timeline bucket's other population change is the change in
+    population minus births plus deaths, available with a preceding boundary
+    and contiguous ticks. It can include additions, removals, and other
+    changes outside the reproductive birth and death counts.
+    The district map pools each local share toward the positioned world's rate
+    with four creature-equivalents of weight. Empty districts are left blank.
+    Spatial diet association compares district mutual information to 127 shuffled
+    label assignments over at most 512 creatures selected by stable UID priority.
+    The plot shows the observed score over the 10th–90th shuffled percentiles.
+    Reported shuffle frequencies describe one cut under fixed counts and positions.
+    The time comparison uses adjoining runs of 16–48 contiguous ticks per side
+    plus the preceding population boundary. It measures the share of observed
+    cross-window pairs in which recent values rank higher, splitting ties equally.
+    Both comparisons are descriptive. Repeated or dependent observations carry
+    no sequential significance or causal guarantee.
+    The trend reports its sample counts and missing ticks. Recent signals compare the last 32
+    consecutive samples, flagging a population change of at least three creatures and
+    25%, or at least three deaths in the most recent eight ticks at more than twice
+    the rate in the previous 24 ticks.
+    The `watch` report uses retained typed birth and death records to walk
+    generation counts backward from the current census, reading older retained
+    records from the journal when available. It stops at a gap or unaccounted
+    scientific edit. First-parent coverage counts living creatures with a recorded
+    path to a known founder. It can be partial when older birth records expire.
+    Parent counts are offspring edges, so offspring count for both recorded
+    parents. The anomaly comparison uses one recent
+    eight-tick mean versus up to 24 earlier disjoint eight-tick means. A flag
+    requires leaving the observed range and moving at least 0.02 from its median.
+    The trailing block and current census can move in different directions.
+    Driver rows decompose the current census mean gap from the same reference.
+  - Creatures: `list_creatures` provides `uid`, `agent_id`, `session_id`, and `epoch`.
+    `inspect_creature` uses the stable UID and its source identity to inspect state,
+    brain activity, or a genome page. `update_selection` uses raw agent IDs. Read
+    `get_selection` after the returned command applies. `creature_action` submits
+    spawn, crossover, or mutation-rate adjustments through the owner command bus.
+  - Native view: `set_native_view` can choose the World, Observatory, Lab, Checkpoints,
+    or Timeline, and set the camera preset, yaw, pitch, distance, focus, follow, or frame.
+    It also controls the Observatory range and the settings and diagnostics panels.
+    Use `observatory_mode` to select `cohorts`, `analysis` (Time & place),
+    `lineages`, `history`, or `evidence` (Methods). Set `cohort_selection`
+    with `partition`, zero-based `group`, `trait_key`, and optional zero-based
+    `bin`. Diet groups are meat, mixed and plant. Generation and age groups
+    are 0, 1, 2–3, 4–7 and 8+. Flags have bins 0 and 1. The other traits have
+    twelve bins. Omitting `bin` clears its selection. Read `state.cohort_selection`
+    to confirm the applied selection.
+    Use `observatory_signal` to switch between `health` and `energy`.
+    Use `display` to set the manual quality tier, accessibility palette, tone curve,
+    exposure compensation, auto exposure or World dashboard visibility. The observed
+    `display.quality_locked` flag identifies a software renderer with a fixed tier.
+    In builds with the `audio` feature, use `sound` to enable sound, set the master
+    (0–10), adjust drone, births, deaths and combat (0–2 each), or change background
+    muting. Read `state.sound` for the applied preferences and output-device status.
+    For example, call with `{ "page": "observatory", "history_window": 120 }` and
+    poll `get_native_view` for the same `request_id` in `state.applied_request` or
+    `state.rejected_request.request_id`.
+    Headless sessions return `available: false` from `get_native_view`.
   - Maps: `map_generate` → procedural sandbox map generation; `map_apply` → apply map artifact to running simulation
   - Experiments: `experiment_create` runs a real matched-seed batch (MLP/DWRAON/Assembly arms × seeds,
     plus FtBrain when built with `brain-ft`) on a
@@ -2743,7 +3784,19 @@ digest evidence within its window.
     also works with the REST download route. Other runs need not be completed or
     healthy, and discovery does not resume or advance any experiment.
   - Checkpoints and artifacts: `checkpoint_create` (captured from the world owner and recorded in the run database
-    through the storage worker), `checkpoint_list`, `checkpoint_status`, `artifact_list`, `artifact_get`
+    through the storage worker), `checkpoint_list`, `checkpoint_status`, `artifact_list`, `artifact_get`.
+    Call `replay_capabilities` for the live session and verification bound. Call
+    `replay_review` with that session ID, a checkpoint ID from `checkpoint_list`
+    and the exact target tick as a decimal string. Use `present: true` to show the
+    result in the native window and poll for `presentation_request_id` through
+    `get_native_view`. Call `set_native_view` with `page: "world"` to return live.
+    The live owner stays intact throughout review. To export an artifact, combine
+    the session and pinned directory from `artifact_export_destination` with the
+    ID and both checksums from `artifact_get`. Supply a unique `request_id` to
+    `artifact_export`. It returns verified file and manifest paths in that request's
+    capsule beneath `SCRIPTBOTS_EXPORT_DIR` (the `exports` directory
+    under the startup working directory by default). A repeated request cannot
+    overwrite the original capsule.
 Notes: Only HTTP transport is supported here; stdio/SSE are not used.
 
 REST, WebSocket controls and MCP tools share process-wide admission limits:
@@ -3009,7 +4062,86 @@ Unprovisioned controllers leave execution pending; workflow wiring does not prov
 that CI ran. The original wire-level control probe remains a separate CI job.
 This matrix covers bounded tournament smoke, not the full publication protocol.
 
+### Tournament reproducibility and recovery
+
+Every newly executed match captures its canonical `WorldDigestV1` at the requested
+terminal tick. The result rows and completed-match records retain the full digest,
+including brain genomes and evaluator state, food, terrain, RNG streams, registry
+semantics and allocation counters. Publication requires complete evaluator and
+factory coverage, a valid digest contract, and one consistent terminal world
+across all family rows of a match. Historical aggregate-only JSONL remains
+readable, but cannot supply this evidence for a new publication.
+
+The independent reproducibility pass compares these terminal states before
+checking result, rating and document bytes. A mismatch identifies the match and
+the differing scientific lanes, even when all reported scores agree. This checks
+the terminal state; it does not establish identical intermediate trajectories.
+
+Pass `--resume-dir` to retain each completed match before its worker starts the
+next one. For example, with an already built application:
+
+```bash
+target/release/scriptbots-app tournament \
+  --spec tournament/spec.toml --smoke --jobs 4 \
+  --resume-dir runs/tournament-smoke/progress \
+  --out runs/tournament-smoke
+```
+
+Run the same command again after an interruption. Completed matches are reused;
+each unfinished match restarts from its original seed. The primary execution
+and the independent reproducibility pass have separate records, so primary
+results cannot stand in for verification. Missing work may be completed with a
+different `--jobs` count while the result order remains the planned order.
+
+Recovery requires the original specification, resolved configuration, build
+identity and executable bytes. Changed inputs, an incompatible binary, malformed
+records or conflicting writer access produce an explicit recovery error before
+matches start. Use a new resume directory when intentionally changing the
+experiment. The existing full-publication provenance and reproducibility gates
+still apply.
+
+Progress records include their planned inputs, terminal science digests and
+checksums and are published with synchronized temporary files and atomic renames. Interrupted temporary
+files are preserved but never used as completed results. Existing committed
+records are validated before reuse; recovery does not resume an in-progress
+simulation tick. Open-world survival shares retain the complete live population,
+including newcomers outside the named competition arms.
+
+The final output location may change between invocations. It may also share the
+resume directory or be a subdirectory: ordinary result artifacts are not
+progress records. The journal reserves `manifest.json`, `writer.lock`,
+`primary-*`, `verification-*` and `pending-*.json`; do not place other data under
+those names. Final JSONL, ratings and Markdown are regenerated from the complete
+ordered reports after the pipeline's existing checks.
+
 ### Comparing FtBrain with MLP
+
+#### Measured behavioral coverage
+
+When the resolved tournament configuration enables `archive_enabled`, each
+competing arm now accumulates the distinct behavior-grid cells visited by its
+eligible agents at `archive_interval` boundaries. The observer uses the configured
+`archive_space` and `archive_min_lifetime_ticks`. Its coverage score is the
+number of observed distinct cells divided by the configured total cell count.
+Entered arms remain separate even when they use the same brain adapter.
+
+This counts sampled exploration, including candidates that never won an archive
+cell and previously observed cells whose agents later died. It is not a share
+of surviving elites or a nearest-neighbor novelty score. Disabled observation,
+or an arm with no eligible samples, keeps coverage unavailable; missing
+observations are not replaced with zero.
+
+Completed reports and result rows retain versioned sampling evidence: the exact
+space, cadence, lifetime threshold, sampled-boundary count, eligible-observation
+count and occupied/total cells. Ratings and publication reject inconsistent
+scores or sampling contracts. Additional observer bitsets are bounded per match
+by the smaller of 8 MiB and the configured archive byte budget; the observer
+does not mutate the world or consume simulation randomness.
+
+Tournament recovery now uses `scriptbots.tournament-resume.v3` and
+`scriptbots.tournament-completed-match.v3`, binding the retained observations to
+the resolved configuration. Older recovery directories are refused; use a fresh
+resume directory for this format. Existing recovery files are not rewritten.
 
 The tournament runner accepts the versioned FtBrain family when the application
 is built with `brain-ft`. The bundled opt-in profile exercises real founding

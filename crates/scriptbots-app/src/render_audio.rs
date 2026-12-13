@@ -4,8 +4,8 @@
 //! - Reads a completed ScriptBots FrankenSQLite database read-only.
 //! - Validates the half-open tick range `[from, to)` and ensures zero gapped or missing evidence.
 //! - Uses the canonical audio mapping, rational clock, and wavetable synthesis (`bd-16g.14.3`).
-//! - Atomically produces a canonical 48-kHz 32-bit float mono WAV and a companion per-second stats CSV.
-//! - Leaves zero partial artifacts on invalid ranges, missing data, or I/O errors.
+//! - Stages a canonical mono float WAV and a companion per-second stats CSV before publishing.
+//! - Replaces each output independently after validating the complete render.
 //! - Provides audio tick-rate impact gating and structural zero-lock verification.
 
 use clap::Args;
@@ -13,7 +13,9 @@ use scriptbots_core::audio::{
     AudioConfig, AudioFrame, DEFAULT_SAMPLE_RATE, OfflineRenderReport, read_canonical_wav,
     render_deterministic_offline, write_canonical_wav, write_telemetry_csv,
 };
-use scriptbots_storage::{STORAGE_SIDECAR_SUFFIXES, StorageError, StorageReader};
+use scriptbots_core::rng_domains::IslandId;
+use scriptbots_runtime::RunId;
+use scriptbots_storage::{StorageError, StorageReader, evidence_output};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -29,6 +31,14 @@ pub struct RenderAudioArgs {
     /// Path to the FrankenSQLite run database.
     #[arg(long)]
     pub run: PathBuf,
+
+    /// Select this recorded run from a database containing multiple runs.
+    #[arg(long)]
+    pub run_id: Option<RunId>,
+
+    /// Select the island whose population and events should be heard.
+    #[arg(long)]
+    pub island_id: Option<u32>,
 
     /// Starting tick (inclusive).
     #[arg(long)]
@@ -86,7 +96,8 @@ pub enum RenderAudioError {
 
 /// Execute the `render-audio` CLI subcommand.
 ///
-/// Stages and validates both artifacts before publishing each with an atomic rename.
+/// Invalid input leaves existing outputs intact. Both files are staged before publication.
+/// Each rename is atomic; an I/O failure publishing the second file can leave the first published.
 pub fn run_render_audio_subcommand(args: &RenderAudioArgs) -> Result<(), RenderAudioError> {
     info!(
         target: AUDIO_RENDER_LOG_TARGET,
@@ -123,18 +134,6 @@ pub fn run_render_audio_subcommand(args: &RenderAudioArgs) -> Result<(), RenderA
         .clone()
         .unwrap_or_else(|| args.out.with_extension("csv"));
 
-    // Ensure output directories exist
-    if let Some(parent) = args.out.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    if let Some(parent) = stats_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
     // 2. Open database read-only
     let db_str = args
         .run
@@ -148,47 +147,44 @@ pub fn run_render_audio_subcommand(args: &RenderAudioArgs) -> Result<(), RenderA
         )));
     }
 
-    let wav = destination_entry(&args.out)?;
-    let csv = destination_entry(&stats_path)?;
-    if same_destination(&wav, &csv) {
-        return Err(RenderAudioError::Path(
-            "WAV and telemetry outputs must use distinct paths".into(),
-        ));
-    }
-    let database_paths = [destination_entry(&args.run)?, fs::canonicalize(&args.run)?];
-    if database_paths.iter().any(|database| {
-        [&wav, &csv].into_iter().any(|output| {
-            same_destination(output, database)
-                || STORAGE_SIDECAR_SUFFIXES.iter().any(|suffix| {
-                    let mut sidecar = database.as_os_str().to_os_string();
-                    sidecar.push(suffix);
-                    same_destination(output, Path::new(&sidecar))
-                })
-        })
-    }) {
-        return Err(RenderAudioError::Path(
-            "audio output refers to the input database or one of its sidecars".into(),
-        ));
-    }
-
-    let reader = StorageReader::open(db_str).map_err(RenderAudioError::Storage)?;
+    let outputs = evidence_output::destinations(
+        &[args.out.as_path(), stats_path.as_path()],
+        std::slice::from_ref(&args.run),
+        None,
+    )?;
+    let reader = match args.run_id {
+        Some(id) => StorageReader::open_for_run(db_str, id)?,
+        None => StorageReader::open(db_str)?,
+    };
 
     // 3. Load versioned, gap-checked audio timeline
     let timeline = reader
-        .load_audio_timeline(args.from, args.to)
+        .load_audio_timeline_for_island(args.from, args.to, args.island_id.map(IslandId))
         .map_err(RenderAudioError::Storage)?;
 
     // 4. Render deterministic offline PCM samples
     let audio_config = AudioConfig {
         sample_rate: args.sample_rate,
+        run_seed: timeline.run_seed,
         ..Default::default()
     };
     let report = render_deterministic_offline(&timeline.frames, &audio_config, timeline.tick_rate)
         .map_err(|e| RenderAudioError::Audio(e.to_string()))?;
 
-    // 5. Atomic write of WAV and companion CSV via temporary files
-    let tmp_wav = temp_sibling_path(&args.out, "wav");
-    let tmp_csv = temp_sibling_path(&stats_path, "csv");
+    // Stage both files in their destination directories.
+    if let Some(parent) = args.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = stats_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let tmp_wav = tempfile::NamedTempFile::new_in(output_parent(&args.out))?.into_temp_path();
+    let tmp_csv = tempfile::NamedTempFile::new_in(output_parent(&stats_path))?.into_temp_path();
 
     let write_result = (|| -> Result<(), RenderAudioError> {
         write_canonical_wav(&tmp_wav, &report.samples, args.sample_rate)
@@ -220,17 +216,24 @@ pub fn run_render_audio_subcommand(args: &RenderAudioArgs) -> Result<(), RenderA
             ));
         }
 
-        // Atomically replace target files
-        fs::rename(&tmp_wav, &args.out)?;
-        fs::rename(&tmp_csv, &stats_path)?;
+        if args.gate_check {
+            run_audio_impact_gate()?;
+        }
+
+        // Publish only after both staged artifacts have been written and validated.
+        for (temporary, (destination, existed)) in [tmp_wav, tmp_csv].into_iter().zip(outputs) {
+            if existed {
+                temporary.persist(&destination)
+            } else {
+                temporary.persist_noclobber(&destination)
+            }
+            .map_err(|error| error.error)?;
+        }
 
         Ok(())
     })();
 
     if let Err(e) = write_result {
-        // Clean up any staging files that remain after the failure.
-        let _ = fs::remove_file(&tmp_wav);
-        let _ = fs::remove_file(&tmp_csv);
         error!(
             target: AUDIO_RENDER_LOG_TARGET,
             error = %e,
@@ -241,6 +244,8 @@ pub fn run_render_audio_subcommand(args: &RenderAudioArgs) -> Result<(), RenderA
 
     info!(
         target: AUDIO_RENDER_LOG_TARGET,
+        run_id = %timeline.run_id,
+        island_id = timeline.island_id.unwrap_or(0),
         frames_rendered = timeline.frames.len(),
         samples_rendered = report.samples.len(),
         duration_secs = report.duration_seconds,
@@ -249,11 +254,6 @@ pub fn run_render_audio_subcommand(args: &RenderAudioArgs) -> Result<(), RenderA
         stats_csv = %stats_path.display(),
         "completed deterministic offline audio render"
     );
-
-    // 6. Optional Audio Gate Verification
-    if args.gate_check {
-        run_audio_impact_gate()?;
-    }
 
     Ok(())
 }
@@ -271,6 +271,7 @@ pub fn render_soundtrack_for_range(
 
     let config = AudioConfig {
         sample_rate,
+        run_seed: timeline.run_seed,
         ..Default::default()
     };
     render_deterministic_offline(&timeline.frames, &config, timeline.tick_rate)
@@ -291,41 +292,10 @@ pub fn render_soundtrack_for_frames(
         .map_err(|e| RenderAudioError::Audio(e.to_string()))
 }
 
-fn destination_entry(path: &Path) -> Result<PathBuf, RenderAudioError> {
-    let name = path.file_name().ok_or_else(|| {
-        RenderAudioError::Path(format!(
-            "artifact path has no file name: {}",
-            path.display()
-        ))
-    })?;
-    let parent = path
-        .parent()
+fn output_parent(path: &Path) -> &Path {
+    path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    // Rename replaces the final directory entry, including a symlink at that entry.
-    Ok(fs::canonicalize(parent)?.join(name))
-}
-
-fn same_destination(left: &Path, right: &Path) -> bool {
-    // Default Mac and Windows volumes fold case, including for paths we have yet to create.
-    left == right
-        || (cfg!(any(target_os = "macos", windows))
-            && left.as_os_str().to_string_lossy().to_lowercase()
-                == right.as_os_str().to_string_lossy().to_lowercase())
-}
-
-/// Helper to generate a unique temporary file path adjacent to the destination file.
-fn temp_sibling_path(destination: &Path, extension: &str) -> PathBuf {
-    let stem = destination
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("audio");
-    let pid = std::process::id();
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    destination.with_file_name(format!("{stem}.tmp_{pid}_{nonce}.{extension}"))
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Structural zero-lock and tick-rate impact gate verification.
@@ -483,6 +453,8 @@ mod tests {
 
         let args = RenderAudioArgs {
             run: db_path,
+            run_id: None,
+            island_id: None,
             from: 100,
             to: 50, // Invalid: from > to
             out: wav_path.clone(),
@@ -620,6 +592,8 @@ mod tests {
 
         let args = RenderAudioArgs {
             run: db_path,
+            run_id: None,
+            island_id: None,
             from: 0,
             to: 10,
             out: wav_path.clone(),
@@ -670,6 +644,8 @@ mod tests {
 
         let args = RenderAudioArgs {
             run: db_path,
+            run_id: None,
+            island_id: None,
             from: 1,
             to: 11,
             out: wav_path.clone(),

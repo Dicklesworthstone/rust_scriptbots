@@ -55,12 +55,14 @@ environment variables cannot replace them. Legacy v0 checksums are not accepted.
 | Flag | Values | Default | Purpose |
 |------|--------|---------|---------|
 | `--sense-backend` | `cpu`, `gpu`, `auto` | `cpu` | Selects sensory execution backend. `cpu` is default. `gpu` requires compatible GPU. `auto` chooses verified GPU or falls back honestly to CPU. |
+| `--sense-parity-report` | JSON file | Default retained fixture | Explicit report produced by `sb-sense-parity`; also accepts `SCRIPTBOTS_SENSE_PARITY_REPORT`. Requires `gpu` or `auto`. |
 | `--allow-approximate-sense` | Flag (bool) | `false` | Explicit opt-in required to execute on uncertified GPU targets or approximate adapters. |
 
 ### Failure Modes Before Storage Writes:
 - **No Adapter**: Passing `--sense-backend gpu` on a machine without a supported GPU returns a typed pre-storage error. Silent fallback to CPU is forbidden.
 - **Uncertified Adapter**: Passing `--sense-backend gpu` on an uncertified target without `--allow-approximate-sense` returns a typed pre-storage error detailing required guidance.
 - **Auto Selection**: `--sense-backend auto` probes for certified bit-exact GPU hardware. If certified, it selects GPU; otherwise, it honestly logs and selects the CPU lane.
+- **Explicit Report**: A missing or malformed `--sense-parity-report` refuses startup before adapter selection or storage writes, including with `--allow-approximate-sense`. An explicit report is loaded once and the same retained contents are checked against the initialized adapter. A valid but unqualified report follows the ordinary GPU/auto policy above; it cannot authorize a different device, driver, shader or build.
 
 ---
 
@@ -77,6 +79,37 @@ When GPU sensing is classified as `Approximate`:
 ---
 
 ## 5. Running the Parity Verification Gate
+
+The supported producer runs the real CPU reference and GPU provider on the host.
+Run these commands inside an approved DSR profile on the target machine, using a
+build with the provenance inputs described above:
+
+```bash
+cargo run --locked -p scriptbots-world-gfx --bin sb-sense-parity -- \
+  --output /path/to/sense-parity.json
+cargo run --locked -p scriptbots-app -- \
+  --sense-backend gpu --sense-parity-report /path/to/sense-parity.json
+```
+
+The producer defaults to the canonical minimum tick count, seed and population.
+It records the actual adapter/driver/backend, build and shader identities, observed
+dispatches, sensor comparisons, saturation count and final scientific digests.
+The application and producer use the same complete qualification matcher.
+
+- Exit `0` means the observed report qualifies as exact for that actual adapter
+  and current build. Matching CPU/GPU results alone are insufficient.
+- Exit `1` means comparison completed but the report is unqualified or divergent.
+  The JSON report is retained at `--output` and emitted on stdout before exiting.
+- Exit `2` means invalid arguments, unavailable adapter/device, execution failure
+  or output failure. An unavailable adapter does not create a placeholder report.
+
+An existing output path is refused; use a new path for each run. A positive shorter
+`--ticks N` is a diagnostic and cannot satisfy the minimum-tick gate. The only
+exposed fault is `--fault perturb-channel`, which exercises the existing real GPU
+provider with an accumulator perturbation; it cannot qualify the canonical fixture.
+Software adapters and builds without complete provenance remain unqualified even
+when an observed comparison is exact. This command does not establish performance
+or scaling qualification.
 
 To run the current focused provider, policy and documentation checks:
 

@@ -130,7 +130,10 @@ fn fresh_founders_keep_exact_declarations_and_their_first_recording_boundary() {
         let restored_completion = restored_session.step_outcome(&mut restored).unwrap();
         assert!(source_completion.fault.is_none());
         assert!(restored_completion.fault.is_none());
-        assert!(source_completion.outcome.births.is_empty());
+        assert_eq!(
+            source_completion.outcome.births,
+            [] as [scriptbots_core::BirthRecord; 0]
+        );
         assert_eq!(source_completion.outcome.summary.births, 0);
         assert_eq!(
             source_completion.outcome.births,

@@ -31,6 +31,7 @@ function detail(request) {
     reproductionCounter: 0.4, clockScales: [50, 60], hybrid: false, lineage: ["9007199254740993", null],
     mutationRates: { primary: 0.003, secondary: 0.05 },
     traitModifiers: { smell: 0.3, sound: 0.4, hearing: 1, eye: 1.5, blood: 1.5 },
+    eyeDirection: [0, 0.6, 1.5, 3.2], eyeFov: [0.5, 0.3, 0.8, 0.6],
     sensors: Array.from({ length: 25 }, (_, index) => ({ name: `sense${index}`, value: index / 25 })),
     outputs: Array.from({ length: 9 }, (_, index) => ({ name: `output${index}`, value: index / 9 })) };
 }
@@ -288,6 +289,8 @@ test("inspection validation rejects stale source revisions, wrong subjects and u
     (value) => { value.source.inspected.scientific = "8"; },
     (value) => { value.sensors.push(value.sensors[0]); },
     (value) => { value.outputs[6].value = Infinity; },
+    (value) => { value.eyeDirection.pop(); },
+    (value) => { value.eyeFov[0] = -1; },
     (value) => { value.brain = "x".repeat(257); },
     (value) => { value.lineage[0] = 9_007_199_254_740_992; },
   ];
@@ -337,12 +340,12 @@ test("WebGPU uploads exact UID selection in the existing bounded instance buffer
     const snapshot = frame(1, [agent(HUGE_UID), agent("9007199254740993")]).snapshot;
     renderer.render(snapshot, { selectedUid: "9007199254740993" });
     assert.equal(renderer.agentArray[3], 0);
-    assert.equal(renderer.agentArray[11], 1);
+    assert.equal(renderer.agentArray[15], 1);
     assert.deepEqual(draws, [[6, 2, 0, 0]]);
     await flush();
     renderer.render(snapshot, { selectedUid: null });
     assert.equal(renderer.agentArray[3], 0);
-    assert.equal(renderer.agentArray[11], 0);
+    assert.equal(renderer.agentArray[15], 0);
     renderer.destroy();
   } finally { globalThis.GPUBufferUsage = original; }
 });

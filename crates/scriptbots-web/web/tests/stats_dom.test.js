@@ -69,6 +69,11 @@ const camelCaseWasmModule = `
     return {
       free() {},
       setSpeed(value) { speed = value; },
+      ownerStatus() {
+        return { schema: "scriptbots.browser-owner-status.v1", identity: this.frame().identity,
+          lifecycle: "running", driveInterest: speed === 0 ? "wake_only" : "deadline",
+          health: "healthy", blocker: null, fault: null };
+      },
       drive(now) {
         credit += (now - elapsed) * speed * 60 / 1000;
         elapsed = now;
@@ -122,6 +127,8 @@ const camelCaseWasmModule = `
 const snakeCaseWasmModule = `
   export default async function initWasm() { return {}; }
   export function version() { return "0.1.0-snake-case-control"; }
+  let useCamelCase = false;
+  export function restoreContract() { useCamelCase = true; }
   export function checkpoint_byte_limit() { return 1024; }
   export function default_init_options() { return { world_width: 1280, world_height: 720 }; }
   export function init_sim(opts) {
@@ -131,6 +138,11 @@ const snakeCaseWasmModule = `
     return {
       free() {},
       setSpeed(value) { speed = value; },
+      ownerStatus() {
+        return { schema: "scriptbots.browser-owner-status.v1", identity: this.frame().identity,
+          lifecycle: "running", driveInterest: speed === 0 ? "wake_only" : "deadline",
+          health: "healthy", blocker: null, fault: null };
+      },
       drive(now) {
         const steps = Math.floor((now - elapsed) * speed * 60 / 1000);
         elapsed = now;
@@ -152,7 +164,14 @@ const snakeCaseWasmModule = `
           tick: tick,
           epoch: "0",
           world: { width: 1280, height: 720, closed: true },
-          summary: {
+          summary: useCamelCase ? {
+            agentCount: 256,
+            births: 10,
+            deaths: 2,
+            totalEnergy: 384,
+            averageEnergy: 1.5,
+            averageHealth: 0.85
+          } : {
             agent_count: 256,
             births: 10,
             deaths: 2,
@@ -179,7 +198,7 @@ function createServer(packageInfo) {
     } else if (url.pathname === "/main.js") {
       res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
       res.end(fs.readFileSync(path.join(webDir, "main.js")));
-    } else if (["/remote.js", "/experiments.js", "/experiment-protocol.js", "/experiment-view.js", "/checkpoint-lab.js", "/study-report.js", "/continuation-store.js", "/inspector.js", "/genome.js", "/interventions.js", "/narrative.js", "/recipes.js", "/world-view.js", "/renderers/canvas.js", "/renderers/webgpu.js", "/renderers/environment.js"].includes(url.pathname)) {
+    } else if (["/remote.js", "/local-study.js", "/local-study-view.js", "/local-study-worker.js", "/experiments.js", "/experiment-protocol.js", "/experiment-view.js", "/checkpoint-lab.js", "/study-report.js", "/study-trajectories.js", "/continuation-store.js", "/inspector.js", "/genome.js", "/interventions.js", "/narrative.js", "/recipes.js", "/world-view.js", "/pause-rules.js", "/renderers/canvas.js", "/renderers/webgpu.js", "/renderers/environment.js"].includes(url.pathname)) {
       res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
       res.end(fs.readFileSync(path.join(webDir, url.pathname.slice(1))));
     } else if (url.pathname.startsWith("/pkg/")
@@ -261,6 +280,89 @@ async function runCheckpointJourney(browser, baseUrl, moduleFile) {
       owner.tick(3);
       return { snapshot: JSON.stringify(owner.snapshot()), identity: owner.frame().identity };
     });
+    // Exercise the shipped module worker against the actual packaged WASM. The
+    // reference control runs in a separate restored handle on the page.
+    const expectedControl = await page.evaluate(async (file) => {
+      const wasm = await import(`/pkg/${file}`);
+      const copy = wasm.restore_checkpoint(window.__continuationOwner.checkpoint());
+      try {
+        copy.tick(2);
+        return { ...copy.snapshot().summary, digest: copy.scientificDigest().overall };
+      } finally { copy.free(); }
+    }, moduleFile);
+    await page.evaluate(() => { document.querySelector("#intervention-toolbox").open = true; });
+    await page.selectOption("#intervention-kind", "meteor");
+    await page.fill("#local-study-ticks", "2");
+    await page.click("#local-study-run");
+    await page.waitForFunction(() => !document.querySelector("#local-study-export").hidden
+      || /failed|unavailable/i.test(document.querySelector("#local-study-status").textContent));
+    const paired = await page.evaluate(async () => {
+      const link = document.querySelector("#local-study-export");
+      if (link.hidden) throw new Error(document.querySelector("#local-study-status").textContent);
+      return (await fetch(link.href)).json();
+    });
+    if (!/^[0-9a-f]{64}$/.test(paired.checkpoint.sha256) || paired.checkpoint.bytes <= 0
+        || paired.source.sessionId !== saved.identity.sessionId || paired.source.tick !== saved.identity.tick
+        || paired.control.terminalDigest?.overall !== expectedControl.digest
+        || paired.control.end.population !== expectedControl.agentCount
+        || paired.control.end.averageEnergy !== (expectedControl.agentCount ? expectedControl.averageEnergy : null)
+        || paired.control.end.averageHealth !== (expectedControl.agentCount ? expectedControl.averageHealth : null)
+        || paired.schedule.length !== 1 || paired.schedule[0].delayTicks !== 0
+        || paired.schedule[0].action.kind !== "meteor" || paired.treatment.receipts.length !== 1
+        || paired.treatment.receipts[0].applicationState !== "applied"
+        || paired.treatment.finalTick !== String(BigInt(saved.identity.tick) + 2n)
+        || await snapshot() !== saved.snapshot) {
+      throw new Error("Local paired study disagreed with the reference control or changed its live source");
+    }
+    const inspected = await page.evaluate(() => {
+      const picker = document.querySelector("#local-study-sample");
+      picker.value = "0";
+      picker.dispatchEvent(new Event("input", { bubbles: true }));
+      return { label: document.querySelector("#local-study-sample-label").textContent,
+        rows: [...document.querySelectorAll("#local-study-metrics tr")].slice(1)
+          .map(row => [...row.cells].map(cell => cell.textContent)) };
+    });
+    if (!inspected.label.startsWith(`Scientific tick ${saved.identity.tick} · observation 1 of 3`)
+        || inspected.rows.length !== 3 || inspected.rows.some(([, control, treatment]) => control !== treatment)
+        || await snapshot() !== saved.snapshot) throw new Error("Changing the sampled tick lost the common source");
+
+    // Exercise the portable file, previous JSON and second WASM worker through
+    // the same download / file-picker / repeat path used after reopening a study.
+    const studyFiles = {};
+    for (const [name, selector] of [["study", "#local-study-file-export"], ["result", "#local-study-export"]]) {
+      const [download] = await Promise.all([page.waitForEvent("download"), page.click(selector)]);
+      studyFiles[name] = path.join(proof, download.suggestedFilename());
+      await download.saveAs(studyFiles[name]);
+    }
+    await page.setInputFiles("#local-study-import", studyFiles.study);
+    await page.waitForFunction(() => !document.querySelector("#local-study-reference").disabled);
+    await page.setInputFiles("#local-study-reference", studyFiles.result);
+    await page.waitForFunction(() => document.querySelector("#local-study-reference-status").textContent.startsWith("Reference loaded"));
+    await page.click("#local-study-replay");
+    await page.waitForFunction(() => !document.querySelector("#local-study-export").hidden
+      || /failed|unavailable/i.test(document.querySelector("#local-study-status").textContent));
+    const comparison = await page.textContent("#local-study-status");
+    if (!comparison.includes("All 18 sampled measurements match") || await snapshot() !== saved.snapshot) {
+      throw new Error(`Repeating the downloaded study failed to reproduce both sampled arms independently: ${comparison}`);
+    }
+    const repeated = await page.evaluate(async () => (await fetch(document.querySelector("#local-study-export").href)).json());
+    for (const arm of ["control", "treatment"]) {
+      const firstDigest = paired[arm].terminalDigest, nextDigest = repeated[arm].terminalDigest;
+      if (paired.schema !== "scriptbots.local-paired-study.v4" || repeated.schema !== paired.schema
+          || firstDigest?.status !== "observed" || nextDigest?.status !== "observed"
+          || firstDigest.tick !== paired[arm].finalTick || nextDigest.tick !== firstDigest.tick
+          || !/^[0-9a-f]{16}$/.test(firstDigest.overall) || firstDigest.overall !== nextDigest.overall
+          || firstDigest.schema !== nextDigest.schema || firstDigest.algorithm !== nextDigest.algorithm
+          || !/^[0-9a-f]{16}$/.test(firstDigest.components?.brains)
+          || Object.keys(firstDigest.components?.rng?.domains ?? {}).length !== 6
+          || JSON.stringify(firstDigest.components) !== JSON.stringify(nextDigest.components)) {
+        throw new Error(`The repeated ${arm} terminal scientific digest was missing or inconsistent`);
+      }
+      if (JSON.stringify(repeated[arm].samples) !== JSON.stringify(paired[arm].samples)) {
+        throw new Error(`A matching repeat reported different ${arm} observations`);
+      }
+    }
+    await page.evaluate(() => { document.querySelector("#intervention-toolbox").open = false; });
     const [download] = await Promise.all([page.waitForEvent("download"), page.click("#checkpoint-save")]);
     const artifact = path.join(proof, download.suggestedFilename());
     await download.saveAs(artifact);
@@ -466,7 +568,8 @@ async function runCheckpointJourney(browser, baseUrl, moduleFile) {
       continuedIdentity: continued.identity, savedTick: JSON.parse(saved.snapshot).tick,
       nextTick: JSON.parse(continued.snapshot).tick, rejected, oversizedBytes: limit + 1,
       oversizedReads: 0, staleReadPreservedReset: true, defaultOwner, legacyRefusal, familyContinuations,
-      browserStorage, downloads, errors, consoleLogs: logs };
+      browserStorage, pairedReplay: { files: studyFiles, comparison, checkpoint: paired.checkpoint },
+      downloads, errors, consoleLogs: logs };
     fs.writeFileSync(path.join(proof, "result.json"), JSON.stringify(result, null, 2), { flag: "wx" });
     return result;
   } finally {
@@ -800,6 +903,30 @@ async function runRendererTests(browser, baseUrl) {
             || unselected.some(gold)) {
           throw new Error(`${backend} selected UID highlight was stale or rounded: ${JSON.stringify({ selected, selectedOther, unselected })}`);
         }
+        const overlap = { ...snapshot, agents: snapshot.agents.map((agent) => ({ ...agent, position: [640, 360] })) };
+        const [top] = await read(overlap, [[320, 180]], { selectedUid: overlap.agents[0].uid });
+        const [ordinary] = await read(overlap, [[320, 180]]);
+        if (top[1] < top[0] + 70 || ordinary[0] < ordinary[1] + 70) {
+          throw new Error(`${backend} lost the inspected subject under a coincident creature: ${JSON.stringify({ top, ordinary })}`);
+        }
+        // Zoom four projects ten world units into twenty pixels. The first
+        // two probes lie inside the health glyph, the last two beyond its rim.
+        const poseView = { view: { centerX: 0.5, centerY: 0.5, zoom: 4 } };
+        const posePoints = [[647, 360], [640, 367], [662, 360], [640, 382]];
+        const posePixels = async (heading, spikeLength) => {
+          const creature = { ...snapshot.agents[1], heading, spikeLength };
+          return read({ ...snapshot, agents: [creature] }, posePoints, poseView);
+        };
+        const bright = (samples) => samples.map(([r, g, b]) => r > 200 && g > 190 && b > 160);
+        const poses = [
+          bright(await posePixels(0, 0)),
+          bright(await posePixels(0, 10)),
+          bright(await posePixels(Math.PI / 2, 10)),
+        ];
+        if (JSON.stringify(poses) !== JSON.stringify([[true, false, false, false],
+          [true, false, true, false], [false, true, false, true]])) {
+          throw new Error(`${backend} heading or measured spike differs from projected pose: ${JSON.stringify(poses)}`);
+        }
         const empty = await read({ ...snapshot, agents: [] }, [[320, 180]]);
         if (empty[0][0] > 15 || empty[0][1] > 22 || empty[0][2] > 38 || empty[0][3] !== 255) {
           throw new Error(`${backend} did not clear an empty frame: ${empty}`);
@@ -919,7 +1046,7 @@ async function runRendererTests(browser, baseUrl) {
             queue.writeBuffer = writeBuffer;
           }
         }
-        results[backend] = { pixels, capturedPixels, empty, resized, selected, selectedOther, unselected, growthAgents: 513, capacityError, admission,
+        results[backend] = { pixels, capturedPixels, empty, resized, selected, selectedOther, unselected, poses, growthAgents: 513, capacityError, admission,
           environment: { foodCells, waterCells, changedCells, sessionCells, replacementCells, absentCells } };
       } finally {
         renderer.destroy();
@@ -1360,6 +1487,191 @@ async function runRendererTests(browser, baseUrl) {
   return true;
 }
 
+async function runRemoteReloadRecovery(context, baseUrl, endpoint, request, until, observation) {
+  // A separate real page preserves the original journey's frozen local owner.
+  // This observer is installed before app startup on every navigation so an
+  // automatic reconnect cannot escape observation during a reload.
+  const page = await context.newPage();
+  const errors = [];
+  Object.assign(observation, { status: "running", errors });
+  page.on("pageerror", (error) => errors.push(error.message));
+  const slot = "scriptbots.remote-command-recovery.v1";
+  const url = endpoint.replace("http:", "ws:") + "/api/ws/stream";
+  const observeStatus = (before, after) => {
+    for (const field of ["tick", "scientific_revision", "config_revision", "paused", "last_applied_command", "command_queue_depth"]) {
+      if (before[field] !== after[field]) throw new Error(`Reload recovery changed native ${field}`);
+    }
+  };
+  try {
+    await page.addInitScript((slot) => {
+      const wire = window.__reloadRemoteWire = { sent: [], replies: [], dropped: [], sockets: 0,
+        beforeSend: [], dropNextStep: false, dropRequest: null };
+      const NativeSocket = WebSocket;
+      window.WebSocket = class extends NativeSocket {
+        constructor(...args) {
+          super(...args);
+          wire.sockets += 1;
+          this.addEventListener("message", (event) => {
+            if (typeof event.data !== "string") return;
+            const reply = JSON.parse(event.data);
+            wire.replies.push(reply);
+            if (reply.type === "receipt" && reply.request_id === wire.dropRequest) {
+              wire.dropped.push(reply);
+              event.stopImmediatePropagation();
+            }
+          });
+        }
+        send(text) {
+          const message = JSON.parse(text);
+          wire.sent.push(message);
+          if (["pause", "resume", "step", "speed"].includes(message.command)) {
+            wire.beforeSend.push({ message, saved: sessionStorage.getItem(slot) });
+          }
+          if (message.command === "step" && wire.dropNextStep) {
+            wire.dropNextStep = false;
+            wire.dropRequest = message.request_id;
+          }
+          return super.send(text);
+        }
+      };
+    }, slot);
+    await page.goto(baseUrl);
+    await page.waitForFunction(() => !document.getElementById("remote-connect").disabled);
+    const beforeStep = await request("/api/status");
+    if (!beforeStep.paused) throw new Error("Reload recovery requires the original native owner to remain paused");
+    await page.fill("#remote-url", url);
+    await page.click("#remote-connect");
+    await page.waitForFunction(() => document.getElementById("remote-status").dataset.state === "connected"
+      && document.getElementById("remote-owner-state").dataset.state === "healthy"
+      && !document.getElementById("remote-step").disabled);
+    const sessionId = await page.getAttribute("#remote-owner-state", "data-session-id");
+    await page.evaluate(() => { window.__reloadRemoteWire.dropNextStep = true; });
+    await page.click("#remote-step");
+    const dropped = await until(() => page.evaluate(() => window.__reloadRemoteWire.dropped.at(-1)),
+      (reply) => !!reply, "genuine lost Step receipt before reload");
+    const originalReceipt = await until(() => request(`/api/control/status/${dropped.receipt.command_id}`),
+      (receipt) => receipt.settled === true, "reload Step durable outcome");
+    if (originalReceipt.application_state !== "applied" || originalReceipt.journal_state !== "durable"
+        || !Number.isSafeInteger(originalReceipt.admission_sequence)) {
+      throw new Error("Reload Step lacks independently observed durable admission evidence");
+    }
+    const afterStep = await request("/api/status");
+    Object.assign(observation, { beforeStep, afterStep, originalReceipt });
+    if (!afterStep.paused || afterStep.tick !== beforeStep.tick + 1
+        || afterStep.scientific_revision !== beforeStep.scientific_revision + 1
+        || afterStep.last_applied_command !== originalReceipt.command_id) {
+      throw new Error("Lost-receipt reload Step did not apply exactly once before navigation");
+    }
+    const original = await page.evaluate((slot) => ({
+      request: window.__reloadRemoteWire.sent.findLast((message) => message.command === "step"),
+      beforeSend: window.__reloadRemoteWire.beforeSend,
+      raw: sessionStorage.getItem(slot), receiptText: document.getElementById("remote-receipt").textContent,
+    }), slot);
+    const saved = JSON.parse(original.raw);
+    observation.original = original;
+    if (saved.url !== url || saved.commands.length !== 1 || saved.commands[0].requestId !== original.request.request_id
+        || saved.commands[0].sessionId !== sessionId || saved.commands[0].command !== "step"
+        || saved.commands[0].commandId !== null || original.beforeSend.length !== 1
+        || original.beforeSend[0].saved !== original.raw
+        || !original.receiptText.includes("awaiting the server's receipt")) {
+      throw new Error("The lost Step's exact lookup reference was not saved before its real socket send");
+    }
+    const recoverAfterReload = async (raw, command, commandId) => {
+      await page.reload();
+      await page.waitForFunction(() => document.getElementById("remote-command-recovery-status").dataset.count === "1"
+        && !document.getElementById("remote-command-recovery-connect").disabled
+        && document.getElementById("metric-tick").textContent !== "–");
+      const firstTick = await page.textContent("#metric-tick");
+      await page.waitForFunction((tick) => document.getElementById("metric-tick").textContent !== tick, firstTick);
+      const loaded = await page.evaluate((slot) => ({
+        wire: window.__reloadRemoteWire, raw: sessionStorage.getItem(slot),
+        recovery: { ...document.getElementById("remote-command-recovery-status").dataset },
+        lookupDisabled: document.getElementById("remote-retry").disabled,
+        receipt: document.getElementById("remote-receipt").textContent,
+      }), slot);
+      if (loaded.wire.sockets !== 0 || loaded.wire.sent.length !== 0 || loaded.wire.replies.length !== 0
+          || loaded.raw !== raw || !loaded.lookupDisabled || loaded.receipt !== ""
+          || loaded.recovery.state !== "saved" || loaded.recovery.endpoint !== url) {
+        throw new Error("Reload automatically connected, trusted an outcome, or changed the saved original");
+      }
+      observeStatus(afterStep, await request("/api/status"));
+      await page.click("#remote-command-recovery-connect");
+      await page.waitForFunction(() => document.getElementById("remote-status").dataset.state === "connected"
+        && document.getElementById("remote-owner-state").dataset.state === "healthy"
+        && !document.getElementById("remote-retry").disabled);
+      const connected = await page.evaluate(() => ({
+        owner: document.getElementById("remote-owner-state").dataset.sessionId,
+        selected: document.getElementById("remote-command-history").value,
+        commandId: document.getElementById("remote-receipt").dataset.commandId,
+        sent: [...window.__reloadRemoteWire.sent],
+      }));
+      if (connected.owner !== sessionId || connected.selected !== original.request.request_id
+          || connected.commandId !== (commandId ?? "")
+          || connected.sent.some((message) => ["pause", "resume", "step", "speed", "status", "status_by_key"].includes(message.command))) {
+        throw new Error("Explicit saved reconnect submitted a mutation or performed an unrequested outcome lookup");
+      }
+      observeStatus(afterStep, await request("/api/status"));
+      await page.click("#remote-retry");
+      await page.waitForFunction(() => document.getElementById("remote-command-history-summary").dataset.unresolvedCount === "0"
+        && document.getElementById("remote-command-recovery-status").dataset.count === "0");
+      const recovered = await page.evaluate((slot) => ({ wire: window.__reloadRemoteWire,
+        raw: sessionStorage.getItem(slot), selected: document.getElementById("remote-command-history").value,
+        commandId: document.getElementById("remote-receipt").dataset.commandId,
+      }), slot);
+      const reads = recovered.wire.sent.filter((message) => ["status", "status_by_key"].includes(message.command));
+      const lookup = reads[0];
+      const reply = recovered.wire.replies.findLast((message) => message.type === "receipt" && message.request_id === lookup?.request_id);
+      if (reads.length !== 1 || lookup.command !== command || lookup.request_id === original.request.request_id
+          || (commandId === null ? lookup.idempotency_key !== original.request.request_id || lookup.session_id !== sessionId
+            : lookup.command_id !== commandId)
+          || recovered.wire.sent.some((message) => ["pause", "resume", "step", "speed"].includes(message.command))
+          || reply?.receipt.command_id !== originalReceipt.command_id
+          || reply?.receipt.admission_sequence !== originalReceipt.admission_sequence || reply?.receipt.settled !== true
+          || recovered.raw !== null || recovered.selected !== original.request.request_id
+          || recovered.commandId !== originalReceipt.command_id) {
+        throw new Error("Reload recovery did not settle the exact original through one read-only lookup");
+      }
+      const afterRecovery = await request("/api/status");
+      observeStatus(afterStep, afterRecovery);
+      return { loaded, connected, recovered, afterRecovery };
+    };
+    observation.byKey = await recoverAfterReload(original.raw, "status_by_key", null);
+    // Seed only a truthful lookup reference using the canonical ID observed in
+    // the genuine dropped native receipt. No receipt, settlement or authority
+    // is fabricated; this controls the known-ID branch independently of how
+    // quickly the native journal happened to settle its initial response.
+    const known = JSON.stringify({ ...saved, commands: [{ ...saved.commands[0], commandId: originalReceipt.command_id }] });
+    await page.evaluate(({ slot, raw }) => sessionStorage.setItem(slot, raw), { slot, raw: known });
+    observation.knownIdControl = "Saved original reference seeded only with the canonical command ID from the genuine dropped native receipt";
+    observation.byId = await recoverAfterReload(known, "status", originalReceipt.command_id);
+    // The next admitted real command is an independent check that neither
+    // reconnect nor either lookup silently re-admitted the original Step.
+    const sentinel = await request("/api/control/pause", { method: "POST" });
+    const nextReceipt = await until(() => request(`/api/control/status/${sentinel.command_id}`),
+      (receipt) => receipt.settled === true, "post-reload admission sentinel");
+    observation.nextReceipt = nextReceipt;
+    if (nextReceipt.application_state !== "applied" || nextReceipt.journal_state !== "durable"
+        || nextReceipt.admission_sequence !== originalReceipt.admission_sequence + 1
+        || (await request("/api/status")).tick !== afterStep.tick) {
+      throw new Error("Reload or outcome recovery inserted an unobserved native command admission");
+    }
+    if (errors.length) throw new Error(`Reload recovery browser errors: ${JSON.stringify(errors)}`);
+    observation.status = "pass";
+  } catch (error) {
+    observation.status = "fail";
+    observation.failure = String(error.stack ?? error);
+    observation.failureDom = await page.evaluate((slot) => ({
+      status: document.getElementById("remote-status")?.textContent,
+      recovery: document.getElementById("remote-command-recovery-status")?.textContent,
+      receipt: document.getElementById("remote-receipt")?.textContent,
+      wire: window.__reloadRemoteWire, raw: sessionStorage.getItem(slot),
+    }), slot).catch(() => null);
+    throw error;
+  } finally {
+    await page.close();
+  }
+}
+
 async function runRemoteTests(browser, baseUrl, packageInfo) {
   const binary = process.env.SCRIPTBOTS_APP_BINARY;
   if (!binary || !fs.statSync(binary).isFile()) throw new Error("A source-bound production SCRIPTBOTS_APP_BINARY is required");
@@ -1475,14 +1787,21 @@ async function runRemoteTests(browser, baseUrl, packageInfo) {
     await page.fill("#remote-url", endpoint.replace("http:", "ws:") + "/api/ws/stream");
     await page.click("#remote-connect");
     await page.waitForFunction(() => document.getElementById("remote-status").dataset.state === "connected"
+      && document.getElementById("remote-owner-state").dataset.state === "healthy"
+      && !document.getElementById("remote-step").disabled
       && ["canvas", "telemetry", "events"].every((kind) => window.__remoteWire.frames[kind]));
     observations.frozenLocal = await page.evaluate(() => window.__remoteLocalHandle.frame().identity);
     observations.connected = await page.evaluate(() => ({ frames: window.__remoteWire.frames,
+      owner: { ...document.getElementById("remote-owner-state").dataset },
       sent: window.__remoteWire.sent, replies: window.__remoteWire.replies,
       disabled: ["steps-per-frame", "population", "reset-btn", "brain-preset", "checkpoint-save", "checkpoint-load",
         "checkpoint-browser-save", "checkpoint-browser-restore", "world-checkpoint-export", "world-checkpoint-import"]
         .map((id) => [id, document.getElementById(id)?.disabled]) }));
     const { canvas, telemetry, events } = observations.connected.frames;
+    if (observations.connected.owner.sessionId !== canvas.identity.sessionId
+        || observations.connected.owner.tick !== String(observations.initial.tick)) {
+      throw new Error("Remote health observation does not identify the independently paused owner");
+    }
     for (const frame of [canvas, telemetry, events]) {
       if (frame.identity.tick !== String(observations.initial.tick)
           || frame.identity.publicationRevision !== String(observations.initial.snapshot_revision)
@@ -1525,7 +1844,7 @@ async function runRemoteTests(browser, baseUrl, packageInfo) {
         return wire.replies.slice(start).findLast((reply) => reply.type === "receipt" && reply.request_id === sent?.request_id)?.receipt;
       }, { start, command }), (receipt) => !!receipt, `${command} receipt`);
       const settled = await until(() => request(`/api/control/status/${receipt.command_id}`),
-        (status) => status.application_state !== "admitted" && status.journal_state !== "pending", `${command} outcome`);
+        (status) => status.settled === true, `${command} owner-settled outcome`);
       if (settled.application_state !== "applied" || settled.journal_state !== "durable") {
         throw new Error(`Remote ${command} did not apply and journal durably: ${JSON.stringify(settled)}`);
       }
@@ -1600,17 +1919,86 @@ async function runRemoteTests(browser, baseUrl, packageInfo) {
     await page.waitForFunction(() => document.getElementById("remote-status").dataset.state === "disconnected");
     const consumed = await page.evaluate(() => window.__remoteWire.sent.filter((message) => message.command === "stream_ack"));
     await page.click("#remote-reconnect");
-    await page.waitForFunction(() => document.getElementById("remote-status").dataset.state === "connected");
+    await page.waitForFunction(() => document.getElementById("remote-status").dataset.state === "connected"
+      && document.getElementById("remote-owner-state").dataset.state === "healthy"
+      && !document.getElementById("remote-step").disabled);
     observations.reconnect = await page.evaluate(() => window.__remoteWire.sent.filter((message) => message.command === "subscribe").at(-1));
     const cursor = observations.reconnect.resume;
     const revisions = ["canvas", "telemetry"].map((kind) => BigInt(consumed.findLast((ack) => ack.channel === kind).publication_revision));
     if (cursor?.session_id !== expectedPng.sessionId || BigInt(cursor.after_revision) !== (revisions[0] < revisions[1] ? revisions[0] : revisions[1])
         || cursor.after_event !== consumed.findLast((ack) => ack.channel === "events").after_event) throw new Error("Reconnect did not use independently consumed channel cursors");
-    observations.retry = await control("#remote-retry", "step");
-    if (observations.retry.command_id !== observations.step.command_id || (await request("/api/status")).tick !== observations.afterStep.tick) {
-      throw new Error("Same-ID browser retry after a lost receipt/reconnect duplicated a native Step");
+    observations.laterPause = await control("#remote-pause", "pause");
+    const retainedCommands = await page.evaluate(() => {
+      const wire = window.__remoteWire;
+      const history = document.getElementById("remote-command-history");
+      return { lostStep: wire.sent.findLast((message) => message.command === "step").request_id,
+        newerPause: wire.sent.findLast((message) => message.command === "pause").request_id,
+        selected: history.value, options: [...history.options].map((option) => option.value) };
+    });
+    if (retainedCommands.selected !== retainedCommands.newerPause
+        || !retainedCommands.options.includes(retainedCommands.lostStep)
+        || !retainedCommands.options.includes(retainedCommands.newerPause)) {
+      throw new Error("A newer command hid the earlier unresolved Step from the retained command selector");
+    }
+    await page.selectOption("#remote-command-history", retainedCommands.lostStep);
+    if (!(await page.textContent("#remote-receipt")).includes("awaiting the server's receipt")) {
+      throw new Error("Selecting the earlier unresolved Step must show its own missing receipt");
+    }
+    observations.retainedCommands = retainedCommands;
+    const beforeRecovery = await page.evaluate(() => ({
+      steps: window.__remoteWire.sent.filter((message) => message.command === "step").length,
+      request: window.__remoteWire.sent.findLast((message) => message.command === "step"),
+    }));
+    await page.evaluate(() => { window.__remoteWire.dropNextReceipt = true; });
+    observations.lostRecoveryReply = await control("#remote-retry", "status_by_key");
+    observations.pendingRecovery = await page.evaluate(() => ({
+      state: document.getElementById("remote-status").dataset.state,
+      selected: document.getElementById("remote-command-history").value,
+      readsBlocked: ["remote-retry", "remote-refresh"].every((id) => document.getElementById(id).disabled),
+      reconnectAvailable: !document.getElementById("remote-reconnect").disabled,
+      dropped: window.__remoteWire.droppedReceipts.length,
+    }));
+    if (observations.pendingRecovery.state !== "connected"
+        || observations.pendingRecovery.selected !== retainedCommands.lostStep
+        || !observations.pendingRecovery.readsBlocked || !observations.pendingRecovery.reconnectAvailable
+        || observations.pendingRecovery.dropped !== 2) {
+      throw new Error("A lost outcome lookup must preserve selection and allow cursor reconnect while the socket remains connected");
+    }
+    await page.click("#remote-reconnect");
+    await page.waitForFunction(() => document.getElementById("remote-status").dataset.state === "connected"
+      && document.getElementById("remote-owner-state").dataset.state === "healthy"
+      && !document.getElementById("remote-retry").disabled);
+    observations.retry = await control("#remote-retry", "status_by_key");
+    observations.recoveryWire = await page.evaluate(() => ({
+      steps: window.__remoteWire.sent.filter((message) => message.command === "step").length,
+      lookup: window.__remoteWire.sent.findLast((message) => message.command === "status_by_key"),
+    }));
+    if (observations.retry.command_id !== observations.step.command_id
+        || observations.retry.admission_sequence !== observations.step.admission_sequence
+        || (await request("/api/status")).tick !== observations.afterStep.tick
+        || observations.recoveryWire.steps !== beforeRecovery.steps
+        || observations.recoveryWire.lookup.idempotency_key !== beforeRecovery.request.request_id
+        || observations.recoveryWire.lookup.session_id !== expectedPng.sessionId
+        || observations.recoveryWire.lookup.request_id === beforeRecovery.request.request_id) {
+      throw new Error("Lost-receipt recovery must query the original owner's key without submitting another native Step");
     }
     await control("#remote-refresh", "status");
+    observations.delayedOtherReceipt = await page.evaluate((newerPause) => {
+      const wire = window.__remoteWire, history = document.getElementById("remote-command-history");
+      const receipt = document.getElementById("remote-receipt");
+      const before = { selected: history.value, text: receipt.textContent };
+      const duplicate = wire.replies.find((reply) => reply.type === "receipt" && reply.request_id === newerPause);
+      if (!duplicate) throw new Error("No original native Pause receipt is available for delayed-delivery control");
+      // Repeat the genuine other-command response on the actual subscribed socket.
+      // This controls delivery order without fabricating an owner outcome.
+      wire.sockets.at(-1).dispatchEvent(new MessageEvent("message", { data: JSON.stringify(duplicate) }));
+      return { before, after: { selected: history.value, text: receipt.textContent },
+        requestId: duplicate.request_id, control: "repeated original native Pause receipt" };
+    }, retainedCommands.newerPause);
+    if (observations.delayedOtherReceipt.after.selected !== retainedCommands.lostStep
+        || observations.delayedOtherReceipt.after.text !== observations.delayedOtherReceipt.before.text) {
+      throw new Error("A delayed response for another command replaced the selected Step's recovered outcome");
+    }
     // A saved scientific view must remain frozen while the real subscription
     // consumes new frames, then return to the latest verified live publication.
     await page.evaluate(() => { document.getElementById("checkpoint-lab").open = true; });
@@ -1669,12 +2057,13 @@ async function runRemoteTests(browser, baseUrl, packageInfo) {
       births: document.getElementById("metric-births").textContent,
       deaths: document.getElementById("metric-deaths").textContent,
       tps: document.getElementById("metric-tps").textContent,
-      blocked: ["remote-pause", "remote-step", "remote-resume", "remote-retry", "inspector-uid",
+      blocked: ["remote-pause", "remote-step", "remote-resume", "inspector-uid",
         "lab-checkpoint-save", "lab-branch-launch"].every((id) => document.getElementById(id).disabled),
+      recoveryAvailable: ["remote-retry", "remote-refresh"].every((id) => !document.getElementById(id).disabled),
     }));
-    if (!reviewUi.blocked || reviewUi.tick !== saved.tick.toLocaleString()
+    if (!reviewUi.blocked || !reviewUi.recoveryAvailable || reviewUi.tick !== saved.tick.toLocaleString()
         || [reviewUi.births, reviewUi.deaths, reviewUi.tps].some((value) => value !== "—")) {
-      throw new Error("Saved-world review exposed live controls or invented original per-tick activity");
+      throw new Error("Saved-world review must block mutations, retain read-only command recovery, and preserve original activity evidence");
     }
     for (const backend of ["canvas", "webgpu"]) {
       await page.selectOption("#renderer", backend);
@@ -1706,12 +2095,108 @@ async function runRemoteTests(browser, baseUrl, packageInfo) {
     if (await page.evaluate(() => document.getElementById("renderer-status").dataset.snapshotTick) !== String(saved.tick)) {
       throw new Error("Incoming live frame replaced the saved canvas");
     }
+    // Retain a real intermediate publication, then let the owner advance once
+    // more. Seeking must reconstruct that interior tick while verifying all
+    // the way through the independently captured current endpoint.
+    const targetFrame = await page.evaluate(() => window.__remoteWire.frames.canvas);
+    const endpointStep = await request("/api/control/step", { method: "POST" });
+    await until(() => request(`/api/control/status/${endpointStep.command_id}`),
+      (receipt) => receipt.application_state === "applied" && receipt.journal_state === "durable", "replay verification endpoint");
+    const replayEndpoint = await request("/api/status");
+    await page.waitForFunction((tick) => window.__remoteWire.frames.canvas.identity.tick === String(tick), replayEndpoint.tick);
+    if (targetFrame.identity.tick !== String(advanced.tick) || replayEndpoint.tick <= advanced.tick) {
+      throw new Error("Historical replay test did not retain a genuine interior publication");
+    }
+    if (await page.inputValue("#lab-replay-tick") !== String(saved.tick)) {
+      throw new Error("Saving a checkpoint did not initialize its historical target");
+    }
+    await page.fill("#lab-replay-tick", String(advanced.tick));
+    await page.click("#lab-replay-forward-one");
+    await page.click("#lab-replay-back-one");
+    if (await page.inputValue("#lab-replay-tick") !== String(advanced.tick)) {
+      throw new Error("Historical target step controls changed the exact target");
+    }
+    const [replayResponse] = await Promise.all([
+      page.waitForResponse((response) => new URL(response.url()).pathname === `/api/v1/checkpoints/${saved.checkpoint_id}/replay`),
+      page.click("#lab-replay-seek"),
+    ]);
+    if (!replayResponse.ok()) throw new Error("The native historical replay was refused");
+    const replayEnvelope = await replayResponse.json();
+    const replayed = await page.evaluate(async ({ moduleFile, encoded }) => {
+      const { decode_remote_frame_binary: decode } = await import(`/pkg/${moduleFile}`);
+      return decode(Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0)));
+    }, { moduleFile: packageInfo.moduleFile, encoded: replayEnvelope.frameBase64 });
+    if (replayEnvelope.schema !== "scriptbots.checkpoint-replay.v1"
+        || replayEnvelope.targetTick !== String(advanced.tick)
+        || replayEnvelope.verification.kind !== "captured_interval"
+        || replayEnvelope.verification.verifiedThroughTick !== String(replayEndpoint.tick)
+        || !/^[0-9a-f]{16}$/.test(replayEnvelope.verification.capturedCurrentDigest)
+        || BigInt(replayEndpoint.tick) - BigInt(saved.tick) > BigInt(replayEnvelope.maxVerificationTicks)
+        || replayed.identity.sessionId !== expectedPng.sessionId || replayed.identity.tick !== String(advanced.tick)
+        || !replayed.playback.paused || replayed.playback.speedMultiplier !== 1
+        || JSON.stringify(savedAgents(replayed.payload)) !== JSON.stringify(savedAgents(targetFrame.payload))
+        || JSON.stringify(savedEnvironment(replayed.environment)) !== JSON.stringify(savedEnvironment(targetFrame.environment))) {
+      throw new Error("Historical replay disagreed with its real interior population, environment or verification interval");
+    }
+    await page.waitForFunction((tick) => document.getElementById("checkpoint-view-status").dataset.state === "ready"
+      && document.getElementById("renderer-status").dataset.view === "checkpoint"
+      && document.getElementById("renderer-status").dataset.snapshotTick === String(tick), advanced.tick);
+    const replayUi = await page.evaluate(() => ({
+      status: { ...document.getElementById("checkpoint-view-status").dataset },
+      renderer: { ...document.getElementById("renderer-status").dataset },
+      tick: document.getElementById("metric-tick").textContent,
+      births: document.getElementById("metric-births").textContent,
+      deaths: document.getElementById("metric-deaths").textContent,
+      tps: document.getElementById("metric-tps").textContent,
+      blocked: ["remote-pause", "remote-step", "remote-resume", "inspector-uid", "lab-checkpoint-save", "lab-branch-launch"]
+        .every((id) => document.getElementById(id).disabled),
+    }));
+    for (const provenance of [replayUi.status, replayUi.renderer]) {
+      if (provenance.targetTick !== String(advanced.tick) || provenance.sourceTick !== String(saved.tick)
+          || provenance.sourceWorldDigestV1 !== saved.world_digest_v1 || provenance.worldDigestV1 !== ""
+          || provenance.verificationKind !== "captured_interval"
+          || provenance.verifiedThroughTick !== String(replayEndpoint.tick)
+          || provenance.capturedCurrentDigest !== replayEnvelope.verification.capturedCurrentDigest) {
+        throw new Error("Historical presentation mislabeled a source or endpoint digest as the target digest");
+      }
+    }
+    if (!replayUi.blocked || replayUi.tick !== advanced.tick.toLocaleString()
+        || [replayUi.births, replayUi.deaths, replayUi.tps].some((value) => value !== "—")) {
+      throw new Error("Historical replay exposed live controls or claimed original per-tick counters");
+    }
+    observations.checkpointReplay = { targetTick: String(advanced.tick), verification: replayEnvelope.verification, png: {} };
+    for (const backend of ["canvas", "webgpu"]) {
+      await page.selectOption("#renderer", backend);
+      await page.waitForFunction((backend) => document.getElementById("renderer-status").dataset.renderer === backend, backend);
+      const [download] = await Promise.all([page.waitForEvent("download"), page.click("#capture-btn")]);
+      await download.saveAs(path.join(proof, `replay-${backend}.png`));
+      if (await download.failure()) throw new Error("Historical PNG download failed");
+      await page.waitForFunction(() => document.getElementById("capture-status").dataset.state === "ready");
+      const exported = await page.evaluate(() => ({ ...document.getElementById("capture-status").dataset }));
+      const expected = `scriptbots-replay-${saved.checkpoint_id}-from${saved.tick}-t${advanced.tick}-${backend}.png`;
+      if (exported.view !== "checkpoint" || exported.checkpointId !== saved.checkpoint_id
+          || exported.tick !== String(advanced.tick) || exported.sourceTick !== String(saved.tick)
+          || exported.sourceWorldDigestV1 !== saved.world_digest_v1 || exported.worldDigestV1 !== ""
+          || exported.verificationKind !== "captured_interval"
+          || exported.verifiedThroughTick !== String(replayEndpoint.tick)
+          || exported.capturedCurrentDigest !== replayEnvelope.verification.capturedCurrentDigest
+          || download.suggestedFilename() !== expected) throw new Error("Historical PNG lost its source, target or verification scope");
+      observations.checkpointReplay.png[backend] = exported;
+    }
+    const afterReplay = await request("/api/status");
+    for (const field of ["tick", "scientific_revision", "control_revision", "config_revision", "paused"]) {
+      if (afterReplay[field] !== replayEndpoint[field]) throw new Error("Historical replay mutated the live owner");
+    }
+    if (await page.evaluate(() => window.__remoteWire.sent.filter(
+      (message) => ["pause", "resume", "step", "speed"].includes(message.command)).length) !== controlsBeforeReview) {
+      throw new Error("Historical seek or PNG export submitted a live playback command");
+    }
     await page.click("#checkpoint-return-live");
     await page.waitForFunction((tick) => document.getElementById("renderer-status").dataset.view === "live"
       && document.getElementById("renderer-status").dataset.snapshotTick === String(tick)
       && !document.getElementById("remote-step").disabled
-      && document.getElementById("checkpoint-view").hidden, advanced.tick);
-    observations.checkpointReview.returnedLiveTick = advanced.tick;
+      && document.getElementById("checkpoint-view").hidden, replayEndpoint.tick);
+    observations.checkpointReview.returnedLiveTick = replayEndpoint.tick;
     observations.resume = await control("#remote-resume", "resume");
     await until(() => request("/api/status"), (status) => !status.paused && status.tick > observations.afterStep.tick, "remote science after Resume");
     await control("#remote-pause", "pause");
@@ -1843,6 +2328,8 @@ async function runRemoteTests(browser, baseUrl, packageInfo) {
       treatmentDigest: treatmentBranch.final_digest, originalRemoteOwnerUnchanged: true,
       scope: "Exact native cut imported by packaged WASM; browser advanced cut consumed by isolated native study. Cross-target future equivalence is not asserted.",
     };
+    observations.reloadCommandRecovery = {};
+    await runRemoteReloadRecovery(context, baseUrl, endpoint, request, until, observations.reloadCommandRecovery);
     const wire = await page.evaluate(() => ({ sent: window.__remoteWire.sent, replies: window.__remoteWire.replies,
       frames: window.__remoteWire.frames, decodeErrors: window.__remoteWire.decodeErrors, binaries: window.__remoteWire.binaries }));
     for (const [index, bytes] of wire.binaries.entries()) fs.writeFileSync(path.join(proof, `native-frame-${index}.bin`), new Uint8Array(bytes), { flag: "wx" });
@@ -2069,9 +2556,6 @@ async function runTests() {
       await installPausedClock(context);
       const page = await context.newPage();
 
-      const pageErrors = [];
-      page.on("pageerror", (err) => pageErrors.push(err.message));
-
       await page.route("**/pkg/scriptbots_web.js", (route) =>
         route.fulfill({
           status: 200,
@@ -2081,56 +2565,49 @@ async function runTests() {
       );
 
       await page.goto(`${baseUrl}/`);
-
-      // Run clock past 500ms boundary so updateStats executes with snake_case fields.
-      // In Playwright, clock.runFor rejects directly when an unhandled timer/RAF error occurs.
-      let clockError = null;
-      try {
-        await context.clock.runFor(600);
-      } catch (err) {
-        clockError = err;
+      const version = await page.textContent("#version");
+      if (version !== "0.1.0-snake-case-control") {
+        throw new Error(`Expected the legacy contract control, got '${version}'`);
       }
 
-      const allErrors = [...(clockError ? [clockError.message] : []), ...pageErrors];
-
-      // Expect an unhandled TypeError because agentCount is undefined:
-      // snapshot.summary.agentCount.toLocaleString() throws TypeError
-      const expectedTypeError = allErrors.find(
-        (err) =>
-          err.includes("Cannot read properties of undefined (reading 'toLocaleString')") ||
-          err.includes(
-            "undefined is not an object (evaluating 'snapshot.summary.agentCount.toLocaleString')",
-          ),
-      );
-
-      if (!expectedTypeError) {
-        throw new Error(
-          `Snake_case negative control failed to catch contract violation! Errors: ${JSON.stringify(allErrors)}`,
-        );
+      // The first invalid stats window is caught by the real presentation error handler.
+      const rendererStatus = page.locator("#renderer-status");
+      await context.clock.runFor(600);
+      // A later paint can clear the transient status between stats windows.
+      const errorLog = await page.textContent("#log");
+      const expectedError = "Presentation interrupted: Cannot read properties of undefined (reading 'toLocaleString')";
+      const failure = errorLog.split("\n").find((line) => line.includes(expectedError));
+      if (!failure) {
+        throw new Error(`Snake_case negative control failed to report the missing agentCount: ${errorLog}`);
       }
 
-      // Verify the DOM stayed unpopulated and the presentation loop froze.
-      // The independent science timer is not stopped by a paint contract error.
-      const popAfterCrash = await page.textContent("#metric-population");
-      if (popAfterCrash !== "–") {
-        throw new Error(
-          `Population was populated despite snake_case contract error: ${popAfterCrash}`,
-        );
+      const popAfterFailure = await page.textContent("#metric-population");
+      const failedSession = await rendererStatus.getAttribute("data-session-id");
+      const failedTick = Number(await rendererStatus.getAttribute("data-snapshot-tick"));
+      if (popAfterFailure !== "–" || failedSession !== "1002"
+          || !Number.isSafeInteger(failedTick) || failedTick <= 0) {
+        throw new Error(`Invalid population metric was published or the owner stalled: population=${popAfterFailure}, tick=${failedTick}`);
       }
-
-      // Advancing time must NOT present more frames after the fatal paint error.
-      const tickBefore = await page.textContent("#metric-tick");
-      await context.clock.runFor(500);
-      const tickAfter = await page.textContent("#metric-tick");
-      if (tickBefore !== tickAfter) {
-        throw new Error("Loop continued running after fatal contract error");
+      await page.evaluate(async () => {
+        const control = await import("/pkg/scriptbots_web.js");
+        control.restoreContract();
+      });
+      await context.clock.runFor(600);
+      const recoveredTick = Number(await rendererStatus.getAttribute("data-snapshot-tick"));
+      const recoveredPopulation = await page.textContent("#metric-population");
+      if (!Number.isSafeInteger(recoveredTick) || recoveredTick <= failedTick || recoveredPopulation !== "256"
+          || await rendererStatus.getAttribute("data-session-id") !== failedSession
+          || await rendererStatus.getAttribute("data-presentation-state") !== null) {
+        throw new Error(`Presentation failed to recover on the same owner: population=${recoveredPopulation}, tick=${recoveredTick}`);
       }
 
       observations.snakeCaseNegative = {
         passed: true,
-        caughtError: expectedTypeError,
-        popRemainedPlaceholder: popAfterCrash === "–",
-        loopFrozen: tickBefore === tickAfter,
+        caughtError: failure,
+        popRemainedPlaceholder: popAfterFailure === "–",
+        failedTick,
+        recoveredTick,
+        recoveredPopulation,
       };
 
       await context.close();
@@ -2305,8 +2782,7 @@ async function runTests() {
             throw new Error("Packaged initialization admitted invalid food-grid geometry");
           } catch (error) {
             invalidGeometryError = error.message;
-            if (!invalidGeometryError.includes("failed to initialize ScriptBots world state")
-                || !invalidGeometryError.includes("world_width must be divisible by food_cell_size")) {
+            if (invalidGeometryError !== "invalid configuration: world_width must be divisible by food_cell_size") {
               throw error;
             }
           }
@@ -2325,6 +2801,45 @@ async function runTests() {
       });
       if (pageErrors.length !== 0 || consoleLogs.some((entry) => entry.text.includes("Failed to initialise wasm module"))) {
         throw new Error(`Real packaged demo failed: ${JSON.stringify({ pageErrors, consoleLogs })}`);
+      }
+      // A threshold above the live population must stop the actual owner at a completed tick.
+      await page.locator("#pause-rule-population").fill("4294967295");
+      await page.locator("#pause-rule-apply").click();
+      await page.waitForFunction(() => /^Tick \d+: population \d+ at or below 4294967295$/.test(
+        document.getElementById("pause-rule-reason").textContent));
+      const populationTrigger = await page.textContent("#pause-rule-reason");
+      await page.locator("#checkpoint-browser-save").click();
+      await page.waitForFunction(() => document.getElementById("checkpoint-browser-status").textContent
+        .startsWith("Saved continuation in this browser:"));
+      await page.evaluate(() => {
+        for (const hidden of [true, false]) {
+          Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+          document.dispatchEvent(new Event("visibilitychange"));
+        }
+      });
+      if (await page.textContent("#pause-rule-reason") !== populationTrigger) {
+        throw new Error("Changing tab visibility cleared the automatic pause before Run");
+      }
+      await page.locator("#pause-rule-run").click();
+      const triggerTick = Number(/^Tick (\d+)/.exec(populationTrigger)[1]);
+      await page.waitForFunction((tick) =>
+        document.getElementById("pause-rule-reason").textContent === "Running."
+        && Number(document.getElementById("metric-tick").textContent.replaceAll(",", "")) > tick + 1, triggerTick);
+      await page.locator("#pause-rule-pause").click();
+      // The metric table can lag the owner. Read the exact status tick for the Step assertion.
+      const pausedAt = Number(await page.locator("#local-owner-state").getAttribute("data-tick"));
+      await page.locator("#pause-rule-step").click();
+      const steppedTo = Number(await page.locator("#local-owner-state").getAttribute("data-tick"));
+      if (steppedTo !== pausedAt + 1 || await page.textContent("#pause-rule-reason") !== "Paused.") {
+        throw new Error(`Manual Step did not preserve a paused owner at exactly the next tick: ${pausedAt} → ${steppedTo}`);
+      }
+      await page.locator("#checkpoint-browser-restore").click();
+      await page.waitForFunction((tick) => document.getElementById("checkpoint-browser-status").textContent
+        === `Restored browser continuation at tick ${tick}; paused.`, triggerTick);
+      const restoredReason = await page.textContent("#pause-rule-reason");
+      if (restoredReason !== populationTrigger || await page.locator("#pause-rule-population").inputValue() !== "4294967295"
+          || !await page.locator("#pause-rule-run").isEnabled()) {
+        throw new Error("Restoring the paused continuation lost its trigger boundary, threshold or Run override");
       }
       await context.close();
 
@@ -2461,6 +2976,7 @@ async function runTests() {
         loadedFiles,
         window1, window2, api, pageErrors, consoleLogs,
         checkpointContinuation,
+        pauseRules: { populationTrigger, triggerTick, manuallyPausedTick: pausedAt, steppedTo, restoredReason },
         independentClock: {
           passed: true, clockBefore, firstPresentedTps, clockAfter, pausedTick, hiddenTick, resumedTick,
           heldRaf: true, extraPresentations: 120, clockErrors,

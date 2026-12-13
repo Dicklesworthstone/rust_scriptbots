@@ -35,17 +35,17 @@
 use crate::{
     BrainProjection, BrainProjectionRequest, BrainProjectionSource, CommandEnvelope, CommandId,
     CommandStatus, EventCatchUp, EventCatchUpLocator, EventCursor, EventHub, EventPoll,
-    FixedDeadlineHost, HostAccessError, HostBlocker, HostCheckpointError, HostCheckpointV1,
-    HostDriveInterest, HostEvent, HostPort, HostSessionId, LocalHostPort, ManualInstant,
-    NativeDriveTrigger, NativeScheduleError, ProtocolEventSequence, RenderSnapshot, SnapshotHub,
-    SnapshotRevision, WorldCheckpointCut, WorldDigestCut,
+    FixedDeadlineHost, HostAccessError, HostCheckpointError, HostCheckpointV1, HostDriveInterest,
+    HostEvent, HostPort, HostSessionId, LocalHostPort, ManualInstant, NativeDriveTrigger,
+    NativeScheduleError, ProtocolEventSequence, RenderSnapshot, SnapshotHub, SnapshotRevision,
+    WorldCheckpointCut, WorldDigestCut,
 };
 use scriptbots_core::{
     AgentDebugInfo, AgentDebugQuery, AgentUid, CharacterizationDigestV0, CombatEventFlags,
     INPUT_SIZE, IndicatorState, MutationRates, NUM_EYES, OUTPUT_SIZE, SelectionState,
     SensorAttribution, TraitModifiers, WorldDigestV1,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::time::{Duration, Instant};
@@ -69,7 +69,8 @@ pub const INSPECTOR_GENOME_PAGE_SIZE: usize = 20;
 /// Bounds and deadlines for one channel host driver and its ports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChannelHostOptions {
-    /// Bounded pre-admission ingress channel capacity.
+    /// Bounded pre-admission ingress channel capacity and the maximum pending
+    /// requests in each of the science and full-owner checkpoint capture lanes.
     pub ingress_capacity: usize,
     /// Maximum ingress messages processed before one host drive boundary.
     pub ingress_drain_budget: usize,
@@ -81,6 +82,14 @@ pub struct ChannelHostOptions {
     pub submit_deadline: Duration,
     /// Polling cadence while journal or shutdown work drains.
     pub maintenance_period: Duration,
+    /// Maximum time without required commitment of the oldest lossless journal batch.
+    ///
+    /// `None` disables this native policy. New work starts its deadline at the next
+    /// owner observation; maintenance bounds that initial observation delay. Driver
+    /// time continues during checkpoint capture. The deadline cannot interrupt a
+    /// synchronous call already running on the owner thread, or diagnose
+    /// event-history gaps after journal commitment.
+    pub journal_stall_timeout: Option<Duration>,
 }
 
 impl Default for ChannelHostOptions {
@@ -92,12 +101,13 @@ impl Default for ChannelHostOptions {
             protocol_event_capacity: DEFAULT_CHANNEL_BOARD_CAPACITY,
             submit_deadline: DEFAULT_CHANNEL_SUBMIT_DEADLINE,
             maintenance_period: DEFAULT_CHANNEL_MAINTENANCE_PERIOD,
+            journal_stall_timeout: None,
         }
     }
 }
 
 impl ChannelHostOptions {
-    const fn validate(self) -> Result<Self, ChannelHostOptionsError> {
+    fn validate(self) -> Result<Self, ChannelHostOptionsError> {
         if self.ingress_capacity == 0 {
             return Err(ChannelHostOptionsError::EmptyIngress);
         }
@@ -115,6 +125,11 @@ impl ChannelHostOptions {
         }
         if self.maintenance_period.is_zero() {
             return Err(ChannelHostOptionsError::MissingMaintenancePeriod);
+        }
+        if let Some(timeout) = self.journal_stall_timeout
+            && (timeout.is_zero() || timeout.as_nanos() > u128::from(u64::MAX))
+        {
+            return Err(ChannelHostOptionsError::InvalidJournalStallTimeout);
         }
         Ok(self)
     }
@@ -141,6 +156,9 @@ pub enum ChannelHostOptionsError {
     /// Drain polling must have a positive period.
     #[error("channel maintenance_period must be nonzero")]
     MissingMaintenancePeriod,
+    /// The optional journal deadline must fit the monotonic nanosecond clock.
+    #[error("channel journal_stall_timeout must be nonzero and fit u64 nanoseconds")]
+    InvalidJournalStallTimeout,
 }
 
 /// One pre-admission message offered to the owner thread.
@@ -172,19 +190,23 @@ enum IngressMessage {
     },
     DebugAgents {
         query: AgentDebugQuery,
+        expires_at: Instant,
         reply: Sender<Result<Vec<AgentDebugInfo>, HostAccessError>>,
     },
     RequestReplayDigest {
+        expires_at: Instant,
         reply: Sender<Result<(), HostAccessError>>,
     },
     ScientificDigest {
+        expires_at: Instant,
         reply: Sender<Result<WorldDigestCut, HostAccessError>>,
     },
     WorldDigests {
+        expires_at: Instant,
         reply: Sender<Result<(CharacterizationDigestV0, WorldDigestV1), HostAccessError>>,
     },
     CaptureCheckpoint {
-        reply: CaptureReply,
+        request: ScienceCaptureRequest,
     },
     CaptureHostCheckpoint {
         request: HostCaptureRequest,
@@ -354,15 +376,31 @@ pub struct AgentInspectorData {
 /// a finished command (application resolved and journal axis settled) is
 /// evicted before any still-admitted command, and only when every retained
 /// status is unfinished does the oldest unfinished status yield.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct StatusBoard {
     order: VecDeque<CommandId>,
     statuses: HashMap<CommandId, CommandStatus>,
+    unsettled: BTreeSet<CommandId>,
+    commitment: crate::ShutdownCommitRequirement,
 }
 
 impl StatusBoard {
+    fn new(commitment: crate::ShutdownCommitRequirement) -> Self {
+        Self {
+            order: VecDeque::new(),
+            statuses: HashMap::new(),
+            unsettled: BTreeSet::new(),
+            commitment,
+        }
+    }
+
     fn insert(&mut self, status: CommandStatus, capacity: usize) {
         let command_id = status.command_id();
+        if status_is_finished(&status, self.commitment) {
+            self.unsettled.remove(&command_id);
+        } else {
+            self.unsettled.insert(command_id);
+        }
         if self.statuses.insert(command_id, status).is_none() {
             self.order.push_back(command_id);
         }
@@ -370,12 +408,13 @@ impl StatusBoard {
             let evict = self
                 .order
                 .iter()
-                .position(|id| self.statuses.get(id).is_some_and(status_is_finished))
+                .position(|id| !self.unsettled.contains(id))
                 .unwrap_or(0);
             let Some(removed) = self.order.remove(evict) else {
                 break;
             };
             self.statuses.remove(&removed);
+            self.unsettled.remove(&removed);
         }
     }
 
@@ -385,10 +424,23 @@ impl StatusBoard {
 }
 
 /// Whether both axes of a command status reached a terminal state.
-const fn status_is_finished(status: &CommandStatus) -> bool {
-    let application_finished = !matches!(status.application(), crate::ApplicationState::Admitted);
-    let journal_finished = !matches!(status.journal(), crate::JournalState::Pending);
-    application_finished && journal_finished
+const fn status_is_finished(
+    status: &CommandStatus,
+    commitment: crate::ShutdownCommitRequirement,
+) -> bool {
+    let journal_finished = match status.journal() {
+        crate::JournalState::Pending => false,
+        crate::JournalState::CommittedVolatile => {
+            matches!(
+                commitment,
+                crate::ShutdownCommitRequirement::CommittedVolatile
+            )
+        }
+        crate::JournalState::NotRequired
+        | crate::JournalState::Durable
+        | crate::JournalState::Failed(_) => true,
+    };
+    journal_finished && !matches!(status.application(), crate::ApplicationState::Admitted)
 }
 
 /// Bounded mirror of the ordered protocol-event ring.
@@ -451,6 +503,23 @@ impl Clone for ChannelHostPort {
 }
 
 impl ChannelHostPort {
+    /// Whether both receipt axes have settled under this owner's journal contract.
+    ///
+    /// This uses the same immutable commitment threshold as the channel's status
+    /// retention. A volatile receipt remains unsettled when this owner requires
+    /// durability. The supplied status must belong to this owner; no lookup or
+    /// command submission is performed.
+    pub fn command_status_is_settled(
+        &self,
+        status: &CommandStatus,
+    ) -> Result<bool, HostAccessError> {
+        let board = self
+            .statuses
+            .read()
+            .map_err(|_| Self::protocol_violation("channel status board poisoned"))?;
+        Ok(status_is_finished(status, board.commitment))
+    }
+
     /// Observe only the locally published status, without owner ingress or waiting.
     ///
     /// `None` means no observation was available: the bounded mirror may not contain
@@ -562,6 +631,18 @@ impl ChannelHostPort {
                 RecvTimeoutError::Timeout => HostAccessError::OwnerReadTimeout,
                 RecvTimeoutError::Disconnected => HostAccessError::Disconnected,
             })?
+    }
+
+    /// Keep one original budget across admission, waiting and queued owner work.
+    /// Expiry cannot interrupt an observation that the owner has already started.
+    fn read_owner_with_expiry<R>(
+        &self,
+        message: impl FnOnce(Instant, Sender<Result<R, HostAccessError>>) -> IngressMessage,
+    ) -> Result<R, HostAccessError> {
+        let expires_at = self.inspection_deadline()?;
+        let bounded =
+            self.bounded_before_with_error(expires_at, HostAccessError::OwnerReadTimeout)?;
+        bounded.read_owner(|reply| message(expires_at, reply))
     }
 
     /// Inspect selected brains with exact inspected and published source identities.
@@ -774,23 +855,32 @@ impl ChannelHostPort {
                 "debug query input limit exceeded before enqueue",
             ));
         }
-        self.read_owner(|reply| IngressMessage::DebugAgents { query, reply })
+        self.read_owner_with_expiry(|expires_at, reply| IngressMessage::DebugAgents {
+            query,
+            expires_at,
+            reply,
+        })
     }
 
     /// Ask the next completed replay tick to include its full scientific digest.
     pub fn request_replay_world_digest(&self) -> Result<(), HostAccessError> {
-        self.read_owner(|reply| IngressMessage::RequestReplayDigest { reply })
+        self.read_owner_with_expiry(|expires_at, reply| IngressMessage::RequestReplayDigest {
+            expires_at,
+            reply,
+        })
     }
 
     /// Compute the full scientific digest at an owner boundary.
     pub fn scientific_digest_v1(&self) -> Result<WorldDigestV1, HostAccessError> {
-        self.read_owner(|reply| IngressMessage::ScientificDigest { reply })
-            .map(|cut: WorldDigestCut| cut.digest)
+        self.scientific_digest_cut().map(|cut| cut.digest)
     }
 
     /// Read the full scientific digest and owner revision domains atomically, without flushing.
     pub fn scientific_digest_cut(&self) -> Result<WorldDigestCut, HostAccessError> {
-        self.read_owner(|reply| IngressMessage::ScientificDigest { reply })
+        self.read_owner_with_expiry(|expires_at, reply| IngressMessage::ScientificDigest {
+            expires_at,
+            reply,
+        })
     }
 
     /// Compute physical-layout and logical-science digests at the same owner boundary.
@@ -801,21 +891,27 @@ impl ChannelHostPort {
     pub fn world_digests(
         &self,
     ) -> Result<(CharacterizationDigestV0, WorldDigestV1), HostAccessError> {
-        self.read_owner(|reply| IngressMessage::WorldDigests { reply })
+        self.read_owner_with_expiry(|expires_at, reply| IngressMessage::WorldDigests {
+            expires_at,
+            reply,
+        })
     }
 
     /// Capture a full typed `WorldCheckpointV1` from the world owner thread.
     pub fn capture_checkpoint_v1(
         &self,
     ) -> Result<scriptbots_core::WorldCheckpointV1, HostAccessError> {
-        self.read_owner(|reply| IngressMessage::CaptureCheckpoint { reply })
-            .map(|cut: WorldCheckpointCut| cut.checkpoint)
+        self.capture_checkpoint_cut().map(|cut| cut.checkpoint)
     }
 
     /// Capture the checkpoint and its scientific owner revision in one owner read.
-    /// Parked requests capture every field when the eventual boundary is quiescent.
+    /// Parked requests retain the caller's original budget and capture every field
+    /// only when the eventual boundary is quiescent.
     pub fn capture_checkpoint_cut(&self) -> Result<WorldCheckpointCut, HostAccessError> {
-        self.read_owner(|reply| IngressMessage::CaptureCheckpoint { reply })
+        let deadline = self.inspection_deadline()?;
+        self.read_owner(|reply| IngressMessage::CaptureCheckpoint {
+            request: ScienceCaptureRequest { reply, deadline },
+        })
     }
 
     /// Capture a settled owner/session checkpoint without retiring the owner.
@@ -855,26 +951,57 @@ impl ChannelHostPort {
             .checked_add(self.remaining_budget(started))
             .ok_or_else(|| Self::protocol_violation("host checkpoint deadline overflow"))?;
         let (reply, receiver) = std::sync::mpsc::channel();
+        let delivery_fence = Arc::new(Mutex::new(()));
         self.enqueue(
             IngressMessage::CaptureHostCheckpoint {
                 request: HostCaptureRequest {
                     reply,
                     deadline,
                     handoff,
+                    delivery_fence: Arc::clone(&delivery_fence),
                 },
             },
             started,
         )?;
-        receiver
-            .recv_timeout(self.remaining_budget(started))
-            .map_err(|error| match error {
-                RecvTimeoutError::Timeout => Self::protocol_violation(if handoff {
-                    "host checkpoint reply timed out; owner handoff is unconfirmed"
-                } else {
-                    "host checkpoint reply timed out"
-                }),
-                RecvTimeoutError::Disconnected => HostAccessError::Disconnected,
-            })?
+        let outcome = receiver.recv_timeout(self.remaining_budget(started));
+        Self::finalize_host_checkpoint_reply(receiver, outcome, handoff, &delivery_fence)
+    }
+
+    fn finalize_host_checkpoint_reply(
+        receiver: Receiver<HostCaptureResult>,
+        outcome: Result<HostCaptureResult, RecvTimeoutError>,
+        handoff: bool,
+        delivery_fence: &Mutex<()>,
+    ) -> HostCaptureResult {
+        let error = match outcome {
+            Ok(result) => return result,
+            Err(error) => error,
+        };
+        if handoff {
+            // A timeout can race a successful send before this receiver is dropped.
+            // Either consume that already-delivered cut or close the receiver before
+            // the owner can commit retirement. No new wait or capture starts here.
+            // This unit mutex protects only that ordering, so poison contains no
+            // partially mutated payload and must not bypass receiver cleanup.
+            let delivery = delivery_fence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let delivered = receiver.try_recv();
+            drop(receiver);
+            drop(delivery);
+            if let Ok(result) = delivered {
+                return result;
+            }
+        }
+        let error = match error {
+            RecvTimeoutError::Timeout => Self::protocol_violation(if handoff {
+                "host checkpoint reply timed out; owner handoff is unconfirmed"
+            } else {
+                "host checkpoint reply timed out"
+            }),
+            RecvTimeoutError::Disconnected => HostAccessError::Disconnected,
+        };
+        Err(error.into())
     }
 
     fn protocol_violation(message: impl Into<String>) -> HostAccessError {
@@ -1176,21 +1303,28 @@ pub struct ChannelHostDriver {
     status_board_capacity: usize,
     protocol_event_capacity: usize,
     maintenance_period: Duration,
+    journal_stall_timeout_nanos: Option<u64>,
     journal_retry_at: Option<ManualInstant>,
     controller_disconnected: bool,
+    monitor_requested_shutdown: bool,
     shutdown_requested: bool,
-    /// Checkpoint requests that arrived while the world still held deferred
-    /// persistence output; each is answered at the next quiescent boundary.
-    parked_captures: Vec<CaptureReply>,
+    /// Bounded, expiring science captures waiting for deferred persistence output
+    /// to settle; each successful reply names the eventual quiescent boundary.
+    parked_captures: Vec<ScienceCaptureRequest>,
     /// Persistence flush requested on behalf of parked captures (bd-2mpi).
     capture_flush: CaptureFlush,
     /// Full owner captures retain their original caller budgets and a fixed capacity.
     parked_host_captures: Vec<HostCaptureRequest>,
-    host_capture_capacity: usize,
+    capture_request_capacity: usize,
     handoff: HandoffState,
 }
 
 type CaptureReply = Sender<Result<WorldCheckpointCut, HostAccessError>>;
+
+struct ScienceCaptureRequest {
+    reply: CaptureReply,
+    deadline: Instant,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HandoffState {
@@ -1199,10 +1333,14 @@ enum HandoffState {
     Retired,
 }
 
+type HostCaptureResult = Result<HostCheckpointV1, HostCheckpointError>;
+
 struct HostCaptureRequest {
-    reply: Sender<Result<HostCheckpointV1, HostCheckpointError>>,
+    reply: Sender<HostCaptureResult>,
     deadline: Instant,
     handoff: bool,
+    /// Orders retirement delivery against the caller's final receiver cleanup.
+    delivery_fence: Arc<Mutex<()>>,
 }
 
 /// Progress of the persistence flush a paused host needs before it can be captured.
@@ -1230,7 +1368,9 @@ impl ChannelHostDriver {
         let options = options.validate()?;
         let (sender, receiver) = std::sync::mpsc::sync_channel(options.ingress_capacity);
         let ingress_open = Arc::new(Mutex::new(true));
-        let statuses = Arc::new(RwLock::new(StatusBoard::default()));
+        let statuses = Arc::new(RwLock::new(StatusBoard::new(
+            host.core().journal_commit_requirement(),
+        )));
         let protocol_events = Arc::new(RwLock::new(ProtocolEventBoard::default()));
         let local = host.local_port();
         let port = ChannelHostPort {
@@ -1259,13 +1399,17 @@ impl ChannelHostDriver {
             status_board_capacity: options.status_board_capacity,
             protocol_event_capacity: options.protocol_event_capacity,
             maintenance_period: options.maintenance_period,
+            journal_stall_timeout_nanos: options
+                .journal_stall_timeout
+                .map(|timeout| u64::try_from(timeout.as_nanos()).expect("validated journal timeout")),
             journal_retry_at: None,
             controller_disconnected: false,
+            monitor_requested_shutdown: false,
             shutdown_requested: false,
-            parked_captures: Vec::new(),
+            parked_captures: Vec::with_capacity(options.ingress_capacity),
             capture_flush: CaptureFlush::Idle,
             parked_host_captures: Vec::with_capacity(options.ingress_capacity),
-            host_capture_capacity: options.ingress_capacity,
+            capture_request_capacity: options.ingress_capacity,
             handoff: HandoffState::Open,
         };
         Ok((driver, port))
@@ -1281,11 +1425,21 @@ impl ChannelHostDriver {
     /// flush the partial persistence tail ([`HostCommand::FlushPersistence`]) and parks
     /// the request until that flush is journaled (bd-2mpi). Only when the flush cannot be
     /// admitted, or did not leave the world quiescent (a stopped or faulted host), is the
-    /// refusal returned. Every other refusal is returned unchanged.
-    fn capture_or_park(&mut self, reply: CaptureReply) {
-        let error = match self.host.core().capture_checkpoint_cut() {
+    /// refusal returned. Every other refusal is returned unchanged. Expired readers
+    /// cannot request a new flush or retain a slot after their caller stopped waiting.
+    fn capture_or_park(&mut self, request: ScienceCaptureRequest) {
+        if Instant::now() >= request.deadline {
+            let _ = request.reply.send(Err(HostAccessError::OwnerReadTimeout));
+            return;
+        }
+        let captured = self.host.core().capture_checkpoint_cut();
+        if Instant::now() >= request.deadline {
+            let _ = request.reply.send(Err(HostAccessError::OwnerReadTimeout));
+            return;
+        }
+        let error = match captured {
             Ok(cut) => {
-                let _ = reply.send(Ok(cut));
+                let _ = request.reply.send(Ok(cut));
                 return;
             }
             Err(error) => error,
@@ -1295,6 +1449,13 @@ impl ChannelHostDriver {
             scriptbots_core::WorldCheckpointError::DeferredHostOutput { .. }
                 | scriptbots_core::WorldCheckpointError::PersistenceBoundary { .. }
         );
+        if not_yet && self.parked_captures.len() >= self.capture_request_capacity {
+            let error = ChannelHostPort::protocol_violation(
+                "bounded science checkpoint request capacity exhausted",
+            );
+            let _ = request.reply.send(Err(error));
+            return;
+        }
         // A journal batch retained under backpressure reads as `WakeOnly` to the host, but
         // this driver retries it on its maintenance cadence, so the boundary will still come.
         let advancing = self.journal_retry_needed()
@@ -1305,7 +1466,7 @@ impl ChannelHostDriver {
                     | HostDriveInterest::Draining
             );
         if not_yet && advancing {
-            self.parked_captures.push(reply);
+            self.parked_captures.push(request);
             return;
         }
         let flush_refusal = if not_yet && self.capture_flush != CaptureFlush::Admitted {
@@ -1313,7 +1474,7 @@ impl ChannelHostDriver {
             match self.host.request_persistence_flush() {
                 Ok(_) => {
                     self.capture_flush = CaptureFlush::Admitted;
-                    self.parked_captures.push(reply);
+                    self.parked_captures.push(request);
                     return;
                 }
                 Err(HostAccessError::CommandAuthorityLookup {
@@ -1324,7 +1485,7 @@ impl ChannelHostDriver {
                     ..
                 }) => {
                     self.capture_flush = CaptureFlush::Submitting;
-                    self.parked_captures.push(reply);
+                    self.parked_captures.push(request);
                     return;
                 }
                 Err(flush_error) => Some(flush_error),
@@ -1343,7 +1504,21 @@ impl ChannelHostDriver {
             ),
             (false, _) => error.to_string(),
         };
-        let _ = reply.send(Err(ChannelHostPort::protocol_violation(message)));
+        let _ = request
+            .reply
+            .send(Err(ChannelHostPort::protocol_violation(message)));
+    }
+
+    fn expire_parked_captures(&mut self) {
+        let now = Instant::now();
+        self.parked_captures.retain(|request| {
+            if request.deadline > now {
+                true
+            } else {
+                let _ = request.reply.send(Err(HostAccessError::OwnerReadTimeout));
+                false
+            }
+        });
     }
 
     /// Answer parked checkpoint requests once the world is quiescent.
@@ -1352,8 +1527,8 @@ impl ChannelHostDriver {
             return;
         }
         let parked = std::mem::take(&mut self.parked_captures);
-        for reply in parked {
-            self.capture_or_park(reply);
+        for request in parked {
+            self.capture_or_park(request);
         }
         if self.parked_captures.is_empty() && self.parked_host_captures.is_empty() {
             self.capture_flush = CaptureFlush::Idle;
@@ -1375,6 +1550,12 @@ impl ChannelHostDriver {
         result: Result<HostCheckpointV1, HostCheckpointError>,
     ) {
         if request.handoff {
+            // The caller takes this same short fence before abandoning a timed-out
+            // receiver. Capture and encoding have already completed outside it.
+            let _delivery = request
+                .delivery_fence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let retiring = result.is_ok();
             // Fence the owner before a successful reply can become visible to the caller.
             self.handoff = if retiring {
@@ -1438,14 +1619,10 @@ impl ChannelHostDriver {
                     | scriptbots_core::WorldCheckpointError::PersistenceBoundary { .. }
             )
         );
-        let advancing = self.journal_retry_needed()
-            || matches!(
-                self.host.drive_interest(),
-                HostDriveInterest::ReadyNow
-                    | HostDriveInterest::Deadline
-                    | HostDriveInterest::Draining
-            );
-        if world_tail && !advancing && self.capture_flush != CaptureFlush::Admitted {
+        // Full-owner captures hold automatic time at the current boundary while the
+        // journal settles. Even a running host cannot reach its next periodic flush
+        // in this state. Seal its tail through the same ordered command as a paused host.
+        if world_tail && self.capture_flush != CaptureFlush::Admitted {
             match self.host.request_persistence_flush() {
                 Ok(_) => self.capture_flush = CaptureFlush::Admitted,
                 Err(HostAccessError::CommandAuthorityLookup {
@@ -1460,7 +1637,7 @@ impl ChannelHostDriver {
                     return;
                 }
             }
-        } else if world_tail && !advancing {
+        } else if world_tail {
             self.finish_host_capture(&request, Err(error));
             return;
         }
@@ -1468,7 +1645,7 @@ impl ChannelHostDriver {
     }
 
     fn accept_host_capture(&mut self, request: HostCaptureRequest) {
-        if self.parked_host_captures.len() >= self.host_capture_capacity {
+        if self.parked_host_captures.len() >= self.capture_request_capacity {
             let error = ChannelHostPort::protocol_violation(
                 "bounded host checkpoint request capacity exhausted",
             );
@@ -1514,17 +1691,17 @@ impl ChannelHostDriver {
             IngressMessage::DebugAgents { reply, .. } => {
                 let _ = reply.send(Err(error()));
             }
-            IngressMessage::RequestReplayDigest { reply } => {
+            IngressMessage::RequestReplayDigest { reply, .. } => {
                 let _ = reply.send(Err(error()));
             }
-            IngressMessage::ScientificDigest { reply } => {
+            IngressMessage::ScientificDigest { reply, .. } => {
                 let _ = reply.send(Err(error()));
             }
-            IngressMessage::WorldDigests { reply } => {
+            IngressMessage::WorldDigests { reply, .. } => {
                 let _ = reply.send(Err(error()));
             }
-            IngressMessage::CaptureCheckpoint { reply } => {
-                let _ = reply.send(Err(error()));
+            IngressMessage::CaptureCheckpoint { request } => {
+                let _ = request.reply.send(Err(error()));
             }
             IngressMessage::CaptureHostCheckpoint { request } => {
                 let _ = request.reply.send(Err(error().into()));
@@ -1554,7 +1731,9 @@ impl ChannelHostDriver {
         let Ok(board) = self.statuses.read() else {
             return;
         };
-        self.mirror_poll_ids.extend(board.order.iter().copied());
+        // Looking up an evicted owner status can consult durable storage and repopulate
+        // the owner's retry cache. Only track IDs whose next transition is still due.
+        self.mirror_poll_ids.extend(board.unsettled.iter().copied());
         drop(board);
 
         for index in 0..self.mirror_poll_ids.len() {
@@ -1655,14 +1834,30 @@ impl ChannelHostDriver {
                     .map(|detail| (epoch, detail));
                 let _ = reply.send(result);
             }
-            IngressMessage::DebugAgents { query, reply } => {
-                let _ = reply.send(Ok(self.host.core().world().agent_debug_view(query)));
+            IngressMessage::DebugAgents {
+                query,
+                expires_at,
+                reply,
+            } => {
+                if Instant::now() >= expires_at {
+                    let _ = reply.send(Err(HostAccessError::OwnerReadTimeout));
+                    return;
+                }
+                let _ = reply.send(self.host.core().debug_agents(query));
             }
-            IngressMessage::RequestReplayDigest { reply } => {
+            IngressMessage::RequestReplayDigest { expires_at, reply } => {
+                if Instant::now() >= expires_at {
+                    let _ = reply.send(Err(HostAccessError::OwnerReadTimeout));
+                    return;
+                }
                 self.host.request_replay_world_digest();
                 let _ = reply.send(Ok(()));
             }
-            IngressMessage::ScientificDigest { reply } => {
+            IngressMessage::ScientificDigest { expires_at, reply } => {
+                if Instant::now() >= expires_at {
+                    let _ = reply.send(Err(HostAccessError::OwnerReadTimeout));
+                    return;
+                }
                 let result = self
                     .host
                     .core()
@@ -1670,10 +1865,14 @@ impl ChannelHostDriver {
                     .map_err(|error| ChannelHostPort::protocol_violation(error.to_string()));
                 let _ = reply.send(result);
             }
-            IngressMessage::WorldDigests { reply } => {
+            IngressMessage::WorldDigests { expires_at, reply } => {
+                if Instant::now() >= expires_at {
+                    let _ = reply.send(Err(HostAccessError::OwnerReadTimeout));
+                    return;
+                }
                 self.process_world_digests(&reply);
             }
-            IngressMessage::CaptureCheckpoint { reply } => self.capture_or_park(reply),
+            IngressMessage::CaptureCheckpoint { request } => self.capture_or_park(request),
             IngressMessage::CaptureHostCheckpoint { request } => {
                 self.accept_host_capture(request);
             }
@@ -1751,14 +1950,14 @@ impl ChannelHostDriver {
             Self::refuse_handoff_ingress(message);
         }
         // The shared fence prevents every public producer from refilling this bounded queue.
-        for _ in 0..self.host_capture_capacity {
+        for _ in 0..self.capture_request_capacity {
             let Ok(message) = self.receiver.try_recv() else {
                 break;
             };
             Self::refuse_handoff_ingress(message);
         }
-        for reply in std::mem::take(&mut self.parked_captures) {
-            let _ = reply.send(Err(HostAccessError::Disconnected));
+        for request in std::mem::take(&mut self.parked_captures) {
+            let _ = request.reply.send(Err(HostAccessError::Disconnected));
         }
         for request in std::mem::take(&mut self.parked_host_captures) {
             let _ = request
@@ -1782,7 +1981,7 @@ impl ChannelHostDriver {
         interest: HostDriveInterest,
         now: &mut impl FnMut() -> ManualInstant,
     ) -> Result<Duration, HostAccessError> {
-        match interest {
+        let wait = match interest {
             HostDriveInterest::Draining => {
                 Ok(self
                     .journal_retry_at
@@ -1807,15 +2006,14 @@ impl ChannelHostDriver {
             | HostDriveInterest::Faulted => Err(ChannelHostPort::protocol_violation(format!(
                 "driver requested a timed wait for non-timed interest {interest:?}"
             ))),
-        }
+        }?;
+        let remaining = self
+            .journal_stall_timeout_nanos
+            .and_then(|timeout| self.host.journal_stall_remaining_nanos(now(), timeout));
+        Ok(remaining.map_or(wait, |remaining| wait.min(Duration::from_nanos(remaining))))
     }
 
-    fn wait_for_timed_ingress(
-        &mut self,
-        interest: HostDriveInterest,
-        now: &mut impl FnMut() -> ManualInstant,
-    ) -> Result<(), HostAccessError> {
-        let wait = self.timed_ingress_wait(interest, now)?;
+    fn wait_for_ingress_for(&mut self, wait: Duration) -> Result<(), HostAccessError> {
         if self.controller_disconnected {
             // A disconnected receiver returns immediately even for a positive
             // timeout. No producers remain, so park through maintenance instead
@@ -1833,11 +2031,8 @@ impl ChannelHostDriver {
         Ok(())
     }
 
-    const fn journal_retry_needed(&self) -> bool {
-        matches!(
-            self.host.core().health().blocker(),
-            Some(HostBlocker::JournalFull { .. })
-        )
+    fn journal_retry_needed(&self) -> bool {
+        self.host.core().journal_full_retry_needed()
     }
 
     fn update_journal_retry_deadline(&mut self, now: ManualInstant) -> Result<(), HostAccessError> {
@@ -1944,9 +2139,18 @@ impl ChannelHostDriver {
             .into());
         }
         let admission_before = self.host.core().admission_cursor();
+        if let Some(timeout) = self.journal_stall_timeout_nanos {
+            self.host.observe_journal_stall(now, timeout)?;
+        }
+        // Release elapsed readers before new ingress competes for the same bounded lane.
+        self.expire_parked_captures();
         self.drain_ingress();
         self.update_journal_retry_deadline(now)?;
         let drove = self.handoff != HandoffState::Retired && self.drive_due_boundary(now)?;
+        // Newly created work is first observed on the next step. This supplied
+        // time predates the drive: charging a new batch for that work could
+        // expire it immediately after a slow science or synchronous adapter call.
+        // Pending journal work already keeps the native maintenance cadence live.
         // A batch acknowledgement can seal the boundary outside a science drive, so
         // parked captures are retried on every step, not only after a tick.
         if self.handoff != HandoffState::Retired {
@@ -1956,9 +2160,11 @@ impl ChannelHostDriver {
         if self.handoff == HandoffState::Retired {
             self.refuse_retired_requests();
         }
-        if self.controller_disconnected
+        let needs_shutdown = self.controller_disconnected || self.monitor_requested_shutdown;
+        if needs_shutdown
             && !self.shutdown_requested
             && self.handoff != HandoffState::Retired
+            && !matches!(self.host.drive_interest(), HostDriveInterest::Faulted | HostDriveInterest::Terminated)
         {
             match self.host.request_shutdown() {
                 Ok(_) => self.shutdown_requested = true,
@@ -1977,15 +2183,31 @@ impl ChannelHostDriver {
         self.update_journal_retry_deadline(now)?;
         let mut interest = if self.handoff == HandoffState::Retired {
             HostDriveInterest::Terminated
-        } else if self.journal_retry_at.is_some() {
+        } else if self.journal_retry_at.is_some()
+            || (!self.parked_host_captures.is_empty()
+                && matches!(
+                    self.host.drive_interest(),
+                    HostDriveInterest::ReadyNow | HostDriveInterest::Deadline
+                ))
+        {
+            // Full captures deliberately hold the science clock. Its next deadline may
+            // already be in the past; wait for ingress or the next maintenance poll.
             HostDriveInterest::Draining
         } else {
             self.host.drive_interest()
         };
-        let retrying_submission = (self.controller_disconnected && !self.shutdown_requested)
+        let retrying_submission = (needs_shutdown && !self.shutdown_requested)
             || self.capture_flush == CaptureFlush::Submitting
+            || !self.parked_captures.is_empty()
             || !self.parked_host_captures.is_empty();
-        if retrying_submission && interest == HostDriveInterest::WakeOnly {
+        let journal_watchdog_pending = self.journal_stall_timeout_nanos.is_some_and(|timeout| {
+            self.host
+                .journal_stall_remaining_nanos(now, timeout)
+                .is_some()
+        });
+        if (retrying_submission || journal_watchdog_pending)
+            && interest == HostDriveInterest::WakeOnly
+        {
             interest = HostDriveInterest::Draining;
         }
         let admission_after = self.host.core().admission_cursor();
@@ -2009,7 +2231,7 @@ impl ChannelHostDriver {
     /// and return exact accounting.
     ///
     /// Quiescent hosts park without a periodic timer. Retained
-    /// [`HostBlocker::JournalFull`] work is retried at the configured maintenance
+    /// [`crate::HostBlocker::JournalFull`] work is retried at the configured maintenance
     /// cadence, even though the runtime-neutral host requests an external wake.
     /// A full client disconnect converts into
     /// one ordered shutdown rather than abandoning the world. An error leaves
@@ -2022,12 +2244,51 @@ impl ChannelHostDriver {
     /// Returns [`ChannelDriveError`] when a boundary cannot advance.
     pub fn run(
         &mut self,
-        mut now: impl FnMut() -> ManualInstant,
+        now: impl FnMut() -> ManualInstant,
     ) -> Result<ChannelRunReceipt, ChannelDriveError> {
+        self.run_loop(now, None, |_| false)
+    }
+
+    /// Poll an external recording limit while running or paused. A true result
+    /// requests the owner's ordinary journaled shutdown and latches the request
+    /// across temporary command-authority backpressure. Clients may stay attached.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a zero polling interval or an owner drive failure.
+    pub fn run_with_shutdown_monitor(
+        &mut self,
+        now: impl FnMut() -> ManualInstant,
+        interval: Duration,
+        monitor: impl FnMut(u64) -> bool,
+    ) -> Result<ChannelRunReceipt, ChannelDriveError> {
+        if interval.is_zero() {
+            return Err(ChannelHostPort::protocol_violation("zero shutdown monitor interval").into());
+        }
+        self.run_loop(now, Some(interval), monitor)
+    }
+
+    fn run_loop(
+        &mut self,
+        mut now: impl FnMut() -> ManualInstant,
+        interval: Option<Duration>,
+        mut monitor: impl FnMut(u64) -> bool,
+    ) -> Result<ChannelRunReceipt, ChannelDriveError> {
+        let mut checked_at = None::<Instant>;
         let mut drives = 0_u64;
         let mut commands_admitted = 0_u64;
         loop {
+            if let Some(period) = interval
+                && !self.monitor_requested_shutdown
+                && checked_at.is_none_or(|previous| previous.elapsed() >= period)
+            {
+                checked_at = Some(Instant::now());
+                self.monitor_requested_shutdown = monitor(self.host.core().world().tick().0);
+            }
             let report = self.step(now())?;
+            let monitor_wait = interval.zip(checked_at)
+                .filter(|_| !self.monitor_requested_shutdown)
+                .map(|(period, previous)| period.saturating_sub(previous.elapsed()));
             commands_admitted = commands_admitted.saturating_add(report.admitted as u64);
             drives = drives.saturating_add(u64::from(report.drove));
             match report.interest {
@@ -2052,16 +2313,21 @@ impl ChannelHostDriver {
                     });
                 }
                 HostDriveInterest::WakeOnly => {
-                    // Quiescent: park until a client wakes us; no periodic timer.
-                    match self.receiver.recv() {
-                        Ok(message) => self.retain_waited_ingress(message)?,
-                        Err(_) => self.controller_disconnected = true,
+                    if let Some(remaining) = monitor_wait {
+                        self.wait_for_ingress_for(remaining)?;
+                    } else {
+                        // An unmonitored quiescent owner parks until ingress arrives.
+                        match self.receiver.recv() {
+                            Ok(message) => self.retain_waited_ingress(message)?,
+                            Err(_) => self.controller_disconnected = true,
+                        }
                     }
                 }
                 HostDriveInterest::Draining
                 | HostDriveInterest::ReadyNow
                 | HostDriveInterest::Deadline => {
-                    self.wait_for_timed_ingress(report.interest, &mut now)?;
+                    let wait = self.timed_ingress_wait(report.interest, &mut now)?;
+                    self.wait_for_ingress_for(monitor_wait.map_or(wait, |remaining| remaining.min(wait)))?;
                 }
             }
         }
@@ -2097,7 +2363,7 @@ mod tests {
     use super::*;
     use crate::{
         ApplicationState, CommandAuthorityLookup, CommandAuthorityMode, CommandAuthorityReader,
-        CommandClaimPolicy, HostCommand, HostCore, HostCoreOptions, HostLifecycle,
+        CommandClaimPolicy, HostBlocker, HostCommand, HostCore, HostCoreOptions, HostLifecycle,
         JournalAdmission, JournalBatch, JournalPort, JournalReceipt, PlaybackSnapshot,
         RejectionReason, ShutdownCommitRequirement, VolatileJournal,
     };
@@ -2131,6 +2397,105 @@ mod tests {
             submit_deadline: Duration::from_millis(500),
             maintenance_period: Duration::from_millis(2),
             ..ChannelHostOptions::default()
+        }
+    }
+
+    fn paused_query_driver_with_agent() -> (ChannelHostDriver, ChannelHostPort) {
+        let mut world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+            world_width: 40,
+            world_height: 40,
+            food_cell_size: 10,
+            rng_seed: Some(0x614),
+            persistence_interval: 0,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            reproduction_energy_threshold: f32::MAX,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        world
+            .try_spawn_agent(scriptbots_core::AgentData::default())
+            .unwrap();
+        let core = HostCore::new(
+            HostSessionId::new(0x614),
+            world,
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    ..PlaybackSnapshot::default()
+                },
+                ..HostCoreOptions::default()
+            },
+        )
+        .unwrap();
+        let (mut driver, port) =
+            ChannelHostDriver::new(FixedDeadlineHost::new(core), fast_options()).unwrap();
+        driver.step(ManualInstant::from_nanos(0)).unwrap();
+        (driver, port)
+    }
+
+    #[test]
+    fn monitored_paused_owner_stops_with_its_frontend_still_attached() {
+        let (mut driver, port) = paused_query_driver_with_agent();
+        let mut samples = 0;
+        let receipt = driver.run_with_shutdown_monitor(
+            || ManualInstant::from_nanos(0),
+            Duration::from_millis(2),
+            |tick| {
+                assert_eq!(tick, 0);
+                samples += 1;
+                samples == 2
+            },
+        ).expect("monitor wakes the paused owner and drains shutdown");
+        assert_eq!(samples, 2);
+        assert_eq!(receipt.outcome, ChannelRunOutcome::Stopped);
+        assert_eq!(port.snapshot_hub().latest().lifecycle, HostLifecycle::Stopped);
+        assert!(driver.host().core().shutdown_command_status().is_some());
+    }
+
+    #[test]
+    fn completed_fault_full_batches_finish_through_the_channel_run_loop() {
+        use crate::host_core::fault_retry_fixture::{self, Outcome};
+
+        const MAINTENANCE: u64 = 1_000;
+        for interval in [0, 1, 7] {
+            for outcome in [Outcome::Durable, Outcome::Failed, Outcome::Closed] {
+                let clock = Rc::new(Cell::new(0_u64));
+                let observed = Rc::clone(&clock);
+                let (core, state) =
+                    fault_retry_fixture::host(interval, outcome, Box::new(move || observed.get()));
+                let (mut driver, port) = ChannelHostDriver::new(
+                    FixedDeadlineHost::new(core),
+                    ChannelHostOptions {
+                        maintenance_period: Duration::from_nanos(MAINTENANCE),
+                        ..fast_options()
+                    },
+                )
+                .unwrap();
+                let admissions = [
+                    queue_command(&port, 1, HostCommand::Step),
+                    queue_command(&port, 2, HostCommand::Step),
+                    queue_command(&port, 3, HostCommand::Pause),
+                ];
+                let result = driver
+                    .run(|| {
+                        let now = clock.get() + MAINTENANCE;
+                        clock.set(now);
+                        ManualInstant::from_nanos(now)
+                    })
+                    .unwrap();
+                assert_eq!(result.outcome, ChannelRunOutcome::Faulted);
+                for admission in admissions {
+                    assert!(admission.try_recv().unwrap().is_ok());
+                }
+                fault_retry_fixture::assert_finished(
+                    driver.host().core(),
+                    &state.borrow(),
+                    interval,
+                    outcome,
+                    MAINTENANCE,
+                );
+            }
         }
     }
 
@@ -2378,6 +2743,108 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "real channel ingress refuses every debug query shape after partial sensing"
+    )]
+    fn debug_queries_refuse_partial_science_after_sensing_failure() {
+        struct FailingSenseProvider;
+        impl scriptbots_core::sense_fixed::SenseProvider for FailingSenseProvider {
+            fn compute_accumulators(
+                &mut self,
+                _world: &scriptbots_core::WorldState,
+                _handles: &[scriptbots_core::AgentId],
+            ) -> Result<
+                Vec<scriptbots_core::sense_fixed::SenseAccum>,
+                scriptbots_core::sense_fixed::SenseProviderError,
+            > {
+                Err(scriptbots_core::sense_fixed::SenseProviderError::Execution(
+                    "debug query sensing failure".to_owned(),
+                ))
+            }
+        }
+
+        let mut world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+            world_width: 40,
+            world_height: 40,
+            food_cell_size: 10,
+            rng_seed: Some(0x5e47),
+            persistence_interval: 0,
+            aging_tick_interval: 1,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        world
+            .try_spawn_agent(scriptbots_core::AgentData::default())
+            .unwrap();
+        world.set_sense_provider(Box::new(FailingSenseProvider));
+        let core = HostCore::new(
+            HostSessionId::new(0x5e47),
+            world,
+            HostCoreOptions {
+                tick_period_nanos: 1,
+                initial_playback: PlaybackSnapshot {
+                    paused: false,
+                    ..PlaybackSnapshot::default()
+                },
+                ..HostCoreOptions::default()
+            },
+        )
+        .unwrap();
+        let (mut driver, port) =
+            ChannelHostDriver::new(FixedDeadlineHost::new(core), fast_options()).unwrap();
+        driver.step(ManualInstant::from_nanos(0)).unwrap();
+        let completed = port.snapshot_hub().latest();
+        driver.step(ManualInstant::from_nanos(1)).unwrap();
+        let core = driver.host().core();
+        let fault = core.world().scientific_fault().cloned().unwrap();
+        assert_eq!(core.latest_snapshot().world, completed.world);
+        assert_eq!(
+            core.world().agent_debug_view(AgentDebugQuery::default())[0].age,
+            completed.world.agents[0].age + 1,
+            "live debug rows really contain an incomplete aging stage"
+        );
+
+        for query in [
+            AgentDebugQuery::default(),
+            AgentDebugQuery {
+                ids: Some(Vec::new()),
+                ..AgentDebugQuery::default()
+            },
+            AgentDebugQuery {
+                limit: Some(0),
+                ..AgentDebugQuery::default()
+            },
+            AgentDebugQuery {
+                ids: Some(vec![u64::MAX]),
+                ..AgentDebugQuery::default()
+            },
+        ] {
+            let (reply, result) = std::sync::mpsc::channel();
+            assert!(
+                port.sender
+                    .try_send(IngressMessage::DebugAgents {
+                        query,
+                        expires_at: Instant::now() + Duration::from_secs(1),
+                        reply,
+                    })
+                    .is_ok()
+            );
+            driver.step(ManualInstant::from_nanos(2)).unwrap();
+            assert!(matches!(
+                result.try_recv().unwrap(),
+                Err(HostAccessError::ScientificState(error)) if error == fault
+            ));
+        }
+        assert_eq!(
+            driver.host().core().latest_snapshot().world,
+            completed.world
+        );
+    }
+
+    #[test]
     fn oversized_owner_queries_are_rejected_before_ingress_and_disconnect_is_typed() {
         let (driver, port) =
             ChannelHostDriver::new(test_host(true), fast_options()).expect("query host");
@@ -2498,6 +2965,7 @@ mod tests {
                         reply,
                         deadline,
                         handoff,
+                        delivery_fence: Arc::new(Mutex::new(())),
                     },
                 })
                 .is_ok(),
@@ -2506,7 +2974,241 @@ mod tests {
         receipt
     }
 
+    fn queue_science_capture(
+        port: &ChannelHostPort,
+        deadline: Instant,
+    ) -> Receiver<Result<WorldCheckpointCut, HostAccessError>> {
+        let (reply, receipt) = std::sync::mpsc::channel();
+        assert!(
+            port.sender
+                .try_send(IngressMessage::CaptureCheckpoint {
+                    request: ScienceCaptureRequest { reply, deadline },
+                })
+                .is_ok(),
+            "science capture must enter the actual bounded ingress"
+        );
+        receipt
+    }
+
+    fn partial_cadence_capture_driver() -> (ChannelHostDriver, ChannelHostPort) {
+        let world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(0x5eed_cafe),
+            persistence_interval: 3,
+            ..ScriptBotsConfig::default()
+        })
+        .expect("partial-cadence world");
+        let core = HostCore::with_journal(
+            HostSessionId::new(94),
+            world,
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    ..PlaybackSnapshot::default()
+                },
+                tick_period_nanos: 10,
+                snapshot_interval_ticks: 1,
+                ..HostCoreOptions::default()
+            },
+            Box::new(VolatileJournal::with_capacity(1)),
+        )
+        .expect("actual capacity-one journal");
+        let mut host = FixedDeadlineHost::new(core);
+        for (id, command) in [(98, HostCommand::Pause), (99, HostCommand::Step)] {
+            host.submit(CommandEnvelope::new(CommandId::new(id), command))
+                .expect("prepare journal pressure");
+        }
+        let (mut driver, port) = ChannelHostDriver::new(
+            host,
+            ChannelHostOptions {
+                ingress_capacity: 1,
+                maintenance_period: Duration::from_nanos(100),
+                ..fast_options()
+            },
+        )
+        .expect("capacity-one science capture lane");
+        driver
+            .step(ManualInstant::from_nanos(0))
+            .expect("real partial persistence and journal pressure");
+        assert!(matches!(
+            driver.host().core().health().blocker(),
+            Some(HostBlocker::JournalFull { .. })
+        ));
+        assert!(matches!(
+            driver.host().core().capture_checkpoint_cut(),
+            Err(
+                scriptbots_core::WorldCheckpointError::DeferredHostOutput { .. }
+                    | scriptbots_core::WorldCheckpointError::PersistenceBoundary { .. }
+            )
+        ));
+        (driver, port)
+    }
+
     #[test]
+    fn expired_science_capture_refuses_even_when_the_world_is_quiescent() {
+        let (mut driver, port) =
+            ChannelHostDriver::new(test_host(true), fast_options()).expect("quiescent owner");
+        let before = driver
+            .host()
+            .core()
+            .capture_checkpoint_cut()
+            .expect("the actual world is already capturable");
+        let expired = queue_science_capture(&port, Instant::now());
+        driver
+            .step(ManualInstant::from_nanos(0))
+            .expect("consume expired ingress");
+        assert!(matches!(
+            expired.try_recv().expect("expired read disposition"),
+            Err(HostAccessError::OwnerReadTimeout)
+        ));
+        assert!(driver.parked_captures.is_empty());
+        let after = driver.host().core().capture_checkpoint_cut().unwrap();
+        assert_eq!(
+            after.checkpoint.source_digest(),
+            before.checkpoint.source_digest()
+        );
+        assert_eq!(after.scientific_revision, before.scientific_revision);
+        assert_eq!(after.config_revision, before.config_revision);
+    }
+
+    #[test]
+    fn science_capture_overflow_preserves_the_original_eventual_cut() {
+        let (mut driver, port) = partial_cadence_capture_driver();
+        let before = driver
+            .host()
+            .core()
+            .scientific_digest_v1()
+            .expect("science before waiting readers");
+        let snapshot = driver.host().core().latest_snapshot();
+        let pending = queue_science_capture(&port, Instant::now() + Duration::from_secs(30));
+        driver
+            .step(ManualInstant::from_nanos(1))
+            .expect("park the first science capture");
+        assert_eq!(driver.parked_captures.len(), 1);
+        for now in 2..10 {
+            let overflow = queue_science_capture(&port, Instant::now() + Duration::from_secs(30));
+            driver
+                .step(ManualInstant::from_nanos(now))
+                .expect("bounded refusal while the actual journal remains full");
+            assert!(matches!(
+                overflow.try_recv().expect("explicit capacity refusal"),
+                Err(HostAccessError::ProtocolViolation { message })
+                    if message == "bounded science checkpoint request capacity exhausted"
+            ));
+            assert_eq!(driver.parked_captures.len(), 1);
+            assert!(matches!(
+                pending.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+        }
+        for now in 100..104 {
+            driver
+                .step(ManualInstant::from_nanos(now))
+                .expect("settle the real journal and partial persistence tail");
+        }
+        let cut = pending
+            .try_recv()
+            .expect("original reply survived the overflow")
+            .expect("eventual science boundary");
+        assert_eq!(cut.checkpoint.tick(), scriptbots_core::Tick(1));
+        assert_eq!(cut.checkpoint.source_digest(), &before);
+        assert_eq!(cut.session_id, port.session_id());
+        assert_eq!(cut.scientific_revision, snapshot.revisions.scientific);
+        assert_eq!(cut.config_revision, snapshot.revisions.config);
+        assert_eq!(cut.persistence_interval, 3);
+        assert!(driver.parked_captures.is_empty());
+        assert_eq!(driver.host().core().scientific_digest_v1().unwrap(), before);
+    }
+
+    #[test]
+    fn expired_parked_science_capture_releases_capacity_before_new_ingress() {
+        let (mut driver, port) = partial_cadence_capture_driver();
+        let expired = queue_science_capture(&port, Instant::now() + Duration::from_secs(30));
+        driver
+            .step(ManualInstant::from_nanos(1))
+            .expect("park the first reader");
+        assert_eq!(driver.parked_captures.len(), 1);
+        // Advance only the retained wall-clock budget, without sleeping or driving science.
+        driver.parked_captures[0].deadline = Instant::now();
+        let admission = driver.host().core().admission_cursor();
+        let replacement = queue_science_capture(&port, Instant::now() + Duration::from_secs(30));
+        driver
+            .step(ManualInstant::from_nanos(2))
+            .expect("expire the old reader before admitting the replacement");
+        assert!(matches!(
+            expired
+                .try_recv()
+                .expect("expired reader receives its disposition"),
+            Err(HostAccessError::OwnerReadTimeout)
+        ));
+        assert!(matches!(
+            replacement.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(driver.parked_captures.len(), 1);
+        assert_eq!(driver.host().core().admission_cursor(), admission);
+        assert_eq!(driver.host().core().world_tick(), scriptbots_core::Tick(1));
+        for now in 100..104 {
+            driver
+                .step(ManualInstant::from_nanos(now))
+                .expect("settle the remaining live capture");
+        }
+        let cut = replacement
+            .try_recv()
+            .expect("replacement reply retained")
+            .expect("replacement observes the settled cut");
+        assert_eq!(cut.checkpoint.tick(), scriptbots_core::Tick(1));
+        assert!(driver.parked_captures.is_empty());
+    }
+
+    #[test]
+    fn timed_out_public_science_reads_cannot_later_request_a_persistence_flush() {
+        let (mut driver, port) = partial_cadence_capture_driver();
+        for now in [100, 101] {
+            driver
+                .step(ManualInstant::from_nanos(now))
+                .expect("settle only the preceding journal work");
+        }
+        assert_eq!(driver.host().drive_interest(), HostDriveInterest::WakeOnly);
+        assert!(matches!(
+            driver.host().core().capture_checkpoint_cut(),
+            Err(scriptbots_core::WorldCheckpointError::DeferredHostOutput { .. })
+        ));
+        let before_admission = driver.host().core().admission_cursor();
+        let before = driver.host().core().scientific_digest_v1().unwrap();
+        let mut waiting = port;
+        waiting.submit_deadline = Duration::from_millis(10);
+        for (now, with_provenance) in [(102, false), (103, true)] {
+            let result = if with_provenance {
+                waiting.capture_checkpoint_cut().map(|_| ())
+            } else {
+                waiting.capture_checkpoint_v1().map(|_| ())
+            };
+            assert!(matches!(result, Err(HostAccessError::OwnerReadTimeout)));
+            driver
+                .step(ManualInstant::from_nanos(now))
+                .expect("discard the expired actual ingress request");
+            assert!(driver.parked_captures.is_empty());
+            assert_eq!(driver.capture_flush, CaptureFlush::Idle);
+            assert_eq!(driver.host().core().admission_cursor(), before_admission);
+            assert_eq!(driver.host().drive_interest(), HostDriveInterest::WakeOnly);
+            assert_eq!(driver.host().core().scientific_digest_v1().unwrap(), before);
+        }
+        waiting.caller_deadline = Some(Instant::now());
+        assert!(matches!(
+            waiting.capture_checkpoint_cut(),
+            Err(HostAccessError::OwnerReadTimeout)
+        ));
+        assert!(matches!(
+            driver.receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "One continuous capture and continuation verifies the same journal boundary."
+    )]
     fn full_host_capture_settles_running_journal_before_new_automatic_science() {
         let world = scriptbots_core::WorldState::new(ScriptBotsConfig {
             rng_seed: Some(0x5eed_cafe),
@@ -2542,6 +3244,13 @@ mod tests {
             .expect("resume reply")
             .expect("resume admitted");
         assert_eq!(driver.host().drive_interest(), HostDriveInterest::Deadline);
+        assert_eq!(first.interest, HostDriveInterest::Draining);
+        assert_eq!(
+            driver
+                .timed_ingress_wait(first.interest, &mut || ManualInstant::from_nanos(1_000_000))
+                .expect("wait while automatic time is held"),
+            driver.maintenance_period
+        );
         assert!(!driver.host().core().latest_snapshot().playback.paused);
         assert!(matches!(
             driver.host().core().capture_host_checkpoint_v1(),
@@ -2693,6 +3402,72 @@ mod tests {
         );
         assert!(driver.host().core().shutdown_command_status().is_none());
         assert_ne!(driver.handoff, HandoffState::Retired);
+    }
+
+    #[test]
+    fn running_host_capture_and_handoff_share_one_flush_at_a_partial_persistence_tick() {
+        let world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(0x5eed_cafe),
+            persistence_interval: 3,
+            ..ScriptBotsConfig::default()
+        })
+        .expect("partial-cadence world");
+        let core = HostCore::new(
+            HostSessionId::new(92),
+            world,
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    ..PlaybackSnapshot::default()
+                },
+                tick_period_nanos: 1,
+                ..HostCoreOptions::default()
+            },
+        )
+        .expect("owner");
+        let (mut driver, port) =
+            ChannelHostDriver::new(FixedDeadlineHost::new(core), fast_options()).expect("channel");
+        let step = queue_command(&port, 1, HostCommand::Step);
+        driver.step(ManualInstant::from_nanos(0)).unwrap();
+        step.try_recv().unwrap().unwrap();
+        driver.step(ManualInstant::from_nanos(1)).unwrap();
+        assert!(matches!(
+            driver.host().core().capture_host_checkpoint_v1(),
+            Err(HostCheckpointError::World(
+                scriptbots_core::WorldCheckpointError::DeferredHostOutput { .. }
+                    | scriptbots_core::WorldCheckpointError::PersistenceBoundary { .. }
+            ))
+        ));
+        let digest = driver.host().core().scientific_digest_v1().unwrap();
+        let before = driver.host().core().admission_cursor();
+        let resume = queue_command(&port, 2, HostCommand::Resume);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let read = queue_host_capture(&port, false, deadline);
+        let handoff = queue_host_capture(&port, true, deadline);
+        for now in [2, 100, 200, 300, 400] {
+            driver.step(ManualInstant::from_nanos(now)).unwrap();
+        }
+        resume.try_recv().unwrap().unwrap();
+        let captured = read.try_recv().expect("reader received the cut").unwrap();
+        let retired = handoff
+            .try_recv()
+            .expect("owner handoff completed")
+            .unwrap();
+        assert_eq!(captured.encode().unwrap(), retired.encode().unwrap());
+        assert_eq!(retired.tick(), scriptbots_core::Tick(1));
+        assert_eq!(
+            retired.persistence_last_admitted_tick(),
+            Some(retired.tick())
+        );
+        assert_eq!(retired.world_checkpoint().source_digest(), &digest);
+        assert!(!retired.playback().paused);
+        // Resume and the single shared flush are the only new admissions.
+        assert_eq!(
+            driver.host().core().admission_cursor().get(),
+            before.get() + 2
+        );
+        assert_eq!(driver.handoff, HandoffState::Retired);
+        assert!(driver.host().core().shutdown_command_status().is_none());
     }
 
     #[test]
@@ -2855,6 +3630,119 @@ mod tests {
             .expect("original cut eventually settles");
         assert_eq!(checkpoint.tick(), scriptbots_core::Tick(1));
         assert!(driver.parked_host_captures.is_empty());
+    }
+
+    #[test]
+    fn handoff_reply_sent_after_wait_timeout_is_recovered_before_abandonment() {
+        for poison_fence in [false, true] {
+            let (mut driver, mut port) =
+                ChannelHostDriver::new(test_host(true), fast_options()).expect("handoff owner");
+            let before = driver
+                .host()
+                .core()
+                .capture_host_checkpoint_v1()
+                .unwrap()
+                .encode()
+                .unwrap();
+            let delivery_fence = Arc::new(Mutex::new(()));
+            if poison_fence {
+                let fence = Arc::clone(&delivery_fence);
+                assert!(
+                    std::thread::spawn(move || {
+                        let _delivery = fence.lock().unwrap();
+                        panic!("poison the payload-free delivery fence");
+                    })
+                    .join()
+                    .is_err()
+                );
+            }
+            let (reply, receiver) = std::sync::mpsc::channel();
+            // Exercise the exact race window: waiting has timed out, but its
+            // receiver still exists while the real owner completes the capture.
+            let observed_timeout = receiver.recv_timeout(Duration::ZERO);
+            assert!(matches!(observed_timeout, Err(RecvTimeoutError::Timeout)));
+            driver.process_ingress(IngressMessage::CaptureHostCheckpoint {
+                request: HostCaptureRequest {
+                    reply,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    handoff: true,
+                    delivery_fence: Arc::clone(&delivery_fence),
+                },
+            });
+            assert_eq!(driver.handoff, HandoffState::Retired);
+            assert!(!*port.ingress_open.lock().unwrap());
+            let checkpoint = ChannelHostPort::finalize_host_checkpoint_reply(
+                receiver,
+                observed_timeout,
+                true,
+                &delivery_fence,
+            )
+            .expect("consume the delivered cut instead of losing it behind the earlier timeout");
+            assert_eq!(checkpoint.encode().unwrap(), before);
+            let retired = driver.run(|| ManualInstant::from_nanos(0)).unwrap();
+            assert_eq!(retired.outcome, ChannelRunOutcome::HandedOff);
+            assert_eq!(retired.drives, 0);
+            assert_eq!(retired.commands_admitted, 0);
+            assert!(matches!(
+                port.submit(CommandEnvelope::new(CommandId::new(198), HostCommand::Step)),
+                Err(HostAccessError::ProtocolViolation { .. })
+            ));
+            assert!(driver.host().core().shutdown_command_status().is_none());
+        }
+    }
+
+    #[test]
+    fn handoff_reply_timeout_closes_receiver_before_owner_can_retire() {
+        for poison_fence in [false, true] {
+            let (mut driver, port) =
+                ChannelHostDriver::new(test_host(true), fast_options()).expect("handoff owner");
+            let before = driver.host().core().admission_cursor();
+            let delivery_fence = Arc::new(Mutex::new(()));
+            if poison_fence {
+                let fence = Arc::clone(&delivery_fence);
+                assert!(
+                    std::thread::spawn(move || {
+                        let _delivery = fence.lock().unwrap();
+                        panic!("poison the payload-free delivery fence");
+                    })
+                    .join()
+                    .is_err()
+                );
+            }
+            let (reply, receiver) = std::sync::mpsc::channel();
+            let observed_timeout = receiver.recv_timeout(Duration::ZERO);
+            assert!(matches!(observed_timeout, Err(RecvTimeoutError::Timeout)));
+            assert!(matches!(
+                ChannelHostPort::finalize_host_checkpoint_reply(
+                    receiver,
+                    observed_timeout,
+                    true,
+                    &delivery_fence,
+                ),
+                Err(HostCheckpointError::Host(HostAccessError::ProtocolViolation { message }))
+                    if message == "host checkpoint reply timed out; owner handoff is unconfirmed"
+            ));
+            // The caller won the race and returned without an artifact. Even a
+            // valid capture must leave this owner available for later commands.
+            driver.process_ingress(IngressMessage::CaptureHostCheckpoint {
+                request: HostCaptureRequest {
+                    reply,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    handoff: true,
+                    delivery_fence: Arc::clone(&delivery_fence),
+                },
+            });
+            assert_eq!(driver.handoff, HandoffState::Open);
+            assert!(*port.ingress_open.lock().unwrap());
+            assert_eq!(driver.host().core().admission_cursor(), before);
+            assert_eq!(driver.host().core().world_tick(), scriptbots_core::Tick(0));
+            let step = queue_command(&port, 199, HostCommand::Step);
+            let advanced = driver.step(ManualInstant::from_nanos(0)).unwrap();
+            assert_eq!(advanced.admitted, 1);
+            assert!(step.try_recv().unwrap().is_ok());
+            assert_eq!(driver.host().core().world_tick(), scriptbots_core::Tick(1));
+            assert!(driver.host().core().shutdown_command_status().is_none());
+        }
     }
 
     #[test]
@@ -3159,7 +4047,10 @@ mod tests {
         }
     }
 
-    fn authority_test_host(authority: Arc<dyn CommandAuthorityReader>) -> FixedDeadlineHost {
+    fn authority_test_host(
+        authority: Arc<dyn CommandAuthorityReader>,
+        archived_command_capacity: usize,
+    ) -> FixedDeadlineHost {
         let world = scriptbots_core::WorldState::new(ScriptBotsConfig {
             rng_seed: Some(0x5eed_cafe),
             persistence_interval: 0,
@@ -3167,6 +4058,7 @@ mod tests {
         })
         .expect("deterministic authority world");
         let options = HostCoreOptions {
+            archived_command_capacity,
             initial_playback: PlaybackSnapshot {
                 paused: true,
                 ..PlaybackSnapshot::default()
@@ -3650,6 +4542,198 @@ mod tests {
         }
     }
 
+
+    struct JournalWatchdogFixture {
+        driver: ChannelHostDriver,
+        port: ChannelHostPort,
+        journal: Rc<RefCell<DeferredJournalState>>,
+        dropped: Rc<Cell<bool>>,
+    }
+
+    fn journal_watchdog_fixture(timeout: Option<Duration>) -> JournalWatchdogFixture {
+        let journal = Rc::new(RefCell::new(DeferredJournalState {
+            suppress_receipts: true,
+            ..DeferredJournalState::default()
+        }));
+        let dropped = Rc::new(Cell::new(false));
+        let world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+            world_width: 40,
+            world_height: 40,
+            food_cell_size: 10,
+            rng_seed: Some(0x57a11),
+            persistence_interval: 0,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        let core = HostCore::with_journal(
+            HostSessionId::new(0x57a11),
+            world,
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                tick_period_nanos: 1_000,
+                ..HostCoreOptions::default()
+            },
+            Box::new(DeferredJournal {
+                state: Rc::clone(&journal),
+                dropped: Rc::clone(&dropped),
+            }),
+        )
+        .unwrap();
+        let (driver, port) = ChannelHostDriver::new(
+            FixedDeadlineHost::new(core),
+            ChannelHostOptions {
+                maintenance_period: Duration::from_nanos(1_000),
+                journal_stall_timeout: timeout,
+                ..fast_options()
+            },
+        )
+        .unwrap();
+        JournalWatchdogFixture { driver, port, journal, dropped }
+    }
+
+    #[test]
+    fn journal_watchdog_timeout_options_are_positive_and_clock_representable() {
+        for timeout in [Duration::ZERO, Duration::from_secs(u64::MAX)] {
+            assert!(matches!(
+                ChannelHostOptions {
+                    journal_stall_timeout: Some(timeout),
+                    ..fast_options()
+                }.validate(),
+                Err(ChannelHostOptionsError::InvalidJournalStallTimeout)
+            ));
+        }
+        assert!(ChannelHostOptions {
+            journal_stall_timeout: Some(Duration::from_nanos(u64::MAX)),
+            ..fast_options()
+        }.validate().is_ok());
+        assert_eq!(ChannelHostOptions::default().journal_stall_timeout, None);
+    }
+
+    #[test]
+    fn journal_watchdog_uses_driver_time_while_checkpoint_capture_holds_science_clock() {
+        let JournalWatchdogFixture {
+            mut driver, port, journal, dropped,
+        } = journal_watchdog_fixture(Some(Duration::from_nanos(100)));
+        let submitted = queue_command(&port, 1, HostCommand::Step);
+        driver.step(ManualInstant::from_nanos(0)).unwrap();
+        assert!(submitted.try_recv().unwrap().is_ok());
+        let batch = journal.borrow().attempts[0];
+        let held_capture = queue_host_capture(&port, false, Instant::now() + Duration::from_secs(5));
+        driver.step(ManualInstant::from_nanos(10)).unwrap();
+        assert_eq!(driver.parked_host_captures.len(), 1);
+        assert_eq!(driver.host().last_observed(), Some(ManualInstant::from_nanos(0)));
+        let wait = driver.timed_ingress_wait(
+            HostDriveInterest::Draining,
+            &mut || ManualInstant::from_nanos(10),
+        ).unwrap();
+        assert_eq!(wait, Duration::from_nanos(100));
+        let report = driver.step(ManualInstant::from_nanos(110)).unwrap();
+        assert_eq!(report.interest, HostDriveInterest::Faulted);
+        assert!(!report.drove);
+        assert_eq!(driver.host().core().world_tick(), scriptbots_core::Tick(1));
+        assert!(matches!(
+            port.snapshot_hub().latest().health.fault(),
+            Some(crate::HostFault::Journal { batch_id, failure })
+                if *batch_id == batch && failure.code == "journal_stalled"
+        ));
+        let mut local = driver.host().local_port();
+        assert_eq!(
+            local.command_status(CommandId::new(1)).unwrap().unwrap().journal(),
+            &crate::JournalState::Pending
+        );
+        assert!(held_capture.try_recv().unwrap().is_err());
+        assert!(!dropped.get());
+        assert_eq!(journal.borrow().attempts.len(), 1);
+        assert_eq!(
+            driver.run(|| ManualInstant::from_nanos(110)).unwrap().outcome,
+            ChannelRunOutcome::Faulted
+        );
+    }
+
+    #[test]
+    fn journal_watchdog_first_observation_does_not_charge_prior_drive_time() {
+        let JournalWatchdogFixture {
+            mut driver, port, ..
+        } = journal_watchdog_fixture(Some(Duration::from_nanos(100)));
+        let submitted = queue_command(&port, 1, HostCommand::Step);
+        let created = driver.step(ManualInstant::from_nanos(0)).unwrap();
+        assert!(submitted.try_recv().unwrap().is_ok());
+        assert_eq!(created.interest, HostDriveInterest::Draining);
+
+        // The next sample may be far beyond the preceding drive's input time.
+        // That drive could have spent all of the interval creating this batch.
+        let observed = driver.step(ManualInstant::from_nanos(5_000)).unwrap();
+        assert_eq!(observed.interest, HostDriveInterest::Draining);
+        assert!(driver.host().core().health().fault().is_none());
+        assert_eq!(
+            driver.host().journal_stall_remaining_nanos(
+                ManualInstant::from_nanos(5_000), 100
+            ),
+            Some(100)
+        );
+        assert_eq!(
+            driver.step(ManualInstant::from_nanos(5_099)).unwrap().interest,
+            HostDriveInterest::Draining
+        );
+        assert_eq!(
+            driver.step(ManualInstant::from_nanos(5_100)).unwrap().interest,
+            HostDriveInterest::Faulted
+        );
+        assert_eq!(driver.host().core().world_tick(), scriptbots_core::Tick(1));
+    }
+
+    #[test]
+    fn journal_watchdog_disconnected_timeout_does_not_admit_shutdown() {
+        let JournalWatchdogFixture {
+            mut driver, port, journal, ..
+        } = journal_watchdog_fixture(Some(Duration::from_nanos(100)));
+        let submitted = queue_command(&port, 1, HostCommand::Step);
+        driver.step(ManualInstant::from_nanos(0)).unwrap();
+        assert!(submitted.try_recv().unwrap().is_ok());
+        driver.step(ManualInstant::from_nanos(1)).unwrap();
+        let admission = driver.host().core().admission_cursor();
+        let batch = journal.borrow().attempts[0];
+        drop(port);
+
+        let report = driver.step(ManualInstant::from_nanos(101)).unwrap();
+        assert_eq!(report.interest, HostDriveInterest::Faulted);
+        assert!(driver.controller_disconnected);
+        assert!(!driver.shutdown_requested);
+        assert_eq!(driver.host().core().admission_cursor(), admission);
+        assert_eq!(journal.borrow().attempts, vec![batch]);
+        assert!(matches!(
+            driver.host().core().health().fault(),
+            Some(crate::HostFault::Journal { batch_id, failure })
+                if *batch_id == batch && failure.code == "journal_stalled"
+        ));
+        let mut local = driver.host().local_port();
+        assert_eq!(
+            local.command_status(CommandId::new(1)).unwrap().unwrap().journal(),
+            &crate::JournalState::Pending
+        );
+    }
+
+    #[test]
+    fn journal_watchdog_none_keeps_existing_pending_owner_policy() {
+        let JournalWatchdogFixture {
+            mut driver, port, journal, dropped,
+        } = journal_watchdog_fixture(None);
+        let submitted = queue_command(&port, 1, HostCommand::Step);
+        driver.step(ManualInstant::from_nanos(0)).unwrap();
+        assert!(submitted.try_recv().unwrap().is_ok());
+        let report = driver.step(ManualInstant::from_nanos(10_000)).unwrap();
+        assert_eq!(report.interest, HostDriveInterest::Draining);
+        assert!(driver.host().core().health().fault().is_none());
+        assert_eq!(driver.host().core().world_tick(), scriptbots_core::Tick(1));
+        assert_eq!(journal.borrow().attempts.len(), 1);
+        assert!(!dropped.get());
+    }
+
     fn assert_step_applied_with_pending_journal(port: &mut ChannelHostPort, command_id: CommandId) {
         let pending = port
             .command_status(command_id)
@@ -3663,6 +4747,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The same driver and journal must survive the error and complete the pending work."
+    )]
     fn run_error_preserves_driver_and_pending_journal_work() {
         let journal_state = Rc::new(RefCell::new(DeferredJournalState {
             suppress_receipts: true,
@@ -3725,6 +4813,7 @@ mod tests {
 
         let (mut port, admitted) = client.join().expect("client thread");
         assert_eq!(admitted.journal(), &crate::JournalState::Pending);
+        assert!(!port.command_status_is_settled(&admitted).unwrap());
         assert_step_applied_with_pending_journal(&mut port, CommandId::new(82));
         assert!(
             !journal_dropped.get(),
@@ -3732,9 +4821,27 @@ mod tests {
         );
         assert_eq!(driver.host.drive_interest(), HostDriveInterest::Draining);
 
+        let batch_id = journal_state.borrow().attempts[0];
+        journal_state
+            .borrow_mut()
+            .receipts
+            .push_back(crate::JournalReceipt::new(
+                batch_id,
+                crate::JournalReceiptState::CommittedVolatile,
+            ));
+        driver.step(ManualInstant::from_nanos(11)).unwrap();
+        let intermediate = port.command_status(CommandId::new(82)).unwrap().unwrap();
+        assert_eq!(
+            intermediate.journal(),
+            &crate::JournalState::CommittedVolatile
+        );
+        assert!(
+            !port.command_status_is_settled(&intermediate).unwrap(),
+            "volatile acknowledgement does not meet this owner's durable contract"
+        );
+
         {
             let mut state = journal_state.borrow_mut();
-            let batch_id = *state.attempts.first().expect("accepted journal batch");
             state.receipts.push_back(crate::JournalReceipt::new(
                 batch_id,
                 crate::JournalReceiptState::Durable,
@@ -3749,6 +4856,7 @@ mod tests {
             .expect("status lookup")
             .expect("step status retained");
         assert_eq!(durable.journal(), &crate::JournalState::Durable);
+        assert!(port.command_status_is_settled(&durable).unwrap());
 
         drop(port);
         driver
@@ -4119,6 +5227,201 @@ mod tests {
     }
 
     #[test]
+    fn remaining_owner_reads_keep_original_deadlines_and_skip_abandoned_ingress() {
+        let (mut driver, port) = paused_query_driver_with_agent();
+        let before = driver
+            .host()
+            .core()
+            .capture_host_checkpoint_v1()
+            .unwrap()
+            .encode()
+            .unwrap();
+        for query in 0..5 {
+            let started = Instant::now();
+            let deadline = started + Duration::from_millis(20);
+            let bounded = port.bounded_before(deadline).unwrap();
+            let result = match query {
+                0 => bounded.debug_agents(AgentDebugQuery::default()).map(|_| ()),
+                1 => bounded.request_replay_world_digest(),
+                2 => bounded.scientific_digest_v1().map(|_| ()),
+                3 => bounded.scientific_digest_cut().map(|_| ()),
+                4 => bounded.world_digests().map(|_| ()),
+                _ => unreachable!(),
+            };
+            assert!(matches!(result, Err(HostAccessError::OwnerReadTimeout)));
+            assert!(started.elapsed() < Duration::from_secs(1));
+            let queued = driver
+                .receiver
+                .try_recv()
+                .expect("actual public API ingress");
+            let expires_at = match &queued {
+                IngressMessage::DebugAgents { expires_at, .. } if query == 0 => *expires_at,
+                IngressMessage::RequestReplayDigest { expires_at, .. } if query == 1 => *expires_at,
+                IngressMessage::ScientificDigest { expires_at, .. } if query == 2 || query == 3 => {
+                    *expires_at
+                }
+                IngressMessage::WorldDigests { expires_at, .. } if query == 4 => *expires_at,
+                _ => panic!("wrong owner read entered ingress"),
+            };
+            assert!(expires_at <= deadline && expires_at <= Instant::now());
+            driver.process_ingress(queued);
+            assert_eq!(
+                driver
+                    .host()
+                    .core()
+                    .capture_host_checkpoint_v1()
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+                before,
+                "an abandoned read must preserve the complete paused owner cut"
+            );
+            assert!(matches!(
+                driver.receiver.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    #[test]
+    fn queued_owner_observations_discard_expiry_and_preserve_live_results() {
+        let (mut driver, port) = paused_query_driver_with_agent();
+        let expected = driver.host().core().scientific_digest_cut().unwrap();
+        let expected_physical = driver
+            .host()
+            .core()
+            .world()
+            .characterization_digest_v0()
+            .unwrap();
+        let expected_agent = driver
+            .host()
+            .core()
+            .debug_agents(AgentDebugQuery::default())
+            .unwrap()[0]
+            .agent_uid;
+        for expired in [true, false] {
+            let expires_at = if expired {
+                Instant::now()
+            } else {
+                Instant::now() + Duration::from_secs(30)
+            };
+            let (reply, debug) = std::sync::mpsc::channel();
+            assert!(
+                port.sender
+                    .try_send(IngressMessage::DebugAgents {
+                        query: AgentDebugQuery {
+                            limit: Some(1),
+                            ..AgentDebugQuery::default()
+                        },
+                        expires_at,
+                        reply,
+                    })
+                    .is_ok()
+            );
+            let (reply, scientific) = std::sync::mpsc::channel();
+            assert!(
+                port.sender
+                    .try_send(IngressMessage::ScientificDigest { expires_at, reply })
+                    .is_ok()
+            );
+            let (reply, physical) = std::sync::mpsc::channel();
+            assert!(
+                port.sender
+                    .try_send(IngressMessage::WorldDigests { expires_at, reply })
+                    .is_ok()
+            );
+            driver.step(ManualInstant::from_nanos(0)).unwrap();
+            let debug = debug.try_recv().unwrap();
+            let scientific = scientific.try_recv().unwrap();
+            let physical = physical.try_recv().unwrap();
+            if expired {
+                assert!(matches!(debug, Err(HostAccessError::OwnerReadTimeout)));
+                assert!(matches!(scientific, Err(HostAccessError::OwnerReadTimeout)));
+                assert!(matches!(physical, Err(HostAccessError::OwnerReadTimeout)));
+            } else {
+                let debug = debug.unwrap();
+                assert_eq!(debug.len(), 1);
+                assert_eq!(debug[0].agent_uid, expected_agent);
+                let scientific = scientific.unwrap();
+                assert_eq!(scientific.digest, expected.digest);
+                assert_eq!(scientific.session_id, expected.session_id);
+                assert_eq!(scientific.scientific_revision, expected.scientific_revision);
+                assert_eq!(scientific.config_revision, expected.config_revision);
+                let physical = physical.unwrap();
+                assert_eq!(physical.0, expected_physical);
+                assert_eq!(physical.1, expected.digest);
+            }
+        }
+    }
+
+    #[test]
+    fn expired_replay_digest_request_preserves_full_checkpoint_availability() {
+        let (mut driver, port) = paused_query_driver_with_agent();
+        let before = driver.host().core().capture_host_checkpoint_v1().unwrap();
+        let bytes = before.encode().unwrap();
+        let (reply, expired) = std::sync::mpsc::channel();
+        assert!(
+            port.sender
+                .try_send(IngressMessage::RequestReplayDigest {
+                    expires_at: Instant::now(),
+                    reply,
+                })
+                .is_ok()
+        );
+        driver.step(ManualInstant::from_nanos(0)).unwrap();
+        assert!(matches!(
+            expired.try_recv().unwrap(),
+            Err(HostAccessError::OwnerReadTimeout)
+        ));
+        assert_eq!(
+            driver
+                .host()
+                .core()
+                .capture_host_checkpoint_v1()
+                .unwrap()
+                .encode()
+                .unwrap(),
+            bytes
+        );
+
+        let (reply, live) = std::sync::mpsc::channel();
+        assert!(
+            port.sender
+                .try_send(IngressMessage::RequestReplayDigest {
+                    expires_at: Instant::now() + Duration::from_secs(30),
+                    reply,
+                })
+                .is_ok()
+        );
+        driver.step(ManualInstant::from_nanos(0)).unwrap();
+        live.try_recv().unwrap().unwrap();
+        assert!(matches!(
+            driver.host().core().capture_host_checkpoint_v1(),
+            Err(HostCheckpointError::World(
+                scriptbots_core::WorldCheckpointError::DeferredHostOutput {
+                    field: "host.persistence_tail"
+                }
+            ))
+        ));
+        assert_eq!(
+            &driver.host().core().scientific_digest_v1().unwrap(),
+            before.world_checkpoint().source_digest(),
+            "live instrumentation changes deferred work without advancing science"
+        );
+        let admitted = queue_command(&port, 617, HostCommand::Step);
+        for _ in 0..4 {
+            driver.step(ManualInstant::from_nanos(1)).unwrap();
+        }
+        admitted.try_recv().unwrap().unwrap();
+        let after = driver.host().core().capture_host_checkpoint_v1().unwrap();
+        assert_eq!(after.tick(), scriptbots_core::Tick(1));
+        assert_ne!(
+            after.world_checkpoint().source_digest(),
+            before.world_checkpoint().source_digest()
+        );
+    }
+
+    #[test]
     fn browser_brain_activity_expiry_and_absent_epoch_come_from_owner_ingress() {
         let (mut driver, _) = ChannelHostDriver::new(test_host(true), fast_options()).unwrap();
         let source = driver.host.core().latest_snapshot();
@@ -4389,9 +5692,14 @@ mod tests {
                 ]),
             )])),
         });
-        let (mut driver, port) =
-            ChannelHostDriver::new(authority_test_host(authority), fast_options())
-                .expect("channel authority driver");
+        let (mut driver, port) = ChannelHostDriver::new(
+            authority_test_host(
+                authority,
+                HostCoreOptions::default().archived_command_capacity,
+            ),
+            fast_options(),
+        )
+        .expect("channel authority driver");
 
         let (first_reply, first_receipt) = std::sync::mpsc::channel();
         port.sender
@@ -4592,8 +5900,48 @@ mod tests {
     }
 
     #[test]
+    fn settled_channel_receipts_do_not_reload_evicted_command_authority() {
+        let first_id = CommandId::new(71);
+        let authority = Arc::new(ScriptedChannelAuthority {
+            outcomes: Mutex::new(HashMap::from([
+                (
+                    first_id,
+                    VecDeque::from([
+                        CommandAuthorityLookup::Claimed,
+                        CommandAuthorityLookup::Failed(crate::CommandAuthorityLookupFailure::Busy),
+                    ]),
+                ),
+                (
+                    CommandId::new(72),
+                    VecDeque::from([CommandAuthorityLookup::Claimed]),
+                ),
+            ])),
+        });
+        let (mut driver, mut port) =
+            ChannelHostDriver::new(authority_test_host(authority, 1), fast_options()).unwrap();
+        for (id, now) in [(71, 0), (72, 2)] {
+            let receipt = queue_command(&port, id, HostCommand::Pause);
+            driver.step(ManualInstant::from_nanos(now)).unwrap();
+            receipt.try_recv().unwrap().unwrap();
+            driver.step(ManualInstant::from_nanos(now + 1)).unwrap();
+        }
+        driver.step(ManualInstant::from_nanos(4)).unwrap();
+        let mirrored = port.command_status(first_id).unwrap().unwrap();
+        assert_eq!(mirrored.journal(), &crate::JournalState::CommittedVolatile);
+        // The second ID evicted the first from the real host archive. Its first
+        // external lookup must still be available to an explicit owner read.
+        assert!(matches!(
+            driver.port.command_status(first_id),
+            Err(HostAccessError::CommandAuthorityLookup {
+                failure: crate::CommandAuthorityLookupFailure::Busy,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn status_board_evicts_finished_first() {
-        let mut board = StatusBoard::default();
+        let mut board = StatusBoard::new(ShutdownCommitRequirement::CommittedVolatile);
         let finished = CommandStatus::rejected(
             CommandId::new(71),
             RejectionReason::Validation {
@@ -4662,7 +6010,10 @@ mod tests {
             archived.application(),
             ApplicationState::Applied(_)
         ));
-        assert!(status_is_finished(&archived));
+        assert!(status_is_finished(
+            &archived,
+            ShutdownCommitRequirement::CommittedVolatile
+        ));
 
         // Fresh A displaces terminal B from both retention structures. An
         // archived retry of B then made the old FIFO drop A while the board

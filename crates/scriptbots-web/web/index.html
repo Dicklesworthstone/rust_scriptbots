@@ -84,6 +84,15 @@
         }
 
         #checkpoint-view-status { margin: 0 0 0.65rem; font-size: 0.85rem; overflow-wrap: anywhere; }
+        #local-owner-state {
+            margin: 0;
+            padding: 0.85rem 1rem;
+            border-bottom: 1px solid #f59e0b;
+            background: #451a03;
+            color: #fef3c7;
+            line-height: 1.5;
+            overflow-wrap: anywhere;
+        }
         #sim-container[data-view="checkpoint"] #sim-canvas { cursor: default; }
 
         #stats-panel {
@@ -240,12 +249,19 @@
         #experiment-form input, #experiment-form textarea { box-sizing: border-box; width: 100%; min-width: 0; background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 0.25rem; padding: 0.4rem; }
         #experiment-form textarea { resize: vertical; font-family: ui-monospace, monospace; font-size: 0.75rem; }
         #experiment-form details { font-size: 0.75rem; }
+        #experiment-plan-review pre, #experiment-recovery-request { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow: auto; font-size: 0.7rem; }
         #experiment-lab :focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
         #experiment-form-error, #experiment-batch-error { color: #fbbf24; }
         #experiment-runs { padding-left: 1.15rem; max-height: 30rem; overflow: auto; font-size: 0.75rem; }
         #experiment-runs li { padding: 0.5rem 0; border-bottom: 1px solid #334155; overflow-wrap: anywhere; }
         #experiment-runs p { margin: 0.25rem 0; }
-        #experiment-comparison { margin-top: 0.6rem; padding: 0.6rem; background: #101b2e; border: 1px solid #334155; border-radius: 0.35rem; }
+        #experiment-comparison, #experiment-comparison-family { margin-top: 0.6rem; padding: 0.6rem; background: #101b2e; border: 1px solid #334155; border-radius: 0.35rem; }
+        #experiment-family-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.4rem; margin: 0.5rem 0; border: 1px solid #475569; padding: 0.5rem; }
+        #experiment-family-metrics label { display: flex; align-items: center; gap: 0.3rem; font-size: 0.7rem; overflow-wrap: anywhere; }
+        #experiment-family-metrics input { width: auto; flex-shrink: 0; }
+        .experiment-family-table { overflow-x: auto; }
+        .experiment-family-table table { border-collapse: collapse; font-size: 0.7rem; }
+        .experiment-family-table th, .experiment-family-table td { border: 1px solid #334155; padding: 0.4rem; text-align: left; min-width: 5rem; }
         #checkpoint-lab { border: 1px solid #334155; border-radius: 0.5rem; padding: 0.75rem; }
         #checkpoint-lab summary { cursor: pointer; font-weight: 700; }
         #checkpoint-lab p { font-size: 0.75rem; overflow-wrap: anywhere; }
@@ -255,7 +271,7 @@
         #lab-branch-form, #lab-branch-form fieldset { display: grid; gap: 0.5rem; }
         #lab-branch-form fieldset { border: 1px solid #334155; border-radius: 0.35rem; margin: 0; }
         #lab-branch-form label { display: grid; gap: 0.25rem; }
-        #lab-branch-form input { box-sizing: border-box; width: 100%; background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 0.25rem; padding: 0.4rem; }
+        #lab-branch-form input, #lab-replay-tick { box-sizing: border-box; width: 100%; background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 0.25rem; padding: 0.4rem; }
         #lab-notice, #lab-form-error { color: #fbbf24; }
         #lab-checkpoint-detail, #lab-branch-detail, #lab-artifact-detail { white-space: pre-line; }
         #lab-study-report { margin-top: 0.75rem; padding: 0.65rem; border: 1px solid #334155; border-radius: 0.4rem; background: #101b2e; overflow-x: auto; }
@@ -263,6 +279,18 @@
         #lab-study-report table { width: 100%; border-collapse: collapse; font-size: 0.72rem; }
         #lab-study-report th, #lab-study-report td { text-align: left; vertical-align: top; padding: 0.35rem; border-bottom: 1px solid #334155; }
         #lab-study-report ul { padding-left: 1.1rem; font-size: 0.75rem; }
+        #lab-study-trajectories { margin-top: 0.75rem; padding: 0.65rem; border: 1px solid #334155; border-radius: 0.4rem; background: #101b2e; overflow-x: auto; }
+        #lab-study-trajectories label { display: grid; gap: 0.3rem; font-size: 0.8rem; }
+        #lab-study-trajectories table { width: 100%; border-collapse: collapse; font-size: 0.72rem; font-variant-numeric: tabular-nums; }
+        #lab-study-trajectories th, #lab-study-trajectories td { text-align: left; padding: 0.35rem; border-bottom: 1px solid #334155; }
+        #lab-study-trajectories caption { text-align: left; margin: 0.7rem 0 0.3rem; }
+        #lab-study-trajectories .trajectory-chart { display: block; width: 100%; height: auto; min-width: 300px; }
+        #lab-study-trajectories .trajectory-chart text { font-size: 16px; }
+        #lab-study-trajectories input[type="range"] { width: 100%; }
+        #lab-study-trajectories .trajectory-tick-controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(5rem, 1.3fr) minmax(0, 1fr); gap: 0.35rem; align-items: center; }
+        #lab-study-trajectories .trajectory-tick-controls button { padding: 0.4rem; font-size: 0.72rem; }
+        #lab-study-trajectories input[type="number"] { width: 100%; min-width: 0; box-sizing: border-box; background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 0.25rem; padding: 0.4rem; }
+        #lab-study-trajectories :focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
         #inspector-signals { max-height: 24rem; overflow: auto; }
         #inspector-signals table { width: 100%; font-size: 0.75rem; border-collapse: collapse; }
         #inspector-signals th { text-align: left; font-weight: 400; }
@@ -290,12 +318,14 @@
             transform: none;
         }
 
-        #remote-status, #remote-playback, #remote-receipt {
+        #remote-status, #remote-playback, #remote-receipt, #remote-command-history-summary, #remote-command-recovery-status, #remote-command-recovery-help, #remote-batch-status, #remote-batch-progress, #remote-batch-receipts {
             font-size: 0.75rem;
             overflow-wrap: anywhere;
         }
 
-        #remote-events {
+        #remote-command-history { width: 100%; min-width: 0; box-sizing: border-box; }
+
+        #remote-events, #narrative-search-results, #narrative-context-results {
             max-height: 20rem;
             overflow: auto;
             margin: 0;
@@ -306,7 +336,21 @@
         #narrative-timeline { border: 1px solid #334155; border-radius: 0.5rem; padding: 0.75rem; }
         #narrative-timeline p { margin: 0; font-size: 0.75rem; overflow-wrap: anywhere; }
         #narrative-gap { color: #fbbf24; }
-        #remote-events li { margin: 0.5rem 0; overflow-wrap: anywhere; }
+        #remote-events li, #narrative-investigation li { margin: 0.5rem 0; overflow-wrap: anywhere; }
+        #narrative-investigation li button { margin-left: 0.4rem; }
+        #narrative-query-controls { min-width: 0; margin-top: 0.5rem; }
+        .population-history-table { max-height: 24rem; max-width: 100%; overflow: auto; }
+        .population-history-table table { border-collapse: collapse; font-size: 0.75rem; width: 100%; }
+        .population-history-table caption { text-align: left; overflow-wrap: anywhere; padding: 0.5rem 0; }
+        .population-history-table th, .population-history-table td {
+            border-bottom: 1px solid #334155; padding: 0.4rem; text-align: right; white-space: nowrap;
+        }
+        .population-history-table th { position: sticky; top: 0; background: #0f172a; }
+        #narrative-event-actions { border: 0; padding: 0; margin: 0; min-width: 0; }
+        #remote-events button { text-align: left; width: 100%; }
+        #narrative-timeline:not([data-mode="remote"]) #narrative-replay-help { display: none; }
+        #remote-batch-receipts { max-height: 16rem; overflow: auto; padding-left: 1.2rem; }
+        #remote-batch-receipts li { margin: 0.5rem 0; }
 
         #remote-overlay {
             position: absolute;
@@ -397,6 +441,7 @@
     <div id="mismatch-banner" role="alert" aria-live="polite"></div>
     <main>
         <section id="sim-container">
+            <p id="local-owner-state" role="status" aria-live="polite" hidden></p>
             <canvas id="sim-canvas" width="1280" height="720" tabindex="0" aria-label="Simulation canvas. Click a creature to inspect; drag to pan; scroll or plus/minus to zoom; arrows pan; Home fits; F follows; Escape clears selection."></canvas>
             <div id="remote-overlay" role="status" hidden>Waiting for a remote canvas frame…</div>
             <section id="checkpoint-view" aria-label="Saved-world review" hidden>
@@ -547,6 +592,28 @@
                     Simulation speed (0 pauses)
                     <input id="steps-per-frame" type="range" min="0" max="8" step="1" value="2" />
                 </label>
+                <section id="owner-pause-rules" aria-labelledby="pause-rules-title">
+                    <h3 id="pause-rules-title">Playback and automatic pause</h3>
+                    <p id="pause-rule-reason" role="status" aria-live="polite">Waiting for the owner.</p>
+                    <div class="inspector-actions">
+                        <button id="pause-rule-run" type="button" disabled>Run</button>
+                        <button id="pause-rule-pause" type="button" disabled>Pause</button>
+                        <button id="pause-rule-step" type="button" disabled>Step once</button>
+                    </div>
+                    <form id="pause-rule-form">
+                        <label><input id="pause-rule-spike" type="checkbox" disabled /> Pause on a spike hit</label>
+                        <label>Maximum age at or above
+                            <input id="pause-rule-age" type="number" min="0" max="4294967295" step="1" placeholder="Off" disabled />
+                        </label>
+                        <label>Population at or below
+                            <input id="pause-rule-population" type="number" min="0" max="4294967295" step="1" placeholder="Off" disabled />
+                        </label>
+                        <p>Leave a threshold empty to disable it. Run continues past the current trigger.</p>
+                        <button id="pause-rule-apply" type="submit" disabled>Apply pause rules</button>
+                        <button id="pause-rule-reload" type="button" disabled>Load current rules</button>
+                        <p id="pause-rule-feedback" role="status" aria-live="polite"></p>
+                    </form>
+                </section>
                 <label>
                     Population
                     <input id="population" type="range" min="32" max="1024" step="32" value="256" />
@@ -599,12 +666,48 @@
                 <button id="remote-local" type="button" disabled>Return to Local Simulation</button>
                 <div id="remote-status" role="status" aria-live="polite">Running locally in this browser.</div>
                 <div id="remote-playback" role="status"></div>
+                <p id="remote-owner-state" role="status" aria-live="polite" hidden></p>
                 <button id="remote-pause" type="button" disabled>Pause Server</button>
                 <button id="remote-resume" type="button" disabled>Resume Server</button>
                 <button id="remote-step" type="button" disabled>Step Server Once</button>
+                <label for="remote-command-history">Retained command
+                    <select id="remote-command-history" aria-describedby="remote-command-history-summary" disabled>
+                        <option value="">No retained remote commands</option>
+                    </select>
+                </label>
+                <p id="remote-command-history-summary" role="status" aria-live="polite">No remote commands in this page. Saved unresolved references can be reopened below; no commands are repeated.</p>
                 <button id="remote-refresh" type="button" disabled>Refresh Command Outcome</button>
-                <button id="remote-retry" type="button" disabled>Retry Last Command with Same ID</button>
+                <button id="remote-retry" type="button" disabled>Recover Command Outcome</button>
                 <div id="remote-receipt" role="status" aria-live="polite"></div>
+                <p id="remote-command-recovery-status" role="status" aria-live="polite">Checking this tab for unresolved command references…</p>
+                <button id="remote-command-recovery-connect" type="button" disabled>Reconnect Saved Commands</button>
+                <button id="remote-command-recovery-save" type="button" hidden disabled>Retry Saving References</button>
+                <button id="remote-command-recovery-clear" type="button" aria-describedby="remote-command-recovery-help" disabled>Forget Command References</button>
+                <p id="remote-command-recovery-help">Forgetting disconnects the command client and discards its lookup keys. It does not cancel or repeat any server action. Resolve uncertain commands before forgetting them.</p>
+                <details id="remote-step-batch">
+                    <summary>Run a batch of server steps</summary>
+                    <p>Each step keeps its own outcome. Run continues for up to 10 seconds; resume the same batch to continue. Pausing continuation stops new requests but cannot undo a submitted step.</p>
+                    <label>Number of steps
+                        <input id="remote-batch-count" type="number" min="1" max="100000" step="1" value="100" />
+                    </label>
+                    <button id="remote-batch-run" type="button" disabled>Run New Batch</button>
+                    <button id="remote-batch-resume" type="button" disabled>Resume Retained Batch</button>
+                    <button id="remote-batch-pause" type="button" disabled>Pause Batch Continuation</button>
+                    <label>Retained batch ID
+                        <input id="remote-batch-id" type="text" spellcheck="false" autocomplete="off" />
+                    </label>
+                    <button id="remote-batch-open" type="button" disabled>Open Batch ID</button>
+                    <button id="remote-batch-recovery-refresh" type="button" disabled>Refresh Saved Batch Reference</button>
+                    <button id="remote-batch-clear" type="button" disabled>Clear Batch Reference</button>
+                    <p>Refresh rereads this tab's saved batch reference before you retry or clear it. Copy the batch ID before clearing its reference. Clearing this panel does not cancel or undo server work. IDs belong to this server process; an unavailable ID never starts a replacement run.</p>
+                    <p id="remote-batch-status" role="status" aria-live="polite"></p>
+                    <p id="remote-batch-progress"></p>
+                    <button id="remote-batch-refresh" type="button" disabled>Refresh Batch Outcome</button>
+                    <button id="remote-batch-first" type="button" disabled>First Receipt Page</button>
+                    <button id="remote-batch-latest" type="button" disabled>Latest Receipt</button>
+                    <button id="remote-batch-next" type="button" disabled>Next Receipt Page</button>
+                    <ol id="remote-batch-receipts" aria-label="Step batch receipts"></ol>
+                </details>
             </div>
             <details id="experiment-lab" class="controls">
                 <summary>Matched-seed experiments</summary>
@@ -620,9 +723,10 @@
                 <button id="experiment-catalog-next" type="button" disabled>Next catalog page</button>
                 <p id="experiment-catalog-detail"></p>
                 <p id="experiment-capacity"></p>
-                <h3>Create a two-arm experiment</h3>
+                <h3>Create a matched-seed experiment</h3>
                 <p>Each arm starts fresh worlds from the runner's defaults plus its overrides, using the same seed set. These runs do not start from the current canvas or a saved checkpoint. The current world stays separate.</p>
                 <form id="experiment-form">
+                    <div id="experiment-plan-tools"></div>
                     <label>Experiment ID (optional)
                         <input id="experiment-id" type="text" maxlength="128" pattern="[A-Za-z0-9_-]+" placeholder="Host assigns an ID when blank" />
                     </label>
@@ -639,54 +743,11 @@
                     <label>Maximum simultaneous runs
                         <input id="experiment-concurrency" type="number" min="1" max="8" step="1" value="1" required />
                     </label>
-                    <fieldset>
-                        <legend>Baseline arm</legend>
-                        <label>Arm ID
-                            <input id="experiment-baseline-id" type="text" pattern="[A-Za-z0-9_-]+" maxlength="64" value="baseline" required />
-                        </label>
-                        <label>Brain family
-                            <select id="experiment-baseline-family">
-                                <option value="mlp" selected>MLP baseline</option>
-                                <option value="dwraon">DWRAON baseline</option>
-                                <option value="neuroflow">NeuroFlow (requires host support)</option>
-                                <option value="assembly">Assembly (experimental)</option>
-                                <option value="ft">Ft</option>
-                            </select>
-                        </label>
-                        <details>
-                            <summary>Baseline configuration and schedule</summary>
-                            <label>Initial overrides (JSON object)
-                                <textarea id="experiment-baseline-config" rows="3" maxlength="16384" spellcheck="false">{"population_minimum":20}</textarea>
-                            </label>
-                            <label>Scheduled changes (JSON array)
-                                <textarea id="experiment-baseline-schedule" rows="3" maxlength="16384" spellcheck="false">[]</textarea>
-                            </label>
-                        </details>
-                    </fieldset>
-                    <fieldset>
-                        <legend>Challenger arm</legend>
-                        <label>Arm ID
-                            <input id="experiment-challenger-id" type="text" pattern="[A-Za-z0-9_-]+" maxlength="64" value="challenger" required />
-                        </label>
-                        <label>Brain family
-                            <select id="experiment-challenger-family">
-                                <option value="mlp">MLP baseline</option>
-                                <option value="dwraon" selected>DWRAON baseline</option>
-                                <option value="neuroflow">NeuroFlow (requires host support)</option>
-                                <option value="assembly">Assembly (experimental)</option>
-                                <option value="ft">Ft</option>
-                            </select>
-                        </label>
-                        <details>
-                            <summary>Challenger configuration and schedule</summary>
-                            <label>Initial overrides (JSON object)
-                                <textarea id="experiment-challenger-config" rows="3" maxlength="16384" spellcheck="false">{"population_minimum":20}</textarea>
-                            </label>
-                            <label>Scheduled changes (JSON array)
-                                <textarea id="experiment-challenger-schedule" rows="3" maxlength="16384" spellcheck="false">[]</textarea>
-                            </label>
-                        </details>
-                    </fieldset>
+                    <h4>Experiment arms</h4>
+                    <p>Compare 2–8 brain families or treatments. Every arm receives every shared seed. Add an arm, or duplicate an existing arm before changing one setting. Arm order is preserved in the submitted plan.</p>
+                    <p id="experiment-arm-summary" role="status" aria-live="polite"></p>
+                    <div id="experiment-arms"></div>
+                    <button id="experiment-arm-add" type="button">Add arm</button>
                     <p>Keep initial overrides identical to compare only brain families. NeuroFlow uses the experiment defaults for architecture and activation; this form does not sweep those settings. The host must include NeuroFlow support. Configuration keys may use dotted paths. The host validates supported configuration and refuses seed or recording-policy changes in overrides.</p>
                     <p>Schedule example: <code>[{"tick":100,"set":{"food_growth_rate":0.001}}]</code>. Use ordered ticks within the horizon and numeric live settings; changes at the same tick keep their order.</p>
                     <button id="experiment-launch" type="submit" disabled>Create matched-seed experiment</button>
@@ -694,6 +755,17 @@
                 <p id="experiment-form-error" role="alert"></p>
                 <p id="experiment-admission" role="status"></p>
                 <button id="experiment-retry" type="button" disabled>Retry exact request</button>
+                <button id="experiment-forget" type="button" disabled>Forget unconfirmed request in this tab</button>
+                <details id="experiment-recovery">
+                    <summary>Recover unresolved experiment requests</summary>
+                    <p id="experiment-recovery-help">This tab retains original requests when admission is unconfirmed. Reconnect to the same endpoint and owner session, then explicitly retry the original request. After a host restart, inspect its experiment catalog; an earlier session's request is never sent to a replacement owner. Forgetting a reference does not cancel, repeat, or remove work on the host.</p>
+                    <button id="experiment-recovery-refresh" type="button" disabled>Refresh recovery storage</button>
+                    <label for="experiment-recovery-select">Retained original request</label>
+                    <select id="experiment-recovery-select" disabled><option value="">No unresolved references observed</option></select>
+                    <p id="experiment-recovery-detail" role="status" aria-live="polite"></p>
+                    <pre id="experiment-recovery-request" aria-label="Original experiment inputs" tabindex="0" hidden></pre>
+                    <button id="experiment-recovery-forget" type="button" aria-describedby="experiment-recovery-help" disabled>Forget selected reference</button>
+                </details>
                 <h3>Observed runs</h3>
                 <p id="experiment-status" role="status"></p>
                 <p id="experiment-batch-error"></p>
@@ -733,13 +805,32 @@
                 </label>
                 <button id="experiment-compare" type="button" disabled>Compare completed arms</button>
                 <section id="experiment-comparison" aria-label="Observed paired comparison" hidden></section>
+                <h3>Whole-experiment report</h3>
+                <p>Compare every other arm against one baseline after all runs finish. Choose the endpoints before requesting one jointly corrected report. Every arm keeps the complete matched seed cohort.</p>
+                <label>Report baseline arm
+                    <select id="experiment-family-baseline" disabled></select>
+                </label>
+                <fieldset id="experiment-family-metrics"><legend>Endpoints in this analysis</legend></fieldset>
+                <p id="experiment-family-scope" role="status" aria-live="polite"></p>
+                <button id="experiment-compare-family" type="button" disabled>Compare whole experiment</button>
+                <section id="experiment-comparison-family" aria-label="Last observed whole-experiment report" hidden></section>
                 <button id="experiment-export" type="button" disabled>Export browser observation JSON</button>
-                <p id="experiment-export-status" role="status">Exports retain observed status and comparison. A matching admitted request is included only when this browser still has it. This export is separate from the server's run bundles.</p>
+                <p id="experiment-export-status" role="status">Exports retain observed status, the paired comparison and the complete whole-experiment report. A matching admitted request is included only when this browser still has it. This export is separate from the server's run bundles.</p>
             </details>
             <details id="checkpoint-lab" class="controls">
                 <summary>Saved-world experiments</summary>
                 <p id="lab-source" role="status">Connect to a remote server to save and study an evolved world.</p>
-                <p id="lab-notice" role="status" aria-live="polite"></p>
+                <p id="lab-notice" role="status" aria-live="polite" tabindex="-1"></p>
+                <p id="lab-recovery-warning" role="status" aria-live="polite"></p>
+                <details>
+                    <summary>Recover original requests</summary>
+                    <p>This tab retains unconfirmed saves and study requests across reloads. Reconnect to the same endpoint and owner session, then explicitly retry the original request. A host restart requires inspecting its retained checkpoints and studies; old requests are never sent to the new owner automatically.</p>
+                    <button id="lab-recovery-refresh" type="button" disabled>Refresh recovery storage</button>
+                    <label for="lab-recovery-select">Retained retry reference</label>
+                    <select id="lab-recovery-select" disabled><option value="">No reference selected</option></select>
+                    <p id="lab-recovery-detail" role="status" style="overflow-wrap: anywhere;"></p>
+                    <button id="lab-recovery-forget" type="button" disabled>Forget selected retry reference</button>
+                </details>
                 <h3>Reopen a retained study</h3>
                 <p>Find studies retained by this host, including after a reconnect or restart. Opening a study reads its status and available results.</p>
                 <div class="inspector-actions">
@@ -755,8 +846,10 @@
                 <div class="inspector-actions">
                     <button id="lab-checkpoint-save" type="button" disabled>Save server checkpoint</button>
                     <button id="lab-checkpoint-retry" type="button" disabled>Retry same save</button>
+                    <button id="lab-checkpoint-forget" type="button" disabled>Forget save retry reference</button>
                     <button id="lab-checkpoint-refresh" type="button" disabled>Refresh checkpoints</button>
                 </div>
+                <p id="lab-save-recovery" role="status" aria-live="polite" style="overflow-wrap: anywhere;"></p>
                 <label for="lab-checkpoint-select">Study source</label>
                 <select id="lab-checkpoint-select" disabled><option value="">No checkpoints loaded</option></select>
                 <div class="inspector-actions">
@@ -771,6 +864,26 @@
                     <p>Continuing locally replaces your retained browser world after validation and disconnects this viewer. The server keeps running independently. Original host commands, scheduled changes and durable history stay on the server. Unsupported brain families or scientific state leave both worlds intact.</p>
                 </div>
                 <p>Review draws the saved agents and environment without changing the server. Return to live before controlling, inspecting or starting a study. Births, deaths and tick rate are unavailable for a saved state.</p>
+                <label for="lab-replay-tick">Historical target tick</label>
+                <input id="lab-replay-tick" type="text" inputmode="numeric" maxlength="20" pattern="0|[1-9][0-9]*"
+                    aria-describedby="lab-replay-help" autocomplete="off" disabled />
+                <div class="inspector-actions">
+                    <button id="lab-replay-back-ten" type="button" disabled aria-label="Decrease replay target by ten ticks">−10</button>
+                    <button id="lab-replay-back-one" type="button" disabled aria-label="Decrease replay target by one tick">−1</button>
+                    <button id="lab-replay-forward-one" type="button" disabled aria-label="Increase replay target by one tick">+1</button>
+                    <button id="lab-replay-forward-ten" type="button" disabled aria-label="Increase replay target by ten ticks">+10</button>
+                    <button id="lab-replay-seek" type="button" disabled>Seek historical tick</button>
+                </div>
+                <p id="lab-replay-help">Choose a tick at or after the saved source, then seek explicitly. Later ticks require the server to verify the complete captured interval, within its replay limit. Missing history or an unsupported interval leaves the displayed world intact. This browser displays exact ticks only through 9007199254740991.</p>
+                <button id="lab-package-download" type="button" disabled>Download selected recording</button>
+                <h3>Review a portable recording</h3>
+                <p>Each reconstruction sends your .sbreplay file to the connected host. It replays the file's inputs and checks its endpoint digest. You can review a recording from a different host.</p>
+                <label for="lab-package-file">Recording (up to 32 MiB)</label>
+                <input id="lab-package-file" type="file" accept=".sbreplay" />
+                <label for="lab-package-tick">Target tick (leave empty for the saved cut)</label>
+                <input id="lab-package-tick" type="text" inputmode="numeric" maxlength="20" />
+                <p id="lab-package-helper">Connect to a native host to reconstruct a file.</p>
+                <button id="lab-package-submit" type="button" disabled>Send file and reconstruct</button>
                 <h3>2. Run a future from that state</h3>
                 <p>An unchanged future runs one trajectory. A treatment runs alongside an unchanged control from the same saved state. Both run independently of the live world.</p>
                 <form id="lab-branch-form">
@@ -786,9 +899,18 @@
                             <option value="drought">Drought versus unchanged control</option>
                             <option value="resource_shock">Food shock versus unchanged control</option>
                             <option value="temperature">Temperature stress versus unchanged control</option>
+                            <option value="cooperation">Cooperation versus unchanged control</option>
                             <option value="closed_world">Population injection policy versus control</option>
+                            <option value="archive">Archived genomes versus unchanged control</option>
                         </select>
                     </label>
+                    <fieldset data-lab-kinds="drought resource_shock temperature cooperation closed_world archive" hidden disabled>
+                        <legend>Treatment timing</legend>
+                        <label for="lab-treatment-delay">Wait before treatment (ticks)
+                            <input id="lab-treatment-delay" type="number" min="0" max="9999" step="1" value="0" aria-describedby="lab-treatment-delay-help" required />
+                        </label>
+                        <p id="lab-treatment-delay-help">Zero applies the treatment at the saved tick. A delay lets both futures evolve first and must be shorter than the future tick horizon.</p>
+                    </fieldset>
                     <fieldset data-lab-kinds="drought" hidden disabled>
                         <legend>Whole-world drought</legend>
                         <label for="lab-drought-ticks">Drought duration (ticks)
@@ -816,6 +938,25 @@
                             <input id="lab-comfort-band" type="number" min="0" step="any" value="0.1" required />
                         </label>
                     </fieldset>
+                    <fieldset data-lab-kinds="cooperation" hidden disabled>
+                        <legend>Sharing and reproduction</legend>
+                        <p>These settings change the treatment only. The control retains the saved configuration.</p>
+                        <label for="lab-sharing-rate">Legacy sharing fraction (recorded only, 0–1)
+                            <input id="lab-sharing-rate" type="number" min="0" max="1" step="any" value="0.9" aria-describedby="lab-sharing-rate-help" required />
+                        </label>
+                        <p id="lab-sharing-rate-help">Current sharing behavior uses the transfer amount and distance below. The legacy fraction is retained in the study but does not change transfers.</p>
+                        <label for="lab-transfer-rate">Energy transferred during sharing
+                            <input id="lab-transfer-rate" type="number" min="0" step="any" value="0.5" required />
+                        </label>
+                        <label for="lab-sharing-distance">Sharing distance (positive world units)
+                            <input id="lab-sharing-distance" type="number" min="1e-45" step="any" value="40" aria-describedby="lab-sharing-distance-help" required />
+                        </label>
+                        <p id="lab-sharing-distance-help">Use a positive distance. Set the transfer amount to zero to disable sharing.</p>
+                        <label for="lab-partner-chance">Crossover partner chance (optional, 0–1)
+                            <input id="lab-partner-chance" type="number" min="0" max="1" step="any" placeholder="Keep saved value" aria-describedby="lab-partner-chance-help" />
+                        </label>
+                        <p id="lab-partner-chance-help">Leave blank to keep the saved partner chance. Zero is an explicit override for the treatment.</p>
+                    </fieldset>
                     <fieldset data-lab-kinds="closed_world" hidden disabled>
                         <legend>Population injection policy</legend>
                         <label for="lab-closed">Policy for treatment
@@ -825,15 +966,28 @@
                             </select>
                         </label>
                     </fieldset>
+                    <fieldset data-lab-kinds="archive" hidden disabled>
+                        <legend>Restore archived genomes</legend>
+                        <p>Requires a complete checkpoint with an active behavioral archive. The treatment restores genomes from up to the requested number of highest-quality occupied cells; the control starts from the same saved state without resurrection.</p>
+                        <label for="lab-archive-count">Maximum archived cells to restore (1–1000)
+                            <input id="lab-archive-count" type="number" min="1" max="1000" step="1" value="1" required />
+                        </label>
+                        <label for="lab-archive-seed">Placement seed
+                            <input id="lab-archive-seed" type="number" min="0" max="4294967295" step="1" value="42" required />
+                        </label>
+                        <p>The seed determines positions across the saved world. The host checks the archive and population limits before accepting the study.</p>
+                    </fieldset>
                     <button id="lab-branch-launch" type="submit" disabled>Run study from selected checkpoint</button>
                     <p id="lab-form-error" role="status"></p>
                 </form>
                 <p id="lab-branch-detail" role="status" aria-live="polite">No study launched in this view.</p>
                 <div class="inspector-actions">
                     <button id="lab-branch-retry" type="button" disabled>Retry same study request</button>
+                    <button id="lab-branch-forget" type="button" disabled>Forget study retry reference</button>
                     <button id="lab-branch-refresh" type="button" disabled>Refresh study status</button>
                     <button id="lab-branch-cancel" type="button" disabled>Cancel study</button>
                 </div>
+                <p id="lab-study-recovery" role="status" aria-live="polite" style="overflow-wrap: anywhere;"></p>
                 <h3>3. Inspect and reproduce the result</h3>
                 <p>The completed report compares observed outcomes and records its exact source. One saved trajectory is descriptive evidence; independent replication requires multiple starting seeds.</p>
                 <div class="inspector-actions">
@@ -841,6 +995,9 @@
                     <button id="lab-report-download" type="button" disabled>Download completed study report</button>
                 </div>
                 <section id="lab-study-report" aria-label="Verified study results" hidden></section>
+                <button id="lab-trajectories-preview" type="button" disabled>Explore recorded trajectories</button>
+                <p>Read the study results, then compare every recorded tick for population, ground food, energy and health.</p>
+                <section id="lab-study-trajectories" aria-label="Recorded study trajectories" hidden></section>
                 <div class="inspector-actions">
                     <button id="lab-artifact-refresh" type="button" disabled>List study files</button>
                     <button id="lab-artifact-first" type="button" disabled>First files page</button>
@@ -859,7 +1016,121 @@
                 <p id="narrative-retention"></p>
                 <p id="narrative-gap" role="status"></p>
                 <button id="narrative-refresh" type="button" disabled>Refresh local history</button>
-                <ul id="remote-events" aria-label="Observed scientific narrative events" aria-live="polite"></ul>
+                <p id="narrative-replay-help">Select an event to review its world at that tick. Replay requires an earlier or same-tick checkpoint saved by the connected host.</p>
+                <fieldset id="narrative-event-actions" aria-label="Scientific events" disabled>
+                    <ul id="remote-events" aria-label="Observed scientific narrative events" aria-live="polite"></ul>
+                </fieldset>
+                <details id="population-evidence">
+                    <summary>Open a population comparison file</summary>
+                    <label>Saved comparison <input id="population-evidence-file" type="file" accept=".json,application/json"></label>
+                    <label>Comparison metric
+                        <select id="population-evidence-metric" disabled>
+                            <option value="agent_count">Population</option>
+                            <option value="births">Births</option>
+                            <option value="deaths">Deaths</option>
+                            <option value="total_energy">Total energy</option>
+                            <option value="average_energy">Mean energy</option>
+                            <option value="average_health">Mean health</option>
+                        </select>
+                    </label>
+                    <label><input id="population-evidence-unpaired" type="checkbox" disabled> Include ticks recorded in only one window</label>
+                    <button id="population-evidence-clear" type="button" disabled>Clear file</button>
+                    <p id="population-evidence-status" role="status" aria-live="polite"></p>
+                    <p id="population-evidence-summary" role="status" aria-live="polite"></p>
+                    <div id="population-evidence-results" class="population-history-table" role="region" aria-label="Population comparison from file" tabindex="0"></div>
+                </details>
+                <details id="narrative-investigation" hidden>
+                    <summary>Investigate recorded populations and events</summary>
+                    <fieldset id="narrative-query-controls" class="controls">
+                        <legend>Event source</legend>
+                        <h3>Find a stored run</h3>
+                        <p>Browse runs in this server's narrative database, then explicitly choose one for your search. These records are separate from the live canvas and matched-seed experiment catalog.</p>
+                        <button id="narrative-runs-refresh" type="button">Refresh stored runs</button>
+                        <button id="narrative-runs-first" type="button" disabled>First run page</button>
+                        <button id="narrative-runs-next" type="button" disabled>Next run page</button>
+                        <p id="narrative-runs-status" role="status" aria-live="polite">Refresh stored runs to discover their exact IDs.</p>
+                        <label>Run on this page
+                            <select id="narrative-runs-select" disabled><option value="">Choose a stored run</option></select>
+                        </label>
+                        <p id="narrative-runs-detail"></p>
+                        <button id="narrative-runs-use" type="button" disabled>Use selected run</button>
+                        <label>Stored run ID (optional)
+                            <input id="narrative-run" type="text" maxlength="32" placeholder="32 lowercase hex digits">
+                        </label>
+                        <p id="narrative-run-scope">A blank run ID uses the server's default source. A database with multiple runs requires an explicit ID.</p>
+                        <label>Island (optional)
+                            <input id="narrative-island" type="text" inputmode="numeric" maxlength="10" placeholder="All islands">
+                        </label>
+                        <p id="narrative-island-scope">A blank island includes all available islands in the selected run.</p>
+                        <h4>Recorded islands</h4>
+                        <p>Choose or enter a stored run above, then discover its islands and the evidence retained for each one. Loading a page does not change your search.</p>
+                        <button id="narrative-islands-refresh" type="button" disabled>Discover islands in this run</button>
+                        <button id="narrative-islands-first" type="button" disabled>First island page</button>
+                        <button id="narrative-islands-next" type="button" disabled>Next island page</button>
+                        <p id="narrative-islands-status" role="status" aria-live="polite">Choose a stored run to discover its islands.</p>
+                        <label>Island on this page
+                            <select id="narrative-islands-select" disabled><option value="">Choose a recorded island</option></select>
+                        </label>
+                        <p id="narrative-islands-detail"></p>
+                        <button id="narrative-islands-use" type="button" disabled>Use selected island</button>
+                        <h4>Recorded population</h4>
+                        <p>Choose an exact run and island above, then inspect population, birth, death, energy and health summaries from any recorded period. Rows use actual recorded ticks; gaps between samples remain gaps. Births and deaths belong to each recorded summary, not the interval between rows.</p>
+                        <label>Summaries per window
+                            <select id="narrative-population-limit">
+                                <option value="64">64 summaries</option>
+                                <option value="128">128 summaries</option>
+                                <option value="256">256 summaries</option>
+                            </select>
+                        </label>
+                        <label>Through tick (inclusive, optional)
+                            <input id="narrative-population-through" type="text" inputmode="numeric" maxlength="20" placeholder="Newest recorded summaries">
+                        </label>
+                        <button id="narrative-population-load" type="button" disabled>Load recorded population</button>
+                        <button id="narrative-population-older" type="button" disabled>Older summaries</button>
+                        <button id="narrative-population-back" type="button" disabled>Back to previous window</button>
+                        <button id="narrative-population-newest" type="button" disabled>Newest summaries</button>
+                        <button id="narrative-population-cancel" type="button" disabled>Cancel population read</button>
+                        <p>Enter a tick to inspect summaries at or before it. Older summaries continues from the oldest displayed observation; Back revisits recent window selections. Search results can open population history at an event’s exact tick.</p>
+                        <p id="narrative-population-status" role="status" aria-live="polite">Choose an exact stored run and island to read their recorded population.</p>
+                        <div id="narrative-population-results" class="population-history-table" role="region" aria-label="Recorded population summaries" tabindex="0"></div>
+                        <p>This view reads retained evidence and does not confirm a complete history, a finished run or durable storage. Use “Events at tick” to investigate an observed change in the same population.</p>
+                        <h4>Compare recorded populations</h4>
+                        <p>Pin the displayed window as a baseline, then choose a second run or island. Compare at baseline ticks loads the second population through the last pinned tick.</p>
+                        <button id="narrative-comparison-pin" type="button" disabled>Pin displayed baseline</button>
+                        <button id="narrative-comparison-load" type="button" disabled>Compare at baseline ticks</button>
+                        <button id="narrative-comparison-clear" type="button" disabled>Clear baseline</button>
+                        <label>Comparison metric
+                            <select id="narrative-comparison-metric">
+                                <option value="agent_count">Population</option>
+                                <option value="births">Births</option>
+                                <option value="deaths">Deaths</option>
+                                <option value="total_energy">Total energy</option>
+                                <option value="average_energy">Mean energy</option>
+                                <option value="average_health">Mean health</option>
+                            </select>
+                        </label>
+                        <p id="narrative-comparison-status" role="status" aria-live="polite"></p>
+                        <div id="narrative-comparison-results" class="population-history-table" role="region" aria-label="Recorded population comparison" tabindex="0"></div>
+                        <button id="narrative-comparison-export" type="button" disabled>Download comparison evidence</button>
+                        <p id="narrative-comparison-export-status" role="status"></p>
+                        <h4>Narrative events</h4>
+                        <form id="narrative-search-form" class="controls">
+                            <label>Search terms <input id="narrative-query" type="text" maxlength="1024" required></label>
+                            <label>From tick (inclusive) <input id="narrative-from" type="text" inputmode="numeric" maxlength="20"></label>
+                            <label>Before tick (exclusive) <input id="narrative-to" type="text" inputmode="numeric" maxlength="20"></label>
+                            <button type="submit">Search events</button>
+                        </form>
+                        <p id="narrative-search-status" role="status"></p>
+                        <ul id="narrative-search-results" aria-label="Search matches"></ul>
+                        <form id="narrative-context-form" class="controls">
+                            <label>Center tick <input id="narrative-center" type="text" inputmode="numeric" maxlength="20" required></label>
+                            <label>Ticks on either side <input id="narrative-window" type="text" inputmode="numeric" maxlength="5" value="100"></label>
+                            <button type="submit">Show events around tick</button>
+                        </form>
+                        <p id="narrative-context-status" role="status"></p>
+                        <ol id="narrative-context-results" aria-label="Events in chronological order"></ol>
+                    </fieldset>
+                </details>
             </section>
             <details id="intervention-toolbox" class="controls">
                 <summary>Scientific intervention toolbox</summary>
@@ -912,6 +1183,40 @@
                     <button id="intervention-stage" type="submit" disabled>Stage intervention at paused boundary</button>
                     <p id="intervention-form-error" role="status"></p>
                 </form>
+                <fieldset id="local-study">
+                    <legend>Compare ecological treatments on copies of the local world</legend>
+                    <p>Pause the local world and choose an intervention above. Both copies start from that checkpoint. Run a single action or build a schedule, such as a drought followed by a food bloom. Only the treatment receives these actions.</p>
+                    <label for="local-study-ticks">Scientific ticks per arm</label>
+                    <input id="local-study-ticks" type="number" min="1" max="512" step="1" value="64" />
+                    <label for="local-study-delay">Ticks to run before queuing the intervention</label>
+                    <input id="local-study-delay" type="number" min="0" max="63" step="1" value="0" required />
+                    <div class="inspector-actions">
+                      <button id="local-study-add" type="button" disabled>Add selected intervention to schedule</button>
+                      <button id="local-study-clear" type="button" disabled>Clear schedule</button>
+                    </div>
+                    <p id="local-study-schedule-status" role="status" aria-live="polite">No saved schedule entries. Run uses the selected intervention and delay above. Add entries to compare a sequence.</p>
+                    <ol id="local-study-schedule" aria-label="Ordered treatment schedule"></ol>
+                    <button id="local-study-run" type="button" disabled>Run local comparison</button>
+                    <button id="local-study-cancel" type="button" disabled>Cancel comparison</button>
+                    <p id="local-study-status" role="status" aria-live="polite"></p>
+                    <div id="local-study-samples" hidden>
+                      <label for="local-study-sample">Compare at a recorded tick</label>
+                      <input id="local-study-sample" type="range" min="0" step="1" value="0" />
+                      <output id="local-study-sample-label" for="local-study-sample"></output>
+                    </div>
+                    <table id="local-study-metrics" aria-label="Local study measurements at the selected tick"></table>
+                    <a id="local-study-export" hidden>Download study result (JSON)</a>
+                    <p><a id="local-study-file-export" hidden>Download repeatable study with its saved world</a></p>
+                    <label for="local-study-import">Open a saved comparison (.sbstudy)</label>
+                    <input id="local-study-import" type="file" accept=".sbstudy,application/octet-stream" disabled />
+                    <p id="local-study-file-status" role="status">Choose a saved study to inspect its source and repeat it on independent copies.</p>
+                    <label for="local-study-reference">Compare with a previous result JSON (optional)</label>
+                    <input id="local-study-reference" type="file" accept=".json,application/json" disabled />
+                    <button id="local-study-reference-clear" type="button" disabled>Clear reference result</button>
+                    <p id="local-study-reference-status" role="status">No reference result selected. Repeat will produce a fresh observation.</p>
+                    <button id="local-study-replay" type="button" disabled>Repeat saved comparison</button>
+                    <p>The study file includes the original continuation, complete ordered schedule and tick count. Opening it checks integrity; repeating it runs two separate worlds without changing the canvas. A compatible browser build is required. Results describe one saved world; cross-build equality is not certified.</p>
+                </fieldset>
                 <p id="intervention-request">No intervention request in this owner session.</p>
                 <p id="intervention-receipt" role="status" aria-live="polite"></p>
                 <div class="inspector-actions">

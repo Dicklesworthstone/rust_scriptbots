@@ -1,0 +1,1247 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#030a05">
+  <meta name="description" content="Run ScriptBots in your browser. Follow a creature across the field, open the Observatory, or fork an experiment in Lab.">
+  <link rel="canonical" href="https://scriptbots.org/play/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="ScriptBots">
+  <meta property="og:url" content="https://scriptbots.org/play/">
+  <meta property="og:title" content="Live world · ScriptBots">
+  <meta property="og:description" content="Creatures with heritable brains, evolving live in your browser. Follow one, read the whole population, or change the conditions.">
+  <meta property="og:image" content="https://scriptbots.org/media/share-1200x630.jpg">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="ScriptBots: Run an evolving world. Spiked creatures crossing the Meadow in the live WebGPU simulation.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Live world · ScriptBots">
+  <meta name="twitter:description" content="Creatures with heritable brains, evolving live in your browser. Follow one, read the whole population, or change the conditions.">
+  <meta name="twitter:image" content="https://scriptbots.org/media/share-1200x600.jpg">
+  <meta name="twitter:image:alt" content="ScriptBots: Run an evolving world. Spiked creatures crossing the Meadow in the live WebGPU simulation.">
+  <link rel="icon" href="/favicon.ico" sizes="32x32">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/site.webmanifest">
+  <link rel="stylesheet" href="../style.css">
+  <title>Live world · ScriptBots</title>
+</head>
+<body class="simulator">
+  <a class="skip" href="#field">Skip to the simulation</a>
+  <main class="play-document">
+  <h1 class="sr-only">ScriptBots live world</h1>
+  <!-- begin live workbench -->
+  <section class="field" id="field" aria-labelledby="field-title" tabindex="-1" data-panel="world" data-expanded="false">
+    <div class="viewport" id="viewport">
+      <canvas id="scene" tabindex="0" aria-label="Meadow 3D view. Drag to orbit, right drag to pan, scroll to zoom, or use arrow keys and plus or minus."></canvas>
+      <div class="scene-message" id="scene-message">
+        <p id="scene-title">Opening the field</p>
+        <p id="scene-detail">Loading the simulation and preparing the 3D scene.</p>
+      </div>
+      <div class="scene-message" id="fast-forward-message" hidden>
+        <p id="fast-forward-title">Fast-forward</p>
+        <p>3D drawing is suspended.</p>
+        <p id="fast-forward-generation"></p>
+      </div>
+      <div class="field-notice" id="field-notice" role="status" hidden>
+        <p id="field-notice-text"></p>
+        <button type="button" id="field-notice-retry" hidden>Retry download</button>
+        <button type="button" id="field-notice-close" aria-label="Dismiss this notice">Dismiss</button>
+      </div>
+    </div>
+    <div class="field-bar">
+      <p class="field-badge"><i aria-hidden="true"></i>Live · simulated in this tab</p>
+      <button type="button" id="expand" class="expand" aria-keyshortcuts="E" title="Full window (E)">
+        <svg class="icon-open" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+        <svg class="icon-close" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
+        <span id="expand-label">Full window</span>
+      </button>
+    </div>
+    <div id="world-panel" role="tabpanel" aria-labelledby="world-tab">
+      <aside class="specimen-placeholder floating" id="specimen-empty">
+        <h3>World</h3>
+        <p>Select a creature in the field.</p>
+        <ul class="desktop-help keys" aria-label="Mouse controls">
+          <li><kbd>Drag</kbd> orbit</li><li><kbd>Right-drag</kbd> pan</li><li><kbd>Scroll</kbd> zoom</li><li><kbd>Ctrl</kbd> precise</li><li><kbd>Alt-drag</kbd> dolly</li>
+        </ul>
+        <p class="touch-help">Drag to orbit. Two fingers pan and zoom.</p>
+        <div class="population-pulse">
+          <h4>Population history</h4>
+          <div id="population-pulse" class="population-bars" aria-label="Recent living population"></div>
+        </div>
+        <div class="diet-census">
+                  <h4>Living diet mix</h4>
+                  <div class="diet-track" aria-hidden="true"><span></span><span></span><span></span></div>
+                  <dl>
+                    <div><dt>Hunters</dt><dd id="diet-hunters">—</dd></div>
+                    <div><dt>Generalists</dt><dd id="diet-generalists">—</dd></div>
+                    <div><dt>Grazers</dt><dd id="diet-grazers">—</dd></div>
+                  </dl>
+                </div>
+        <div class="diet-census brain-census">
+          <h4>Living brain families</h4>
+          <div class="diet-track" aria-hidden="true"><span></span><span></span><span></span></div>
+          <dl>
+            <div><dt>MLP</dt><dd id="brains-mlp">—</dd></div>
+            <div><dt>DWRAON</dt><dd id="brains-dwraon">—</dd></div>
+            <div><dt>Assembly</dt><dd id="brains-assembly">—</dd></div>
+          </dl>
+        </div>
+        <button id="follow-oldest" type="button" disabled>Follow oldest creature</button>
+      </aside>
+      <aside class="specimen floating" id="specimen" aria-labelledby="creature-title" data-expanded="false" hidden>
+        <div class="specimen-header">
+          <h3 id="creature-title">Creature</h3>
+          <div class="specimen-buttons">
+            <button id="specimen-expand" type="button" aria-expanded="false" aria-controls="specimen-details">Details</button>
+            <button id="clear" type="button" aria-label="Clear creature selection">Clear</button>
+          </div>
+        </div>
+        <p class="specimen-place"><span id="diet"></span> · Position <span id="position"></span> · <span id="velocity"></span>/tick</p>
+        <div class="vital-grid">
+          <div><label for="health">Health / 2</label><output id="health-value">—</output><meter id="health" min="0" max="2" value="0"></meter></div>
+          <div><label for="energy">Reserve / 2</label><output id="energy-value">—</output><meter id="energy" min="0" max="2" value="0"></meter></div>
+          <div><span>Age cycles</span><output id="age">—</output></div>
+          <div><span>Gen</span><output id="generation">—</output></div>
+        </div>
+        <div id="specimen-details">
+        <p id="specimen-sample" class="instrument-caption">Reading owner sample…</p>
+        <dl class="sample-stats"><div><dt>Food Δ / tick</dt><dd id="food-balance">—</dd></div><div><dt>Repro progress</dt><dd id="reproduction">—</dd></div><div><dt>Known parents</dt><dd id="known-parents">—</dd></div></dl>
+        <div class="specimen-action">
+          <figure class="minimap"><figcaption>Position and heading</figcaption><div><canvas id="minimap" width="96" height="48" aria-hidden="true"></canvas><span id="map-marker" aria-hidden="true"></span></div></figure>
+          <div><h4>Actions</h4><div id="actions" class="signals" aria-label="Recorded action requests"></div></div>
+        </div>
+        <div id="wheel-requests" class="signals" aria-label="Wheel requests"></div>
+        <div class="eye-heading"><h4>Eyes ↑ Forward</h4><span>Aim, field of view, color and density</span></div>
+        <div class="eye-grid" id="eye-grid" aria-label="Four eye readings"></div>
+        <h4 class="instrument-caption">Other sensors</h4>
+        <div id="sensors" class="signals signal-grid" aria-label="Other recorded sensor inputs"></div>
+        <h4 class="instrument-caption">Brain outputs <small id="brain-model"></small></h4>
+        <div id="actuators" class="signals signal-grid" aria-label="Brain outputs"></div>
+        <h4 class="instrument-caption">Brain activity</h4>
+        <p id="brain-source" class="instrument-caption"></p>
+        <div id="brain-activity" class="brain-activity"></div>
+        <div class="specimen-scales">
+          <div><p id="diet-reading">Diet</p><div class="spectrum" id="diet-spectrum"></div></div>
+          <div><p id="temperature-reading">Temperature preference</p><div class="spectrum" id="temperature-spectrum"></div></div>
+        </div>
+        <details>
+          <summary>Inherited traits</summary>
+          <dl id="inherited-traits" class="ruled-data"></dl>
+        </details>
+        <details id="genome-details">
+          <summary>Brain genome</summary>
+          <p id="genome-status" class="genome-note">Open to read the selected creature’s brain genome.</p>
+          <p id="genome-source" class="genome-note"></p>
+          <button id="genome-refresh" type="button" disabled>Read genome again</button>
+          <div id="genome-content" hidden>
+            <p id="genome-provenance" class="genome-note"></p>
+            <p id="genome-parent" class="genome-note"></p>
+            <div id="genome-changes">
+              <div class="genome-pager"><h4>Changed from that parent</h4><span id="genome-delta-page"></span><button type="button" id="genome-delta-prev" aria-label="Previous changes">‹</button><button type="button" id="genome-delta-next" aria-label="Next changes">›</button></div>
+              <table class="genome-table"><thead><tr><th scope="col" class="gene">Gene</th><th scope="col">Parent</th><th scope="col">This creature</th></tr></thead><tbody id="genome-deltas"></tbody></table>
+            </div>
+            <div class="genome-pager"><h4>Every gene</h4><span id="genome-locus-page"></span><button type="button" id="genome-locus-prev" aria-label="Previous genes">‹</button><button type="button" id="genome-locus-next" aria-label="Next genes">›</button></div>
+            <table class="genome-table"><thead><tr><th scope="col" class="index">#</th><th scope="col" class="gene">Gene</th><th scope="col">Value</th></tr></thead><tbody id="genome-loci"></tbody></table>
+          </div>
+        </details>
+        </div>
+      </aside>
+    </div>
+    <div id="observatory-panel" class="work-panel" role="tabpanel" aria-labelledby="observatory-tab" hidden>
+          <header class="work-heading">
+            <div><h3>Observatory</h3><p id="observatory-source" class="subtle">Reading the live population…</p></div>
+            <div class="observatory-controls">
+              <div class="segments" role="group" aria-label="Observatory sections">
+                <button type="button" data-observatory="population" aria-pressed="true">Population</button>
+                <button type="button" data-observatory="place" aria-pressed="false">Time &amp; place</button>
+                <button type="button" data-observatory="lineages" aria-pressed="false">Lineages</button>
+                <button type="button" data-observatory="history" aria-pressed="false">History</button>
+                <button type="button" data-observatory="methods" aria-pressed="false">Methods</button>
+              </div>
+              <button type="button" data-back-to-world>Back to field</button>
+            </div>
+          </header>
+          <dl class="census" aria-label="Population census">
+            <div><dt>Living creatures</dt><dd id="obs-living">—</dd></div>
+            <div><dt>Low reserves</dt><dd id="obs-reserve">—</dd></div>
+            <div><dt>Diet clustering vs. shuffle</dt><dd id="obs-separation">—</dd></div>
+          </dl>
+          <div class="observatory-grid" data-observatory-pane="population">
+            <section class="instrument cohort-table" aria-labelledby="cohort-title">
+              <div class="instrument-heading"><h4 id="cohort-title">Living cohorts</h4>
+                <div class="segments" role="group" aria-label="Cohort partition">
+                  <button type="button" data-cohort="diets" aria-pressed="false">Diet</button>
+                  <button type="button" data-cohort="generations" aria-pressed="true">Generation</button>
+                  <button type="button" data-cohort="ages" aria-pressed="false">Age</button>
+                </div>
+              </div>
+              <table id="cohort-table" aria-label="Living cohort trait means"></table>
+              <p class="subtle">Choose a cell to compare its distribution.</p>
+            </section>
+            <section class="instrument cohort-detail" aria-labelledby="cohort-detail-title">
+              <div class="instrument-heading"><h4 id="cohort-detail-title">Cohort comparison</h4></div>
+              <p id="cohort-coverage" class="subtle"></p>
+              <p class="cohort-values"><span id="cohort-group-value"></span><span id="cohort-rest-value"></span></p>
+              <p class="subtle" id="cohort-scale"></p>
+              <div id="cohort-histogram" class="cohort-histogram" role="group" aria-label="Trait histogram"></div>
+              <div class="distribution-scale"><span>0</span><span id="cohort-tail"></span></div>
+              <div class="atlas-detail">
+                <p id="cohort-reading" class="subtle">Choose a bin to inspect it.</p>
+                <button type="button" id="cohort-follow" disabled>Follow example</button>
+              </div>
+              <div class="comparison-meter"><label for="cohort-rank" id="cohort-rank-label">Higher-bin score</label><meter id="cohort-rank" min="0" max="1"></meter></div>
+              <div class="comparison-meter"><label for="cohort-overlap" id="cohort-overlap-label">Distribution overlap</label><meter id="cohort-overlap" min="0" max="1"></meter></div>
+              <p class="subtle cohort-method">Rank counts same-bin pairs as half. Overlap is the share the two distributions have in common.</p>
+            </section>
+          </div>
+          <div class="observatory-grid" data-observatory-pane="history" hidden>
+            <section class="instrument wide" aria-labelledby="history-title">
+              <div class="instrument-heading"><h4 id="history-title">Population history</h4><button id="trend-latest" type="button">Latest</button></div>
+              <div class="segments history-windows" role="group" aria-label="History window">
+                <button type="button" data-window="120" aria-pressed="true">120 ticks</button>
+                <button type="button" data-window="256" aria-pressed="false">256 ticks</button>
+              </div>
+              <div class="chart-legend"><span class="legend-life">Living</span><span class="legend-birth">Births</span><span class="legend-death">Deaths</span></div>
+              <div class="trend-plot"><canvas id="trend" aria-label="Population line and births and deaths per completed tick interval"></canvas></div>
+              <label class="sr-only" for="trend-cursor">Inspect historical interval</label><input type="range" id="trend-cursor" min="0" max="0" value="0" disabled>
+              <p id="trend-reading" class="subtle">Run the world to collect history.</p>
+            </section>
+          </div>
+          <div class="observatory-grid" data-observatory-pane="place" hidden>
+            <section class="instrument" aria-labelledby="atlas-title">
+              <div class="instrument-heading"><h4 id="atlas-title">Habitat atlas</h4></div>
+              <div class="segments atlas-metrics" role="group" aria-label="Atlas layer">
+                <button type="button" data-atlas="population" aria-pressed="true">Crowding</button>
+                <button type="button" data-atlas="food" aria-pressed="false">Forage</button>
+                <button type="button" data-atlas="stress" aria-pressed="false">Stress</button>
+                <button type="button" data-atlas="speed" aria-pressed="false">Movement</button>
+              </div>
+              <div id="atlas-cells" class="atlas-cells" role="group" aria-label="World regions"></div>
+              <p id="obs-regions" class="subtle"></p>
+              <div class="atlas-detail"><p id="atlas-reading" class="subtle">Select a region to inspect it.</p><button type="button" id="visit-region" disabled>Visit region</button></div>
+            </section>
+            <section class="instrument" aria-labelledby="condition-title">
+              <div class="instrument-heading"><h4 id="condition-title">Health × reserve</h4></div>
+              <p class="subtle">Higher health ↑ · More reserve →</p>
+              <div id="condition-cells" class="condition-cells" role="group" aria-label="Health and reserve bins"></div>
+              <p id="condition-reading" class="subtle"></p><p id="obs-health" class="subtle"></p>
+            </section>
+          </div>
+          <div class="observatory-grid" data-observatory-pane="lineages" hidden>
+            <section class="instrument" aria-labelledby="lineage-title">
+              <div class="instrument-heading"><h4 id="lineage-title">Living lineages</h4></div>
+              <div id="generations" class="generation-mix" aria-hidden="true" hidden></div>
+              <div id="generation-legend" class="chart-legend generation-legend" role="group" aria-label="Living creatures by generation" hidden></div>
+              <div id="generation-history" class="generation-history" role="img" hidden></div>
+              <p id="generation-range" class="subtle" hidden></p>
+              <button id="follow-generation" type="button" hidden>Follow deepest descendant</button>
+              <p id="lineage-coverage" class="subtle"></p>
+              <ul id="lineages" class="observations"></ul>
+            </section>
+            <section class="instrument" aria-labelledby="anomaly-title">
+              <div class="instrument-heading"><h4 id="anomaly-title">Anomaly signals</h4></div>
+              <ul id="anomaly-signals" class="observations"></ul>
+            </section>
+          </div>
+          <section class="instrument methods" data-observatory-pane="methods" hidden aria-labelledby="methods-title">
+            <div class="instrument-heading"><h4 id="methods-title">How to read the Observatory</h4></div>
+            <dl class="ruled-data">
+              <div><dt>Higher-bin score</dt><dd>Chance a group member ranks higher than a creature outside the group, counting ties as half. Neutral is 50%.</dd></div>
+              <div><dt>Overlap</dt><dd>Share of the two normalized distributions in common.</dd></div>
+              <div><dt>Diet clustering</dt><dd>Observed regional association minus the median after shuffling diet labels while keeping group sizes and locations.</dd></div>
+            </dl>
+          </section>
+        </div>
+
+        <div id="lab-panel" class="work-panel" role="tabpanel" aria-labelledby="lab-tab" hidden>
+          <header class="work-heading"><div><h3>Lab</h3><p class="subtle">Start a scenario, compare futures, or reopen a saved study.</p></div></header>
+          <div class="lab-grid">
+            <section class="instrument" aria-labelledby="scenario-title">
+              <div class="instrument-heading"><h4 id="scenario-title">New world</h4></div>
+              <label for="scenario">Scenario</label>
+              <select id="scenario"><option value="evolution_meadow_v1">Evolution Meadow</option><option value="food_funded_meadow_v1">Food-funded Meadow</option><option value="meadow">Timed Meadow</option></select>
+              <p id="scenario-description" class="subtle">An open world where grazing and hunting pay for offspring.</p>
+              <label for="founder-brains">Founder brains</label>
+              <select id="founder-brains" aria-describedby="founder-brains-description"><option value="mixed">Mixed: MLP, DWRAON and Assembly</option><option value="mlp">MLP only</option><option value="dwraon">DWRAON only</option><option value="assembly">Assembly only</option></select>
+              <p id="founder-brains-description" class="subtle">Founders split among the three brain families, which then compete.</p>
+              <button type="button" id="start-scenario" class="secondary-action" disabled>Start scenario</button>
+            </section>
+            <form id="pause-rules" class="instrument" aria-labelledby="pause-rules-title">
+              <div class="instrument-heading"><h4 id="pause-rules-title">Automatic pause</h4></div>
+              <label><input id="pause-spike" type="checkbox"> Pause on a spike hit</label>
+              <label for="pause-age">Maximum age at or above</label>
+              <input id="pause-age" type="number" min="0" max="4294967295" step="1" placeholder="Off">
+              <label for="pause-population">Population at or below</label>
+              <input id="pause-population" type="number" min="0" max="4294967295" step="1" placeholder="Off">
+              <p class="subtle">Leave a threshold empty to turn it off. Run continues past the current trigger.</p>
+              <button id="apply-pause-rules" type="submit" disabled>Apply pause rules</button>
+              <button id="reload-native-pause-rules" type="button" class="secondary-action" hidden>Reload current native rules</button>
+              <p id="pause-rules-result" role="status" class="subtle"></p>
+            </form>
+            <section class="instrument" aria-labelledby="checkpoint-title">
+              <div class="instrument-heading"><h4 id="checkpoint-title">Checkpoints</h4></div>
+              <p class="subtle">Save a continuation with its history or exchange a scientific world cut with the desktop app.</p>
+              <label for="checkpoint-format">Save format</label>
+              <select id="checkpoint-format"><option value="owner">Browser continuation</option><option value="science">Scientific world cut</option></select>
+              <div class="inline-actions">
+                <button id="save-checkpoint" type="button" disabled>Save checkpoint</button>
+                <button id="load-checkpoint" type="button" disabled>Load checkpoint</button>
+                <button id="review-checkpoint" type="button" disabled>Review checkpoint</button>
+              </div>
+              <input id="checkpoint-file" type="file" hidden>
+              <input id="checkpoint-review-file" type="file" hidden>
+              <p id="checkpoint-hint" class="subtle">Pause the world to save its current tick.</p>
+              <h5>Keep a continuation in this browser</h5>
+              <p class="subtle">Save the complete local owner and its history in one browser slot. Saving replaces that slot. Restore replaces the local world and starts paused; nothing is restored automatically on reload.</p>
+              <div class="inline-actions">
+                <button id="browser-continuation-save" type="button" disabled>Save in browser</button>
+                <button id="browser-continuation-refresh" type="button" disabled>Read saved continuation</button>
+                <button id="browser-continuation-restore" type="button" disabled>Restore saved continuation</button>
+              </div>
+              <p id="browser-continuation-status" class="subtle" role="status" aria-live="polite">Read the browser slot to check for a saved continuation.</p>
+              <p id="browser-continuation-detail" class="subtle">Browser storage is local to this device and site. Keep a downloaded checkpoint for a separate copy.</p>
+              <h5>Automatic recovery</h5>
+              <label><input id="browser-recovery-enabled" type="checkbox" disabled> Automatically save this world</label>
+              <p class="subtle">Enabling recovery lets this world replace the separate recovery slot after reading it. Changed owner state is saved at most once every 30 seconds while this tab shows the local live world. Recovery continues across World, Lab and Observatory; hidden tabs and historical review suspend capture. Choose again after opening another world. Manual saves use a different slot.</p>
+              <div class="inline-actions">
+                <button id="browser-recovery-refresh" type="button" disabled>Read recovery point</button>
+                <button id="browser-recovery-restore" type="button" disabled>Restore recovery point</button>
+                <button id="browser-recovery-retry" type="button" disabled>Retry recovery</button>
+              </div>
+              <p id="browser-recovery-status" class="subtle" role="status" aria-live="polite">Automatic recovery is off.</p>
+              <p id="browser-recovery-detail" class="subtle">Restoring replaces the local world, starts paused and turns automatic recovery off. Nothing is restored automatically on reload.</p>
+            </section>
+            <section class="instrument" aria-labelledby="preset-title">
+              <div class="instrument-heading"><h4 id="preset-title">Presets</h4></div>
+              <label for="world-preset">Saved world</label>
+              <select id="world-preset" disabled></select>
+              <p id="preset-description" class="subtle"></p>
+              <div class="inline-actions">
+                <button type="button" id="open-preset" disabled>Open preset</button>
+                <button type="button" id="review-preset" disabled>Review preset</button>
+              </div>
+              <label for="preset-name">Name this world</label>
+              <div class="inline-actions">
+                <input id="preset-name" type="text" maxlength="60" placeholder="For example, Riverbank hunters" disabled>
+                <button type="button" id="save-preset" disabled>Save as preset</button>
+              </div>
+            </section>
+            <section class="instrument" aria-labelledby="share-title">
+              <div class="instrument-heading"><h4 id="share-title">Share and fork</h4></div>
+              <p class="subtle">A link rebuilds this world at tick zero with the same seed, settings and founders, checked by a checksum. The creatures alive now are not part of it. A later release may run the link differently, and says so when it opens one from another build.</p>
+              <button type="button" id="copy-world-link" disabled>Copy link to this world</button>
+              <textarea id="share-link-text" class="share-link" rows="3" readonly hidden aria-label="Link to this world"></textarea>
+              <label for="fork-setting">Fork with one setting changed</label>
+              <select id="fork-setting" disabled></select>
+              <p id="fork-current" class="subtle"></p>
+              <div class="inline-actions">
+                <input id="fork-value" type="number" step="any" inputmode="decimal" aria-label="New value" aria-describedby="fork-current" disabled>
+                <button type="button" id="fork-world" disabled>Open the fork</button>
+              </div>
+              <p id="share-lineage" class="subtle"></p>
+            </section>
+          </div>
+          <p id="lab-receipt" class="lab-receipt" role="status" hidden></p>
+          <section class="instrument event-history" aria-labelledby="intervention-title">
+            <div class="instrument-heading"><h4 id="intervention-title">Interventions and comparisons</h4></div>
+            <p class="subtle">Stage a change for the next tick, or test it against a copy of the current world.</p>
+            <form id="experiment-form" class="experiment-form">
+              <label>Action<select id="intervention-kind" aria-describedby="action-description">
+                <option value="bloom">Food bloom</option>
+                <option value="drought">Drought</option>
+                <option value="embargo">Feeding embargo</option>
+                <option value="meteor">Meteor strike</option>
+                <option value="close">Close world</option>
+                <option value="open">Open world</option>
+              </select></label>
+              <label id="region-field">Where<select id="effect-region" aria-describedby="action-description">
+                <option value="all">Whole map</option>
+                <option value="selected">Selected creature</option>
+              </select></label>
+              <label id="radius-field" hidden>Radius<input id="effect-radius" type="number" min="1" max="500" step="1" value="200" required></label>
+              <label id="strength-field"><span id="strength-label">Food per cell</span><input id="effect-strength" type="number" min="0" max="1" step="0.01" value="0.2" required></label>
+              <label id="scorch-field" hidden>Food burned, 0 to 1<input id="effect-scorch" type="number" min="0" max="1" step="0.05" value="0.5" required></label>
+              <label id="duration-field" hidden>Duration in ticks<input id="effect-duration" type="number" min="1" max="10000" value="60" required></label>
+              <p id="action-description" class="form-note subtle"></p>
+              <label>Comparison ticks<input id="study-ticks" type="number" min="1" max="512" value="96" required></label>
+              <label>Treatment delay<input id="study-delay" type="number" min="0" max="95" value="0" required></label>
+              <div class="comparison-plan form-note" role="group" aria-labelledby="study-plan-title">
+                <h5 id="study-plan-title">Comparison plan</h5>
+                <p class="subtle">Add actions in delay order to test a sequence. Each entry keeps its current values and region. Actions at the same delay run in their listed order.</p>
+                <div class="inline-actions">
+                  <button id="add-study-action" type="button" disabled>Add current action</button>
+                  <button id="clear-study-plan" type="button" disabled>Clear plan</button>
+                </div>
+                <ol id="study-plan" class="study-plan" aria-label="Ordered treatment actions"></ol>
+                <p id="study-plan-status" class="subtle" role="status">No actions added. Run comparison uses the current action and delay.</p>
+              </div>
+              <div class="inline-actions">
+                <button id="stage-intervention" type="button" disabled>Stage action</button>
+                <button id="retry-intervention" type="button" hidden>Retry action</button>
+                <button id="run-study" class="secondary-action" type="button" disabled>Run comparison</button>
+                <button id="cancel-study" type="button" hidden disabled>Cancel</button>
+              </div>
+            </form>
+            <p id="intervention-receipt" class="subtle" role="status"></p>
+            <p id="intervention-effect" class="subtle"></p>
+            <div id="study-result" class="study-result" hidden>
+              <p id="study-source" class="subtle"></p>
+              <table>
+                <caption class="sr-only">Measurements from both comparison arms at the selected tick</caption>
+                <thead><tr><th scope="col">Measure</th><th scope="col">Control</th><th scope="col">Treatment</th><th scope="col">Change</th></tr></thead>
+                <tbody id="study-measures"></tbody>
+              </table>
+              <label for="study-cursor">Comparison interval</label><input id="study-cursor" type="range" min="0" max="0" value="0">
+              <div class="inline-actions">
+                <button id="review-study-control" type="button" disabled>Review control in World</button>
+                <button id="review-study-treatment" type="button" disabled>Review treatment in World</button>
+              </div>
+            </div>
+            <p id="study-status" class="subtle" role="status"></p>
+            <div class="study-files" role="group" aria-labelledby="study-files-title">
+              <h5 id="study-files-title">Save or repeat a comparison</h5>
+              <p class="subtle">A study file contains the starting world and the complete intervention plan. Open a file to check it, then reproduce its two arms independently of the live world.</p>
+              <div class="inline-actions">
+                <button id="save-study" type="button" disabled>Save study</button>
+                <button id="open-study" type="button" disabled>Open study</button>
+                <button id="reproduce-study" class="secondary-action" type="button" disabled>Reproduce saved study</button>
+              </div>
+              <input id="study-file" type="file" accept=".sbstudy" aria-label="Open a saved comparison study" hidden disabled>
+              <p id="study-file-status" class="subtle" role="status">Run a comparison to save its source and plan, or open an existing .sbstudy file.</p>
+              <details class="study-reference">
+                <summary>Compare with saved results</summary>
+                <p class="subtle">Save the measurements separately as JSON. Open them alongside their study to compare a new run with the previous observations. Sample agreement and final simulation fingerprints are reported separately.</p>
+                <div class="inline-actions">
+                  <button id="save-study-result" type="button" disabled>Save results</button>
+                  <button id="open-study-reference" type="button" disabled>Open reference results</button>
+                  <button id="clear-study-reference" type="button" disabled>Clear reference</button>
+                </div>
+                <input id="study-reference" type="file" accept=".json,application/json" aria-label="Open saved reference results" hidden disabled>
+                <div class="inline-actions">
+                  <button id="review-reference-control" type="button" disabled>Review saved control in World</button>
+                  <button id="review-reference-treatment" type="button" disabled>Review saved treatment in World</button>
+                </div>
+                <p id="study-reference-status" class="subtle" role="status">No reference results selected.</p>
+              </details>
+            </div>
+          </section>
+          <details id="native-lab" class="instrument event-history native-lab">
+            <summary>Native host studies, history and World review</summary>
+            <p class="subtle">Connect to your running desktop server to operate its live world, explore recorded populations and events, review saved worlds and verified historical ticks in 3D, and read study and experiment results. Your local world and portable comparisons stay independent.</p>
+            <label for="native-host-url">Host stream URL</label>
+            <input id="native-host-url" type="url" value="ws://127.0.0.1:8088/api/ws/stream" spellcheck="false" autocomplete="off" aria-describedby="native-host-help">
+            <p id="native-host-help" class="subtle">Use a ws:// or wss:// URL ending in /api/ws/stream. The host must allow this page’s browser Origin. Remote hosts require a secure wss:// connection.</p>
+            <div class="inline-actions">
+              <button id="native-connect" type="button">Connect</button>
+              <button id="native-disconnect" type="button" disabled>Disconnect</button>
+            </div>
+            <p id="native-connection-status" class="subtle" role="status" aria-live="polite">No native host connected. Connections start only when you choose Connect.</p>
+            <p id="native-owner-status" class="subtle" role="status" aria-live="polite"></p>
+            <section class="native-results" aria-labelledby="native-live-title">
+              <h5 id="native-live-title">Watch the live native World</h5>
+              <p class="subtle">See the connected owner's population and terrain in World. Use the World dock to run, pause, or advance the native owner by one tick. Lab keeps speed controls and command outcomes.</p>
+              <div class="inline-actions">
+                <button id="native-live-watch" type="button" disabled>Watch live native World</button>
+                <button id="native-live-stop" type="button" disabled>Stop watching</button>
+                <button id="native-live-open" type="button" disabled>Open live World</button>
+              </div>
+              <p id="native-live-status" class="subtle" role="status" aria-live="polite">Not watching a native world. Connect to its owner, then choose Watch.</p>
+              <p class="subtle">The watch requests at most 20 frames per second and retains the latest accepted state. Returning to Lab keeps watching and displays that state below. Opening World pauses step-batch continuation; return to Lab and choose Resume retained batch to continue its original steps. Hiding this browser tab ends watching; restart it explicitly when you return. If World cannot display the source, Open live World retries the latest cached state.</p>
+              <div id="native-live-field"></div>
+              <p id="native-live-caption" class="subtle"></p>
+            </section>
+            <details id="native-owner-controls" class="native-results native-owner-controls">
+              <summary>Operate the native world</summary>
+              <p class="subtle">These controls change the connected host's live world. Its observed health must permit commands. Your browser's local world has its own controls.</p>
+              <p id="native-owner-playback" class="subtle" role="status" aria-live="polite">Waiting for the native owner's observed playback state.</p>
+              <div class="inline-actions">
+                <button id="native-owner-pause" type="button" disabled>Pause native world</button>
+                <button id="native-owner-run" type="button" disabled>Run native world</button>
+                <button id="native-owner-step" type="button" disabled>Step native world once</button>
+              </div>
+              <form id="native-owner-speed-form" class="native-owner-speed-form">
+                <label for="native-owner-speed">Native speed multiplier (0–32)
+                  <input id="native-owner-speed" type="number" min="0" max="32" step="any" value="1" required disabled aria-describedby="native-owner-speed-help">
+                </label>
+                <button id="native-owner-speed-apply" type="submit" disabled>Apply native speed</button>
+              </form>
+              <p id="native-owner-speed-help" class="subtle">Changing the speed preserves the owner's pause setting. Zero stops automatic advancement; Run and Pause control the pause setting separately. Run restores normal speed when the native rate is zero.</p>
+              <p id="native-owner-notice" class="subtle" role="status" aria-live="polite"></p>
+              <details id="native-batch-controls" class="native-results native-batch-controls">
+                <summary>Run a bounded batch of steps</summary>
+                <p class="subtle">Ask the native owner to apply a specific number of Step commands. Each step retains its own application and journal outcome. A paused continuation keeps its original batch identity.</p>
+                <label for="native-batch-count">Requested native steps (1–100,000)</label>
+                <input id="native-batch-count" type="number" min="1" max="100000" step="1" value="100" required disabled>
+                <div class="inline-actions">
+                  <button id="native-batch-run" type="button" disabled>Run new batch</button>
+                  <button id="native-batch-resume" type="button" disabled>Resume retained batch</button>
+                  <button id="native-batch-pause" type="button" disabled>Pause continuation</button>
+                </div>
+                <p class="subtle">Pause stops further requests from this browser. It cannot undo or cancel a step the host already admitted. Hiding this panel or losing owner authority also pauses continuation; resume it explicitly.</p>
+                <p id="native-batch-status" class="subtle" role="status" aria-live="polite"></p>
+                <p id="native-batch-progress" class="subtle" role="status" aria-live="polite"></p>
+                <label for="native-batch-id">Retained native batch ID</label>
+                <input id="native-batch-id" type="text" maxlength="64" spellcheck="false" autocomplete="off" disabled aria-describedby="native-batch-recovery-help">
+                <div class="inline-actions">
+                  <button id="native-batch-open" type="button" disabled>Open batch ID</button>
+                  <button id="native-batch-refresh" type="button" disabled>Refresh outcome</button>
+                  <button id="native-batch-first" type="button" disabled>First receipts</button>
+                  <button id="native-batch-latest" type="button" disabled>Latest receipt</button>
+                  <button id="native-batch-next" type="button" disabled>Next receipts</button>
+                </div>
+                <ol id="native-batch-receipts" aria-label="Observed native step receipts"></ol>
+                <div class="inline-actions">
+                  <button id="native-batch-reconnect" type="button" disabled>Reconnect batch owner</button>
+                  <button id="native-batch-reference-refresh" type="button" disabled>Read saved reference</button>
+                  <button id="native-batch-reference-clear" type="button" disabled>Forget batch reference</button>
+                </div>
+                <p id="native-batch-recovery-help" class="subtle">The original reservation and batch ID are saved in this tab when storage is available. Reloading never reconnects or resumes a batch. If the reservation reply was lost, Resume retries its unchanged original request. Reading receipts never submits a step. Copy the batch ID before forgetting its reference; forgetting does not cancel server work.</p>
+              </details>
+              <details id="native-intervention-toolbox" class="native-results native-intervention-toolbox">
+                <summary>Live ecological interventions</summary>
+                <p class="subtle">Apply an action to the connected native world or a chosen region. Pause it and wait for an observed paused world frame before staging. The native owner queues the action at that boundary; its ecological effect occurs on the next scientific tick.</p>
+                <div id="native-intervention-world"></div>
+                <p id="native-intervention-frame" class="subtle" role="status" aria-live="polite"></p>
+                <p id="native-intervention-owner" class="subtle" role="status"></p>
+                <div class="inline-actions">
+                  <button id="native-intervention-pause" type="button" disabled>Pause native world</button>
+                  <button id="native-intervention-step" type="button" disabled>Step native world once</button>
+                  <button id="native-intervention-resume" type="button" disabled>Run native world</button>
+                </div>
+                <form id="native-intervention-form" class="native-study-form">
+                  <label for="native-intervention-kind">Ecological action</label>
+                  <select id="native-intervention-kind">
+                    <option value="drought">Drought: reduce food regrowth</option>
+                    <option value="embargo">Food intake embargo: prevent feeding</option>
+                    <option value="bloom">Food bloom: add food to each cell</option>
+                    <option value="meteor">Meteor: damage creatures and scorch food</option>
+                    <option value="set_closed_world">Change automatic population injection policy</option>
+                  </select>
+                  <fieldset id="native-intervention-region">
+                    <legend>Target region</legend>
+                    <label for="native-intervention-region-shape">Where to apply the action</label>
+                    <select id="native-intervention-region-shape">
+                      <option value="all">Whole world</option>
+                      <option value="disc">Circular region across wrapped edges</option>
+                      <option value="rect">Rectangular region across wrapped edges</option>
+                    </select>
+                    <div data-native-intervention-shapes="disc rect" hidden>
+                      <label for="native-intervention-region-x">X coordinate: circle center or rectangle origin</label>
+                      <input id="native-intervention-region-x" type="text" inputmode="decimal" value="0" maxlength="64" spellcheck="false" required disabled>
+                      <label for="native-intervention-region-y">Y coordinate: circle center or rectangle origin</label>
+                      <input id="native-intervention-region-y" type="text" inputmode="decimal" value="0" maxlength="64" spellcheck="false" required disabled>
+                      <button id="native-intervention-region-place" type="button" disabled>Place region on native world</button>
+                    </div>
+                    <div data-native-intervention-shapes="disc" hidden>
+                      <label for="native-intervention-region-radius">Radius in world units</label>
+                      <input id="native-intervention-region-radius" type="text" inputmode="decimal" value="10" maxlength="64" spellcheck="false" required disabled>
+                    </div>
+                    <div data-native-intervention-shapes="rect" hidden>
+                      <label for="native-intervention-region-w">Width in world units</label>
+                      <input id="native-intervention-region-w" type="text" inputmode="decimal" value="20" maxlength="64" spellcheck="false" required disabled>
+                      <label for="native-intervention-region-h">Height in world units</label>
+                      <input id="native-intervention-region-h" type="text" inputmode="decimal" value="20" maxlength="64" spellcheck="false" required disabled>
+                    </div>
+                    <p class="subtle">Coordinates wrap across world edges. A circle's radius can be at most half the smaller world dimension; a rectangle can span at most one world width and height. Enter coordinates or choose Place region, then click the paused world. The outline previews geometry; actual affected creatures and cells are reported by the native effect history.</p>
+                  </fieldset>
+                  <p id="native-intervention-region-summary" class="subtle" role="status" aria-live="polite">The draft targets the whole native world.</p>
+                  <fieldset data-native-intervention-kinds="drought embargo">
+                    <legend>Duration</legend>
+                    <label for="native-intervention-ticks">Native scientific ticks (1–4,294,967,295)</label>
+                    <input id="native-intervention-ticks" type="number" min="1" max="4294967295" step="1" value="120" required>
+                  </fieldset>
+                  <fieldset data-native-intervention-kinds="drought">
+                    <legend>Drought</legend>
+                    <label for="native-intervention-growth-scale">Food regrowth multiplier (0–1)</label>
+                    <input id="native-intervention-growth-scale" type="number" min="0" max="1" step="any" value="0.1" required>
+                  </fieldset>
+                  <fieldset data-native-intervention-kinds="bloom" hidden>
+                    <legend>Food bloom</legend>
+                    <label for="native-intervention-amount">Food added per cell</label>
+                    <input id="native-intervention-amount" type="number" min="0" step="any" value="0.25" required disabled>
+                  </fieldset>
+                  <fieldset data-native-intervention-kinds="meteor" hidden>
+                    <legend>Meteor</legend>
+                    <label for="native-intervention-lethality">Health removed from each creature</label>
+                    <input id="native-intervention-lethality" type="number" min="0" step="any" value="0.25" required disabled>
+                    <label for="native-intervention-scorch">Fraction of food destroyed (0–1)</label>
+                    <input id="native-intervention-scorch" type="number" min="0" max="1" step="any" value="0.5" required disabled>
+                  </fieldset>
+                  <fieldset data-native-intervention-kinds="set_closed_world" hidden>
+                    <legend>Automatic population injection</legend>
+                    <label for="native-intervention-closed">World policy</label>
+                    <select id="native-intervention-closed" disabled>
+                      <option value="true">Closed: no automatic population injections</option>
+                      <option value="false">Open: allow configured population injections</option>
+                    </select>
+                  </fieldset>
+                  <button id="native-intervention-stage" type="submit" disabled>Stage native intervention</button>
+                  <p id="native-intervention-form-error" class="subtle" role="status" aria-live="polite"></p>
+                </form>
+                <p id="native-intervention-request" class="subtle" role="status"></p>
+                <p id="native-intervention-receipt" class="subtle" role="status" aria-live="polite"></p>
+                <div class="inline-actions">
+                  <button id="native-intervention-status-refresh" type="button" disabled>Refresh command outcome</button>
+                  <button id="native-intervention-retry" type="button" disabled>Retry unchanged original request</button>
+                </div>
+                <details class="native-results">
+                  <summary>Inspect the retained original request</summary>
+                  <pre id="native-intervention-original">No native intervention retained.</pre>
+                </details>
+                <p id="native-intervention-recovery-status" class="subtle" role="status" aria-live="polite"></p>
+                <div class="inline-actions">
+                  <button id="native-intervention-reconnect" type="button" disabled>Reconnect intervention owner</button>
+                  <button id="native-intervention-forget" type="button" disabled>Forget intervention reference</button>
+                </div>
+                <p class="subtle">The original action and its source guard stay in this page across reconnects. Editing the form does not change a retry. Keep this tab open: intervention references are not saved for reload. Forgetting a reference does not cancel or undo an action already queued by the owner.</p>
+                <h5>Observed ecological effects</h5>
+                <p id="native-intervention-history-source" class="subtle" role="status"></p>
+                <p id="native-intervention-history-gap" class="subtle" role="status"></p>
+                <div class="inline-actions">
+                  <button id="native-intervention-history-refresh" type="button" disabled>Refresh effects</button>
+                  <button id="native-intervention-history-first" type="button" disabled>Oldest retained effects</button>
+                  <button id="native-intervention-history-next" type="button" disabled>Next effects page</button>
+                </div>
+                <ol id="native-intervention-history" aria-label="Observed native ecological effects"></ol>
+              </details>
+              <section class="native-results" aria-labelledby="native-owner-command-title">
+                <h5 id="native-owner-command-title">Command outcomes</h5>
+                <label for="native-owner-command-history">Retained native command</label>
+                <select id="native-owner-command-history" disabled aria-describedby="native-owner-history-summary"><option value="">No retained native commands</option></select>
+                <p id="native-owner-history-summary" class="subtle" role="status" aria-live="polite"></p>
+                <div class="inline-actions">
+                  <button id="native-owner-recover" type="button" disabled>Recover selected outcome</button>
+                  <button id="native-owner-refresh" type="button" disabled>Refresh selected receipt</button>
+                </div>
+                <p id="native-owner-receipt" class="subtle" role="status" aria-live="polite"></p>
+                <p class="subtle">A request, its application, and its journal commitment are separate observations. Recover reads the original command's outcome without repeating the action. If an outcome lookup stalls, use Connect to establish a fresh connection to the same owner.</p>
+              </section>
+              <section class="native-results" aria-labelledby="native-owner-recovery-title">
+                <h5 id="native-owner-recovery-title">Retained command recovery</h5>
+                <p id="native-owner-recovery-status" class="subtle" role="status" aria-live="polite"></p>
+                <div class="inline-actions">
+                  <button id="native-owner-recovery-connect" type="button" disabled>Reconnect original host</button>
+                  <button id="native-owner-recovery-refresh" type="button">Read saved references</button>
+                  <button id="native-owner-recovery-save" type="button" hidden disabled>Retry saving references</button>
+                  <button id="native-owner-recovery-clear" type="button" disabled aria-describedby="native-owner-recovery-help">Forget command references</button>
+                </div>
+                <p id="native-owner-recovery-help" class="subtle">Unresolved lookup keys are saved in this tab before sending when storage is available. Reloading never reconnects or repeats a command. Forgetting disconnects this client and discards its lookup references; it does not cancel or undo server work.</p>
+              </section>
+            </details>
+            <details id="native-creature-inspector" class="native-results native-creature-inspector">
+              <summary>Inspect native creatures, brains and inheritance</summary>
+              <p class="subtle">Select a creature in the live native world below, or enter its exact stable UID. These observations come from the connected owner. Each response identifies its own tick; it may differ from the displayed world.</p>
+              <div id="native-inspector-world"></div>
+              <p id="native-inspector-frame" class="subtle" role="status" aria-live="polite">Waiting for a verified native canvas publication.</p>
+              <section id="native-agent-inspector" aria-labelledby="native-inspector-heading" data-state="empty">
+                <h5 id="native-inspector-heading">Selected native creature</h5>
+                <form id="native-inspector-form" class="native-study-form">
+                  <label for="native-inspector-uid">Creature UID</label>
+                  <input id="native-inspector-uid" type="text" inputmode="numeric" pattern="[0-9]+" maxlength="20" autocomplete="off" spellcheck="false" required disabled>
+                  <button id="native-inspector-select" type="submit" disabled>Inspect native creature</button>
+                  <p id="native-inspector-input-error" class="subtle" role="status" aria-live="polite"></p>
+                </form>
+                <p id="native-inspector-status" class="subtle" role="status" aria-live="polite">Select a creature to read its observed physiology.</p>
+                <div class="inline-actions">
+                  <button id="native-inspector-refresh" type="button" disabled>Refresh native creature</button>
+                  <button id="native-inspector-clear" type="button" disabled>Clear native selection</button>
+                </div>
+                <dl id="native-inspector-summary"></dl>
+                <details class="native-results">
+                  <summary>Recorded senses and outputs</summary>
+                  <div id="native-inspector-signals"></div>
+                </details>
+                <details id="native-brain-inspector" class="native-results" data-state="inactive">
+                  <summary>Brain activity and output explanations</summary>
+                  <p id="native-brain-status" class="subtle" role="status" aria-live="polite">Open to inspect the selected creature's bounded brain activity.</p>
+                  <p id="native-brain-source" class="subtle"></p>
+                  <button id="native-brain-refresh" type="button" disabled>Refresh native brain observation</button>
+                  <div id="native-brain-content" hidden>
+                    <p id="native-brain-budget" class="subtle"></p>
+                    <label for="native-brain-layer">Activation layer</label>
+                    <select id="native-brain-layer"></select>
+                    <canvas id="native-brain-heatmap" width="8" height="8" role="img" aria-label="Native brain activity"></canvas>
+                    <p class="subtle">Blue: positive · orange: negative · dark: zero. Color saturates for large magnitudes; select a cell or enter a node for its exact value.</p>
+                    <label for="native-brain-node">Node in this layer</label>
+                    <input id="native-brain-node" type="number" min="0" step="1" value="0">
+                    <p id="native-brain-node-value" class="subtle"></p>
+                    <h6>Retained weighted connections</h6>
+                    <p id="native-brain-edge-page" class="subtle"></p>
+                    <div class="inline-actions">
+                      <button id="native-brain-edge-prev" type="button" disabled>Previous connections</button>
+                      <button id="native-brain-edge-next" type="button" disabled>Next connections</button>
+                    </div>
+                    <div class="native-inspection-table" tabindex="0" role="region" aria-label="Retained native brain connections">
+                      <table>
+                        <thead><tr><th scope="col">From</th><th scope="col">To</th><th scope="col">Weight</th></tr></thead>
+                        <tbody id="native-brain-edges"></tbody>
+                      </table>
+                    </div>
+                    <h6>Output explanation</h6>
+                    <label for="native-brain-output">Chosen actuator</label>
+                    <select id="native-brain-output"></select>
+                    <p id="native-brain-output-value" class="subtle"></p>
+                    <div class="native-inspection-table" tabindex="0" role="region" aria-label="Native brain input contributions">
+                      <table>
+                        <thead><tr><th scope="col">Input</th><th scope="col">Contribution</th><th scope="col">Weight</th><th scope="col">Activation</th></tr></thead>
+                        <tbody id="native-brain-contributions"></tbody>
+                      </table>
+                    </div>
+                    <p id="native-brain-attribution-note" class="subtle"></p>
+                  </div>
+                </details>
+                <details id="native-genome-inspector" class="native-results" data-state="inactive">
+                  <summary>Inherited genome and parent differences</summary>
+                  <p id="native-genome-status" class="subtle" role="status" aria-live="polite">Open to browse the selected creature's inherited genome.</p>
+                  <p id="native-genome-source" class="subtle"></p>
+                  <button id="native-genome-refresh" type="button" disabled>Refresh native genome from first page</button>
+                  <div id="native-genome-content" hidden>
+                    <p id="native-genome-digest" class="subtle"></p>
+                    <p id="native-genome-provenance" class="subtle"></p>
+                    <h6>Canonical genes</h6>
+                    <p id="native-genome-locus-page" class="subtle"></p>
+                    <div class="inline-actions">
+                      <button id="native-genome-locus-prev" type="button" disabled>Previous genes</button>
+                      <button id="native-genome-locus-next" type="button" disabled>Next genes</button>
+                    </div>
+                    <div class="native-inspection-table" tabindex="0" role="region" aria-label="Native inherited genome genes">
+                      <table>
+                        <thead><tr><th scope="col">Index</th><th scope="col">Gene</th><th scope="col">Type</th><th scope="col">Value</th></tr></thead>
+                        <tbody id="native-genome-loci"></tbody>
+                      </table>
+                    </div>
+                    <h6>Parent comparison</h6>
+                    <p id="native-genome-parent" class="subtle"></p>
+                    <p id="native-genome-delta-page" class="subtle"></p>
+                    <div class="inline-actions">
+                      <button id="native-genome-delta-prev" type="button" disabled>Previous parent differences</button>
+                      <button id="native-genome-delta-next" type="button" disabled>Next parent differences</button>
+                    </div>
+                    <div class="native-inspection-table" tabindex="0" role="region" aria-label="Native parent to child genome differences">
+                      <table>
+                        <thead><tr><th scope="col">Gene</th><th scope="col">Change</th><th scope="col">Parent</th><th scope="col">Child</th></tr></thead>
+                        <tbody id="native-genome-deltas"></tbody>
+                      </table>
+                    </div>
+                  </div>
+                </details>
+              </section>
+              <p class="subtle">Inspection only reads the native owner. Brain and genome reads stop while their panels are closed, and all inspection reads stop when this panel or tab is hidden. Disconnecting, changing owners or changing the evolution epoch clears this selection.</p>
+            </details>
+            <details id="population-evidence">
+                <summary>Open a population comparison file</summary>
+                <label>Saved comparison <input id="population-evidence-file" type="file" accept=".json,application/json"></label>
+                <label>Comparison metric
+                    <select id="population-evidence-metric" disabled>
+                        <option value="agent_count">Population</option>
+                        <option value="births">Births</option>
+                        <option value="deaths">Deaths</option>
+                        <option value="total_energy">Total energy</option>
+                        <option value="average_energy">Mean energy</option>
+                        <option value="average_health">Mean health</option>
+                    </select>
+                </label>
+                <label><input id="population-evidence-unpaired" type="checkbox" disabled> Include ticks recorded in only one window</label>
+                <button id="population-evidence-clear" type="button" disabled>Clear file</button>
+                <p id="population-evidence-status" role="status" aria-live="polite"></p>
+                <p id="population-evidence-summary" role="status" aria-live="polite"></p>
+                <div id="population-evidence-results" class="population-history-table" role="region" aria-label="Population comparison from file" tabindex="0"></div>
+            </details>
+            <details id="narrative-investigation" class="native-investigation" hidden>
+              <summary>Investigate recorded populations and events</summary>
+              <p class="subtle">Find the exact retained run and island, inspect their recorded population, and investigate events at a chosen tick.</p>
+              <fieldset id="narrative-query-controls" disabled>
+                <legend>Recorded source</legend>
+                <h5>Find a stored run</h5>
+                <div class="inline-actions">
+                  <button id="narrative-runs-refresh" type="button" disabled>Refresh stored runs</button>
+                  <button id="narrative-runs-first" type="button" disabled>First run page</button>
+                  <button id="narrative-runs-next" type="button" disabled>Next run page</button>
+                </div>
+                <p id="narrative-runs-status" class="subtle" role="status" aria-live="polite">Refresh stored runs to discover their exact IDs.</p>
+                <label>Run on this page
+                  <select id="narrative-runs-select" disabled><option value="">Choose a stored run</option></select>
+                </label>
+                <p id="narrative-runs-detail" class="subtle"></p>
+                <button id="narrative-runs-use" type="button" disabled>Use selected run</button>
+                <label>Stored run ID (optional)
+                  <input id="narrative-run" type="text" maxlength="32" placeholder="32 lowercase hex digits" spellcheck="false">
+                </label>
+                <p id="narrative-run-scope" class="subtle">A blank run ID uses the server's default source. A database with multiple runs requires an explicit ID.</p>
+                <label>Island (optional)
+                  <input id="narrative-island" type="text" inputmode="numeric" maxlength="10" placeholder="All islands">
+                </label>
+                <p id="narrative-island-scope" class="subtle">A blank island includes all available islands in the selected run.</p>
+                <h5>Recorded islands</h5>
+                <p class="subtle">Choose or enter a stored run, then discover its islands and retained evidence. Apply your selection to use it for subsequent queries.</p>
+                <div class="inline-actions">
+                  <button id="narrative-islands-refresh" type="button" disabled>Discover islands</button>
+                  <button id="narrative-islands-first" type="button" disabled>First island page</button>
+                  <button id="narrative-islands-next" type="button" disabled>Next island page</button>
+                </div>
+                <p id="narrative-islands-status" class="subtle" role="status" aria-live="polite">Choose a stored run to discover its islands.</p>
+                <label>Island on this page
+                  <select id="narrative-islands-select" disabled><option value="">Choose a recorded island</option></select>
+                </label>
+                <p id="narrative-islands-detail" class="subtle"></p>
+                <button id="narrative-islands-use" type="button" disabled>Use selected island</button>
+                <h5>Recorded population</h5>
+                <p class="subtle">Choose an exact run and island to inspect population, births, deaths, energy and health. Rows retain their actual recorded ticks. Births and deaths belong to each summary, not the interval between rows.</p>
+                <label>Summaries per window
+                  <select id="narrative-population-limit">
+                    <option value="64">64 summaries</option>
+                    <option value="128">128 summaries</option>
+                    <option value="256">256 summaries</option>
+                  </select>
+                </label>
+                <label>Through tick (inclusive, optional)
+                  <input id="narrative-population-through" type="text" inputmode="numeric" maxlength="20" placeholder="Newest recorded summaries">
+                </label>
+                <div class="inline-actions">
+                  <button id="narrative-population-load" type="button" disabled>Load population</button>
+                  <button id="narrative-population-older" type="button" disabled>Older summaries</button>
+                  <button id="narrative-population-back" type="button" disabled>Back</button>
+                  <button id="narrative-population-newest" type="button" disabled>Newest summaries</button>
+                  <button id="narrative-population-cancel" type="button" disabled>Cancel read</button>
+                </div>
+                <p id="narrative-population-status" class="subtle" role="status" aria-live="polite">Choose an exact stored run and island to read their recorded population.</p>
+                <div id="narrative-population-results" class="population-history-table" role="region" aria-label="Recorded population summaries" tabindex="0"></div>
+                <p class="subtle">History reflects the evidence currently retained by the host. Use Events at tick to investigate a population change, or Population at tick in an event result to inspect its recorded context.</p>
+                <h5>Compare recorded populations</h5>
+                <p>Pin the displayed window as a baseline, then choose a second run or island. Compare at baseline ticks loads the second population through the last pinned tick.</p>
+                <button id="narrative-comparison-pin" type="button" disabled>Pin displayed baseline</button>
+                <button id="narrative-comparison-load" type="button" disabled>Compare at baseline ticks</button>
+                <button id="narrative-comparison-clear" type="button" disabled>Clear baseline</button>
+                <label>Comparison metric
+                    <select id="narrative-comparison-metric">
+                        <option value="agent_count">Population</option>
+                        <option value="births">Births</option>
+                        <option value="deaths">Deaths</option>
+                        <option value="total_energy">Total energy</option>
+                        <option value="average_energy">Mean energy</option>
+                        <option value="average_health">Mean health</option>
+                    </select>
+                </label>
+                <p id="narrative-comparison-status" role="status" aria-live="polite"></p>
+                <div id="narrative-comparison-results" class="population-history-table" role="region" aria-label="Recorded population comparison" tabindex="0"></div>
+                <button id="narrative-comparison-export" type="button" disabled>Download comparison evidence</button>
+                <p id="narrative-comparison-export-status" role="status"></p>
+                <h5>Narrative events</h5>
+                <form id="narrative-search-form" class="native-study-form">
+                  <label>Search terms <input id="narrative-query" type="text" maxlength="1024" required></label>
+                  <label>From tick (inclusive) <input id="narrative-from" type="text" inputmode="numeric" maxlength="20"></label>
+                  <label>Before tick (exclusive) <input id="narrative-to" type="text" inputmode="numeric" maxlength="20"></label>
+                  <button type="submit" disabled>Search events</button>
+                </form>
+                <p id="narrative-search-status" class="subtle" role="status" aria-live="polite"></p>
+                <ul id="narrative-search-results" class="observations" aria-label="Search matches"></ul>
+                <form id="narrative-context-form" class="native-study-form">
+                  <label>Center tick <input id="narrative-center" type="text" inputmode="numeric" maxlength="20" required></label>
+                  <label>Ticks on either side <input id="narrative-window" type="text" inputmode="numeric" maxlength="5" value="100"></label>
+                  <button type="submit" disabled>Show events around tick</button>
+                </form>
+                <p id="narrative-context-status" class="subtle" role="status" aria-live="polite"></p>
+                <ol id="narrative-context-results" class="observations" aria-label="Events in chronological order"></ol>
+              </fieldset>
+            </details>
+            <p id="lab-source" class="subtle" role="status"></p>
+            <p id="lab-notice" class="subtle" role="status" aria-live="polite" tabindex="-1"></p>
+            <p id="lab-recovery-warning" class="subtle" role="status" aria-live="polite"></p>
+            <div class="native-lab-grid">
+              <section aria-labelledby="native-history-title">
+                <h5 id="native-history-title">Retained studies</h5>
+                <div class="inline-actions">
+                  <button id="lab-history-refresh" type="button" disabled>Refresh studies</button>
+                  <button id="lab-history-first" type="button" disabled>First page</button>
+                  <button id="lab-history-next" type="button" disabled>Next page</button>
+                </div>
+                <label for="lab-history-select">Study</label>
+                <select id="lab-history-select" disabled><option value="">No studies loaded</option></select>
+                <p id="lab-history-detail" class="subtle" role="status">Connect to discover retained studies.</p>
+                <button id="lab-branch-refresh" type="button" disabled>Refresh selected status</button>
+                <p id="lab-branch-detail" class="subtle" role="status"></p>
+              </section>
+              <section aria-labelledby="native-checkpoint-title">
+                <h5 id="native-checkpoint-title">Saved scientific worlds</h5>
+                <p class="subtle">Capture a completed state from the connected host, or choose an earlier saved source for an independent study.</p>
+                <div class="inline-actions">
+                  <button id="lab-checkpoint-save" type="button" disabled>Save host checkpoint</button>
+                  <button id="lab-checkpoint-refresh" type="button" disabled>Refresh checkpoints</button>
+                  <button id="lab-checkpoint-first" type="button" disabled>First page</button>
+                  <button id="lab-checkpoint-next" type="button" disabled>Next page</button>
+                </div>
+                <label for="lab-checkpoint-select">Saved source</label>
+                <select id="lab-checkpoint-select" disabled><option value="">No checkpoints loaded</option></select>
+                <p id="lab-checkpoint-detail" class="subtle" role="status">No source selected.</p>
+                <button id="lab-checkpoint-download" type="button" disabled>Download selected checkpoint</button>
+                <p id="lab-save-recovery" class="subtle" role="status" aria-live="polite"></p>
+                <div class="inline-actions">
+                  <button id="lab-checkpoint-retry" type="button" disabled>Retry same save</button>
+                  <button id="lab-checkpoint-forget" type="button" disabled>Forget save retry reference</button>
+                </div>
+              </section>
+            </div>
+            <section class="native-results" aria-labelledby="native-replay-title">
+              <h5 id="native-replay-title">Review recorded history</h5>
+              <p class="subtle">Select a saved checkpoint above. Read its saved cut or ask this owner to reconstruct an exact later tick with its recorded inputs. The host checks the complete interval against its captured current digest and refuses missing or unsupported history.</p>
+              <button id="lab-checkpoint-review" type="button" disabled>Review saved tick in World</button>
+              <label for="lab-replay-tick">Target native tick</label>
+              <input id="lab-replay-tick" type="text" inputmode="numeric" maxlength="64" spellcheck="false" autocomplete="off" disabled aria-describedby="native-review-help">
+              <div class="inline-actions" aria-label="Adjust target tick">
+                <button id="lab-replay-back-ten" type="button" disabled aria-label="Target ten ticks earlier">−10</button>
+                <button id="lab-replay-back-one" type="button" disabled aria-label="Target one tick earlier">−1</button>
+                <button id="lab-replay-forward-one" type="button" disabled aria-label="Target one tick later">+1</button>
+                <button id="lab-replay-forward-ten" type="button" disabled aria-label="Target ten ticks later">+10</button>
+              </div>
+              <div class="inline-actions">
+                <button id="lab-replay-seek" type="button" disabled>Review exact tick in World</button>
+                <button id="native-review-live" type="button" disabled>Return to local live World</button>
+                <button id="lab-replay-world" type="button" disabled>Open accepted state in World</button>
+                <button id="lab-replay-save" type="button" disabled>Save observation</button>
+                <button id="lab-replay-package" type="button" disabled>Download replay package</button>
+                <button id="lab-replay-close" type="button" disabled>Close review</button>
+              </div>
+              <p id="native-review-help" class="subtle">This is read-only review of the connected owner’s saved source. Editing a target does not seek until you request it. Neither live world is paused or replaced. Return to Lab to see the same accepted state below or choose another tick. The inline view remains available if the 3D field cannot start; Open accepted state in World retries that display without another host request. Closing review or disconnecting returns World to its local live state.</p>
+              <div id="lab-replay-field"></div>
+              <p id="lab-replay-caption" class="subtle" role="status"></p>
+            </section>
+            <section class="native-results" aria-labelledby="portable-review-title">
+              <h5 id="portable-review-title">Review a portable recording</h5>
+              <p class="subtle">Open a .sbreplay recording to replay its native commands and verify the captured endpoint in a separate browser worker. The original host can be offline. Browser replay supports its installed brain families; unsupported sources can be reviewed by explicitly choosing a compatible native host.</p>
+              <label for="portable-review-file">Replay package (up to 32 MiB)</label>
+              <input id="portable-review-file" type="file" accept=".sbreplay">
+              <label for="portable-review-engine">Reconstruct with</label>
+              <select id="portable-review-engine">
+                <option value="browser" selected>This browser — keep the file on this device</option>
+                <option value="native">Connected native host — send it the file</option>
+              </select>
+              <label for="portable-review-tick">Target tick (leave empty for the saved cut)</label>
+              <input id="portable-review-tick" type="text" inputmode="numeric" maxlength="20">
+              <p id="portable-review-helper" class="subtle"></p>
+              <button id="portable-review-submit" type="button" disabled>Reconstruct in browser</button>
+              <button id="portable-review-cancel" type="button" disabled>Cancel reconstruction</button>
+              <button id="portable-review-open" type="button" disabled>View reconstructed tick in World</button>
+              <p id="portable-review-status" class="subtle" role="status"></p>
+              <div id="portable-review-field"></div>
+              <p id="portable-review-caption" class="subtle"></p>
+            </section>
+            <section class="native-results" aria-labelledby="native-replay-file-title">
+              <h5 id="native-replay-file-title">Open a saved observation</h5>
+              <p class="subtle">Inspect a recorded scene and the evidence its host reported, even after disconnecting.</p>
+              <label for="lab-replay-file">Recorded observation JSON (up to 12 MiB)</label>
+              <input id="lab-replay-file" type="file" accept=".json,application/json">
+              <button id="lab-replay-file-close" type="button" disabled>Clear file review</button>
+              <p id="lab-replay-file-status" class="subtle" role="status"></p>
+              <div id="lab-replay-file-field"></div>
+              <p id="lab-replay-file-caption" class="subtle" role="status"></p>
+            </section>
+            <section class="native-results" aria-labelledby="native-create-title">
+              <h5 id="native-create-title">Run a future from a saved world</h5>
+              <p class="subtle">An unchanged future runs one trajectory. A treatment runs beside an unchanged control from the identical saved state. Both execute on the connected host independently of its live world.</p>
+              <form id="lab-branch-form" class="native-study-form">
+                <label for="lab-branch-name">Study name
+                  <input id="lab-branch-name" type="text" value="future" pattern="[A-Za-z0-9_\-]{1,64}" maxlength="64" required>
+                </label>
+                <label for="lab-branch-ticks">Future ticks
+                  <input id="lab-branch-ticks" type="number" min="1" max="10000" step="1" value="120" required>
+                </label>
+                <label for="lab-branch-kind">Treatment
+                  <select id="lab-branch-kind">
+                    <option value="unchanged">Unchanged future</option>
+                    <option value="drought">Drought versus control</option>
+                    <option value="resource_shock">Food shock versus control</option>
+                    <option value="temperature">Temperature stress versus control</option>
+                    <option value="cooperation">Cooperation versus control</option>
+                    <option value="closed_world">Population injection policy versus control</option>
+                    <option value="archive">Archived genomes versus control</option>
+                  </select>
+                </label>
+                <fieldset data-lab-kinds="drought resource_shock temperature cooperation closed_world archive" hidden disabled>
+                  <legend>Treatment timing</legend>
+                  <label for="lab-treatment-delay">Wait before treatment (ticks)
+                    <input id="lab-treatment-delay" type="number" min="0" max="9999" step="1" value="0" aria-describedby="lab-treatment-delay-help" required>
+                  </label>
+                  <p id="lab-treatment-delay-help" class="subtle">Zero applies the treatment at the saved tick. A delay lets both futures evolve first and must be shorter than the study horizon.</p>
+                </fieldset>
+                <fieldset data-lab-kinds="drought" hidden disabled>
+                  <legend>Whole-world drought</legend>
+                  <label for="lab-drought-ticks">Duration (ticks)
+                    <input id="lab-drought-ticks" type="number" min="1" max="4294967295" step="1" value="120" required>
+                  </label>
+                  <label for="lab-growth-scale">Food growth multiplier (0–1)
+                    <input id="lab-growth-scale" type="number" min="0" max="1" step="any" value="0.1" required>
+                  </label>
+                </fieldset>
+                <fieldset data-lab-kinds="resource_shock" hidden disabled>
+                  <legend>Whole-world food shock</legend>
+                  <label for="lab-bloom">Food added per cell
+                    <input id="lab-bloom" type="number" min="0" step="any" value="0" required>
+                  </label>
+                  <label for="lab-scorch">Fraction of food removed (0–1)
+                    <input id="lab-scorch" type="number" min="0" max="1" step="any" value="0.5" required>
+                  </label>
+                </fieldset>
+                <fieldset data-lab-kinds="temperature" hidden disabled>
+                  <legend>Temperature stress</legend>
+                  <label for="lab-discomfort">Discomfort health drain rate
+                    <input id="lab-discomfort" type="number" min="0" step="any" value="0.01" required>
+                  </label>
+                  <label for="lab-comfort-band">Comfort band around preferred temperature
+                    <input id="lab-comfort-band" type="number" min="0" step="any" value="0.1" required>
+                  </label>
+                </fieldset>
+                <fieldset data-lab-kinds="cooperation" hidden disabled>
+                  <legend>Sharing and reproduction</legend>
+                  <label for="lab-sharing-rate">Legacy sharing fraction (recorded only, 0–1)
+                    <input id="lab-sharing-rate" type="number" min="0" max="1" step="any" value="0.9" aria-describedby="lab-sharing-rate-help" required>
+                  </label>
+                  <p id="lab-sharing-rate-help" class="subtle">This fraction is retained in the study. Current sharing behavior uses the transfer amount and distance below.</p>
+                  <label for="lab-transfer-rate">Energy transferred during sharing
+                    <input id="lab-transfer-rate" type="number" min="0" step="any" value="0.5" required>
+                  </label>
+                  <label for="lab-sharing-distance">Sharing distance (positive world units)
+                    <input id="lab-sharing-distance" type="number" min="1e-45" step="any" value="40" required>
+                  </label>
+                  <p class="subtle">Use a positive distance. Set the transfer amount to zero to disable sharing.</p>
+                  <label for="lab-partner-chance">Crossover partner chance (optional, 0–1)
+                    <input id="lab-partner-chance" type="number" min="0" max="1" step="any" placeholder="Keep saved value" aria-describedby="lab-partner-chance-help">
+                  </label>
+                  <p id="lab-partner-chance-help" class="subtle">Leave blank to keep the saved partner chance. Zero is an explicit override for the treatment.</p>
+                </fieldset>
+                <fieldset data-lab-kinds="closed_world" hidden disabled>
+                  <legend>Population injection policy</legend>
+                  <label for="lab-closed">Policy for treatment
+                    <select id="lab-closed">
+                      <option value="true">Closed — no automatic population injection</option>
+                      <option value="false">Open — permit configured population injection</option>
+                    </select>
+                  </label>
+                </fieldset>
+                <fieldset data-lab-kinds="archive" hidden disabled>
+                  <legend>Restore archived genomes</legend>
+                  <p class="subtle">Requires a complete owner checkpoint with an active behavioral archive. The treatment restores genomes from the highest-quality occupied cells; the control retains the saved population.</p>
+                  <label for="lab-archive-count">Maximum archived cells (1–1000)
+                    <input id="lab-archive-count" type="number" min="1" max="1000" step="1" value="1" required>
+                  </label>
+                  <label for="lab-archive-seed">Placement seed
+                    <input id="lab-archive-seed" type="number" min="0" max="4294967295" step="1" value="42" required>
+                  </label>
+                  <p class="subtle">The host checks the saved archive and population limits before accepting the study.</p>
+                </fieldset>
+                <button id="lab-branch-launch" class="secondary-action" type="submit" disabled>Run study from selected checkpoint</button>
+                <p id="lab-form-error" class="subtle" role="status" aria-live="polite"></p>
+              </form>
+              <div class="inline-actions">
+                <button id="lab-branch-retry" type="button" disabled>Retry same study request</button>
+                <button id="lab-branch-forget" type="button" disabled>Forget study retry reference</button>
+                <button id="lab-branch-cancel" type="button" disabled>Cancel selected study</button>
+              </div>
+              <p id="lab-study-recovery" class="subtle" role="status" aria-live="polite"></p>
+            </section>
+            <details class="native-results">
+              <summary>Recover original requests</summary>
+              <p class="subtle">This tab retains unconfirmed saves and study requests across reloads. Reconnect to the same host and owner session, then explicitly retry the original request. Forgetting a reference does not cancel server work. After a host restart, inspect its retained catalogs for the outcome.</p>
+              <button id="lab-recovery-refresh" type="button" disabled>Refresh recovery storage</button>
+              <label for="lab-recovery-select">Retained retry reference</label>
+              <select id="lab-recovery-select" disabled><option value="">No reference selected</option></select>
+              <p id="lab-recovery-detail" class="subtle" role="status"></p>
+              <button id="lab-recovery-forget" type="button" disabled>Forget selected retry reference</button>
+            </details>
+            <section class="native-results" aria-labelledby="native-results-title">
+              <h5 id="native-results-title">Study observations</h5>
+              <p class="subtle">Select a completed study to inspect its saved report. Load its recorded trajectories to compare each observed tick. These describe one saved starting state.</p>
+              <div class="inline-actions">
+                <button id="lab-report-preview" type="button" disabled>Read verified report</button>
+                <button id="lab-trajectories-preview" type="button" disabled>Load recorded trajectories</button>
+                <button id="lab-report-download" type="button" disabled>Download report</button>
+              </div>
+              <section id="lab-study-report" aria-label="Verified native study report" hidden></section>
+              <section id="lab-study-trajectories" aria-label="Recorded native study trajectories" hidden></section>
+            </section>
+            <section class="native-results" aria-labelledby="native-artifacts-title">
+              <h5 id="native-artifacts-title">Complete study artifacts</h5>
+              <p class="subtle">Browse the retained source, plan, report and bundle files. Each download checks the recorded size and SHA-256 before saving.</p>
+              <div class="inline-actions">
+                <button id="lab-artifact-refresh" type="button" disabled>Refresh artifacts</button>
+                <button id="lab-artifact-first" type="button" disabled>First page</button>
+                <button id="lab-artifact-next" type="button" disabled>Next page</button>
+              </div>
+              <label for="lab-artifact-select">Artifact</label>
+              <select id="lab-artifact-select" disabled><option value="">No artifacts loaded</option></select>
+              <p id="lab-artifact-detail" class="subtle" role="status"></p>
+              <button id="lab-artifact-download" type="button" disabled>Download selected artifact</button>
+            </section>
+            <p id="native-download-status" class="subtle" role="status" aria-live="polite"></p>
+            <details id="experiment-lab" class="native-results native-experiments">
+              <summary>Matched-seed experiments</summary>
+              <p class="subtle">Compare independent worlds across the same seed cohort. Author a plan here, then explicitly submit it to the connected native host.</p>
+              <p id="experiment-source" class="subtle" role="status"></p>
+              <p id="experiment-notice" class="subtle" role="status" aria-live="polite"></p>
+              <section class="native-results" aria-labelledby="native-experiment-catalog-title">
+                <h5 id="native-experiment-catalog-title">Retained experiments</h5>
+                <label for="experiment-select">Experiment</label>
+                <select id="experiment-select" disabled><option value="">No retained experiments observed</option></select>
+                <div class="inline-actions">
+                  <button id="experiment-catalog-refresh" type="button" disabled>Refresh experiments</button>
+                  <button id="experiment-catalog-first" type="button" disabled>First page</button>
+                  <button id="experiment-catalog-next" type="button" disabled>Next page</button>
+                </div>
+                <p id="experiment-catalog-detail" class="subtle"></p>
+                <p id="experiment-capacity" class="subtle"></p>
+              </section>
+              <section class="native-results" aria-labelledby="native-experiment-create-title">
+                <h5 id="native-experiment-create-title">Create a matched-seed experiment</h5>
+                <p class="subtle">Each arm starts fresh worlds from the runner’s defaults plus its overrides, using the same seed set. These runs begin independently of the current world and saved checkpoints.</p>
+                <form id="native-experiment-form">
+                  <div id="experiment-plan-tools"></div>
+                  <label for="experiment-id">Experiment ID (optional)
+                    <input id="experiment-id" type="text" maxlength="128" pattern="[A-Za-z0-9_-]+" placeholder="Host assigns an ID when blank">
+                  </label>
+                  <label for="experiment-description">Description (optional)
+                    <input id="experiment-description" type="text" maxlength="1024" placeholder="Question this experiment should answer">
+                  </label>
+                  <label for="experiment-seeds">Exact decimal seeds, separated by commas or spaces
+                    <input id="experiment-seeds" type="text" value="11, 42, 137" maxlength="2048" spellcheck="false" required>
+                  </label>
+                  <p class="subtle">Use 1–32 distinct integers from 0 through 18446744073709551615. A single seed pair supports descriptive results only.</p>
+                  <label for="experiment-ticks">Ticks per run
+                    <input id="experiment-ticks" type="number" min="1" max="10000000" step="1" value="200" required>
+                  </label>
+                  <label for="experiment-concurrency">Maximum simultaneous runs
+                    <input id="experiment-concurrency" type="number" min="1" max="8" step="1" value="1" required>
+                  </label>
+                  <h5>Experiment arms</h5>
+                  <p class="subtle">Compare 2–8 brain families or treatments. Each arm receives every shared seed. Duplicate an arm to change one setting; its position in the plan is preserved.</p>
+                  <p id="experiment-arm-summary" class="subtle" role="status" aria-live="polite"></p>
+                  <div id="experiment-arms"></div>
+                  <button id="experiment-arm-add" type="button">Add arm</button>
+                  <p class="subtle">Keep initial overrides identical to compare brain families. Optional families require host support. The host validates all configuration keys and refuses seed or recording-policy overrides.</p>
+                  <p class="subtle">Schedule example: <code>[{"tick":100,"set":{"food_growth_rate":0.001}}]</code>. Use ordered ticks within the horizon and numeric live settings. Changes at the same tick retain their order.</p>
+                  <button id="experiment-launch" class="secondary-action" type="submit" disabled>Create matched-seed experiment</button>
+                </form>
+                <p id="experiment-form-error" class="subtle" role="alert"></p>
+                <p id="experiment-admission" class="subtle" role="status"></p>
+                <div class="inline-actions">
+                  <button id="experiment-retry" type="button" disabled>Retry exact request</button>
+                  <button id="experiment-forget" type="button" disabled>Forget unconfirmed request</button>
+                </div>
+                <details id="experiment-recovery">
+                  <summary>Recover unresolved experiment requests</summary>
+                  <p id="experiment-recovery-help" class="subtle">Reconnect to the same host and owner session to explicitly retry a retained request. After a host restart, inspect the catalog for its outcome. Forgetting a reference does not cancel, repeat or remove server work.</p>
+                  <button id="experiment-recovery-refresh" type="button" disabled>Refresh recovery storage</button>
+                  <label for="experiment-recovery-select">Retained original request</label>
+                  <select id="experiment-recovery-select" disabled><option value="">No unresolved references observed</option></select>
+                  <p id="experiment-recovery-detail" class="subtle" role="status" aria-live="polite"></p>
+                  <pre id="experiment-recovery-request" aria-label="Original experiment inputs" tabindex="0" hidden></pre>
+                  <button id="experiment-recovery-forget" type="button" aria-describedby="experiment-recovery-help" disabled>Forget selected reference</button>
+                </details>
+              </section>
+              <section class="native-results" aria-labelledby="native-experiment-runs-title">
+                <h5 id="native-experiment-runs-title">Observed runs</h5>
+                <p id="experiment-status" class="subtle" role="status"></p>
+                <p id="experiment-batch-error" class="subtle"></p>
+                <div class="inline-actions">
+                  <button id="experiment-refresh" type="button" disabled>Refresh selected status</button>
+                  <button id="experiment-cancel" type="button" disabled>Cancel unfinished runs</button>
+                  <button id="experiment-resume" type="button" disabled>Resume unfinished runs</button>
+                  <button id="experiment-retry-failed" type="button" disabled>Retry failed runs from saved progress</button>
+                </div>
+                <p class="subtle">Retry preserves failure evidence and requires a verified continuation for every failed run. Completed runs remain unchanged. After an uncertain response, refresh status before retrying. Saved progress may lag the running world.</p>
+                <p id="experiment-run-page" class="subtle"></p>
+                <div class="inline-actions">
+                  <button id="experiment-run-previous" type="button" disabled>Previous run page</button>
+                  <button id="experiment-run-next" type="button" disabled>Next run page</button>
+                </div>
+                <ol id="experiment-runs" aria-label="Observed experiment runs"></ol>
+              </section>
+              <section class="native-results" aria-labelledby="native-experiment-download-title">
+                <h5 id="native-experiment-download-title">Completed run downloads</h5>
+                <label for="experiment-artifact-run">Completed run</label>
+                <select id="experiment-artifact-run" disabled><option value="">No completed runs observed</option></select>
+                <button id="experiment-artifacts-load" type="button" disabled>Load verified run files</button>
+                <p id="experiment-artifact-summary" class="subtle" role="status"></p>
+                <label for="experiment-artifact-select">Run file</label>
+                <select id="experiment-artifact-select" disabled><option value="">Load a completed run’s files</option></select>
+                <p id="experiment-artifact-detail" class="subtle"></p>
+                <div class="inline-actions">
+                  <button id="experiment-artifact-download" type="button" disabled>Download selected file</button>
+                  <button id="experiment-bundle-download" type="button" disabled>Download complete run bundle (.zip)</button>
+                </div>
+                <p id="experiment-download-status" class="subtle" role="status" aria-live="polite"></p>
+                <p class="subtle">Downloads check each file’s size and SHA-256. The ZIP preserves the original manifest and paths for bundle verification or replay tools. Preparing a download does not replay the experiment.</p>
+              </section>
+              <section class="native-results" aria-labelledby="native-experiment-comparison-title">
+                <h5 id="native-experiment-comparison-title">Paired endpoint comparison</h5>
+                <p class="subtle">Choose two fully completed arms and a terminal metric. Every distinct matched seed contributes one pair. Results report challenger minus baseline; larger values alone do not imply better fitness.</p>
+                <label for="experiment-compare-baseline">Baseline arm</label>
+                <select id="experiment-compare-baseline" disabled></select>
+                <label for="experiment-compare-challenger">Challenger arm</label>
+                <select id="experiment-compare-challenger" disabled></select>
+                <label for="experiment-metric">Endpoint metric</label>
+                <select id="experiment-metric" disabled></select>
+                <button id="experiment-compare" type="button" disabled>Compare completed arms</button>
+                <section id="experiment-comparison" aria-label="Observed paired comparison" hidden></section>
+                <h5>Whole-experiment report</h5>
+                <p class="subtle">After all runs finish, compare every other arm against one baseline. Choose the endpoints before requesting one jointly corrected report. Every arm retains the complete matched seed cohort.</p>
+                <label for="experiment-family-baseline">Report baseline arm</label>
+                <select id="experiment-family-baseline" disabled></select>
+                <fieldset id="experiment-family-metrics"><legend>Endpoints in this analysis</legend></fieldset>
+                <p id="experiment-family-scope" class="subtle" role="status" aria-live="polite"></p>
+                <button id="experiment-compare-family" type="button" disabled>Compare whole experiment</button>
+                <section id="experiment-comparison-family" aria-label="Last observed whole-experiment report" hidden></section>
+                <button id="experiment-export" type="button" disabled>Export browser observation JSON</button>
+                <p id="experiment-export-status" class="subtle" role="status">Exports retain the observed status and comparison reports. The matching admitted request is included when this tab retains it. This file is separate from the server’s run bundles.</p>
+              </section>
+            </details>
+          </details>
+          <section class="instrument event-history" aria-labelledby="timeline-title">
+            <div class="instrument-heading"><h4 id="timeline-title">Scientific timeline</h4><button type="button" id="timeline-refresh">Refresh</button></div>
+            <p id="timeline-source" class="subtle"></p>
+            <ol id="timeline" class="observations"></ol>
+          </section>
+        </div>
+    <footer class="dock floating" aria-label="World controls">
+      <div class="dock-world">
+        <div class="dock-title"><h2>Live world</h2><span id="status" class="state" role="status"><i aria-hidden="true"></i> Opening world…</span></div>
+        <p id="pause-reason" role="status" hidden></p>
+        <p class="dock-scene"><span id="field-title">Evolved Meadow · Long run</span><span id="seed-label">Seed <span id="seed">42</span></span></p>
+        <dl class="telemetry" aria-label="Latest completed tick">
+            <div><dt>Tick</dt><dd id="tick">—</dd></div>
+            <div><dt>Living</dt><dd id="population">—</dd></div>
+            <div><dt>Births</dt><dd id="births">—</dd></div>
+            <div><dt>Deaths</dt><dd id="deaths">—</dd></div>
+          </dl>
+      </div>
+      <div class="playback" aria-label="Simulation controls">
+            <button type="button" id="run" class="run" title="Space" disabled>Run</button>
+            <button type="button" id="step" disabled>Step</button>
+            <label class="speed"><span class="sr-only">Simulation speed</span><select id="speed" disabled><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+            <button id="reset" type="button" title="Restart this world" disabled>Reset</button>
+            <button id="fast-forward" type="button" title="Run at up to 32× with the 3D view off" disabled>Fast-forward</button>
+            <button id="camera-menu" type="button" aria-expanded="false" aria-controls="camera-controls" disabled>Camera</button>
+          </div>
+      <div class="view-tools" id="camera-controls" aria-label="Camera controls">
+                <button id="overhead" type="button" aria-pressed="false" disabled>Overhead</button>
+                <button id="iso" type="button" aria-pressed="false" disabled>Isometric</button>
+                <button id="perspective" type="button" aria-pressed="true" disabled>Low</button>
+                <button id="frame" type="button" aria-label="Frame world" disabled>Frame<span class="desktop-camera-label"> world</span></button>
+                <button id="follow" type="button" aria-pressed="false" aria-label="Follow: Off" disabled>Follow<span id="follow-label" class="desktop-camera-label">: Off</span></button>
+              </div>
+      <div class="dock-end">
+        <div class="tabs" role="tablist" aria-label="Simulation views">
+          <button type="button" id="world-tab" role="tab" aria-selected="true" aria-controls="world-panel" data-view="world">World</button>
+          <button type="button" id="observatory-tab" role="tab" aria-selected="false" aria-controls="observatory-panel" data-view="observatory" tabindex="-1" disabled>Observatory</button>
+          <button type="button" id="lab-tab" role="tab" aria-selected="false" aria-controls="lab-panel" data-view="lab" tabindex="-1" disabled>Lab</button>
+        </div>
+        <a href="/#guide" class="site-back" aria-label="ScriptBots field guide">Field guide ↗</a>
+      </div>
+    </footer>
+  </section>
+  <!-- end live workbench -->
+  </main>
+  <script type="module" src="../app.mjs"></script>
+</body>
+</html>

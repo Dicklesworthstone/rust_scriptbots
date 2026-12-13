@@ -27,6 +27,7 @@ fn test_channel_options() -> ChannelHostOptions {
         protocol_event_capacity: 512,
         submit_deadline: Duration::from_secs(5),
         maintenance_period: Duration::from_millis(1),
+        journal_stall_timeout: None,
     }
 }
 

@@ -1,0 +1,1301 @@
+{
+ "site": "01d9eb4fed0e6b206b7290018a2282c166aac7e2",
+ "scenario": "meadow",
+ "seed": 20260717,
+ "ticks": 1500,
+ "every": 25,
+ "assets": "https://scriptbots.org/releases/01d9eb4fed0e6b206b7290018a2282c166aac7e2/assets/",
+ "wasmSha256": "6774a652bb197c72d5401b3ef9be6d3c00f377a5dafa28c4c49065be89551bc9",
+ "locomotion": "solid",
+ "node": "v26.8.1",
+ "cpu": "Apple M5 Ultra",
+ "logicalCpus": 36,
+ "families": [
+  "mlp",
+  "dwraon",
+  "assembly"
+ ],
+ "rows": [
+  {
+   "tick": 0,
+   "population": 64,
+   "births": 0,
+   "deaths": 0,
+   "avgEnergy": 1,
+   "avgHealth": 1,
+   "diets": [
+    23,
+    21,
+    20
+   ],
+   "families": {
+    "mlp": 22,
+    "dwraon": 21,
+    "assembly": 21
+   },
+   "maxGeneration": 0,
+   "meanGeneration": 0,
+   "msPerTick": null
+  },
+  {
+   "tick": 25,
+   "population": 64,
+   "births": 0,
+   "deaths": 0,
+   "avgEnergy": 0.9805,
+   "avgHealth": 0.9682,
+   "diets": [
+    23,
+    21,
+    20
+   ],
+   "families": {
+    "mlp": 22,
+    "dwraon": 21,
+    "assembly": 21
+   },
+   "maxGeneration": 0,
+   "meanGeneration": 0,
+   "msPerTick": 1.093
+  },
+  {
+   "tick": 50,
+   "population": 64,
+   "births": 0,
+   "deaths": 0,
+   "avgEnergy": 0.9611,
+   "avgHealth": 0.9365,
+   "diets": [
+    23,
+    21,
+    20
+   ],
+   "families": {
+    "mlp": 22,
+    "dwraon": 21,
+    "assembly": 21
+   },
+   "maxGeneration": 0,
+   "meanGeneration": 0,
+   "msPerTick": 0.518
+  },
+  {
+   "tick": 75,
+   "population": 89,
+   "births": 25,
+   "deaths": 0,
+   "avgEnergy": 0.956,
+   "avgHealth": 0.9281,
+   "diets": [
+    33,
+    30,
+    26
+   ],
+   "families": {
+    "mlp": 33,
+    "dwraon": 28,
+    "assembly": 28
+   },
+   "maxGeneration": 1,
+   "meanGeneration": 0.28,
+   "msPerTick": 0.572
+  },
+  {
+   "tick": 100,
+   "population": 97,
+   "births": 33,
+   "deaths": 0,
+   "avgEnergy": 0.9421,
+   "avgHealth": 0.9052,
+   "diets": [
+    36,
+    34,
+    27
+   ],
+   "families": {
+    "mlp": 35,
+    "dwraon": 28,
+    "assembly": 34
+   },
+   "maxGeneration": 1,
+   "meanGeneration": 0.34,
+   "msPerTick": 0.598
+  },
+  {
+   "tick": 125,
+   "population": 108,
+   "births": 45,
+   "deaths": 1,
+   "avgEnergy": 0.8116,
+   "avgHealth": 0.8586,
+   "diets": [
+    39,
+    39,
+    30
+   ],
+   "families": {
+    "mlp": 37,
+    "dwraon": 33,
+    "assembly": 38
+   },
+   "maxGeneration": 2,
+   "meanGeneration": 0.42,
+   "msPerTick": 0.521
+  },
+  {
+   "tick": 150,
+   "population": 126,
+   "births": 64,
+   "deaths": 2,
+   "avgEnergy": 0.7452,
+   "avgHealth": 0.86,
+   "diets": [
+    45,
+    44,
+    37
+   ],
+   "families": {
+    "mlp": 43,
+    "dwraon": 37,
+    "assembly": 46
+   },
+   "maxGeneration": 2,
+   "meanGeneration": 0.56,
+   "msPerTick": 0.451
+  },
+  {
+   "tick": 175,
+   "population": 137,
+   "births": 75,
+   "deaths": 2,
+   "avgEnergy": 0.7148,
+   "avgHealth": 0.844,
+   "diets": [
+    50,
+    49,
+    38
+   ],
+   "families": {
+    "mlp": 45,
+    "dwraon": 42,
+    "assembly": 50
+   },
+   "maxGeneration": 2,
+   "meanGeneration": 0.66,
+   "msPerTick": 0.731
+  },
+  {
+   "tick": 200,
+   "population": 154,
+   "births": 94,
+   "deaths": 4,
+   "avgEnergy": 0.6838,
+   "avgHealth": 0.8414,
+   "diets": [
+    57,
+    56,
+    41
+   ],
+   "families": {
+    "mlp": 50,
+    "dwraon": 47,
+    "assembly": 57
+   },
+   "maxGeneration": 3,
+   "meanGeneration": 0.77,
+   "msPerTick": 0.643
+  },
+  {
+   "tick": 225,
+   "population": 175,
+   "births": 115,
+   "deaths": 4,
+   "avgEnergy": 0.676,
+   "avgHealth": 0.8322,
+   "diets": [
+    62,
+    66,
+    47
+   ],
+   "families": {
+    "mlp": 55,
+    "dwraon": 56,
+    "assembly": 64
+   },
+   "maxGeneration": 3,
+   "meanGeneration": 0.9,
+   "msPerTick": 0.884
+  },
+  {
+   "tick": 250,
+   "population": 188,
+   "births": 129,
+   "deaths": 5,
+   "avgEnergy": 0.6781,
+   "avgHealth": 0.825,
+   "diets": [
+    67,
+    70,
+    51
+   ],
+   "families": {
+    "mlp": 55,
+    "dwraon": 62,
+    "assembly": 71
+   },
+   "maxGeneration": 3,
+   "meanGeneration": 0.98,
+   "msPerTick": 1.002
+  },
+  {
+   "tick": 275,
+   "population": 214,
+   "births": 156,
+   "deaths": 6,
+   "avgEnergy": 0.6937,
+   "avgHealth": 0.8134,
+   "diets": [
+    73,
+    85,
+    56
+   ],
+   "families": {
+    "mlp": 60,
+    "dwraon": 69,
+    "assembly": 85
+   },
+   "maxGeneration": 3,
+   "meanGeneration": 1.1,
+   "msPerTick": 0.929
+  },
+  {
+   "tick": 300,
+   "population": 246,
+   "births": 190,
+   "deaths": 8,
+   "avgEnergy": 0.7107,
+   "avgHealth": 0.8103,
+   "diets": [
+    82,
+    101,
+    63
+   ],
+   "families": {
+    "mlp": 67,
+    "dwraon": 86,
+    "assembly": 93
+   },
+   "maxGeneration": 4,
+   "meanGeneration": 1.25,
+   "msPerTick": 1.261
+  },
+  {
+   "tick": 325,
+   "population": 254,
+   "births": 205,
+   "deaths": 15,
+   "avgEnergy": 0.724,
+   "avgHealth": 0.8247,
+   "diets": [
+    83,
+    106,
+    65
+   ],
+   "families": {
+    "mlp": 69,
+    "dwraon": 89,
+    "assembly": 96
+   },
+   "maxGeneration": 4,
+   "meanGeneration": 1.35,
+   "msPerTick": 1.262
+  },
+  {
+   "tick": 350,
+   "population": 296,
+   "births": 250,
+   "deaths": 18,
+   "avgEnergy": 0.7454,
+   "avgHealth": 0.8314,
+   "diets": [
+    96,
+    128,
+    72
+   ],
+   "families": {
+    "mlp": 73,
+    "dwraon": 104,
+    "assembly": 119
+   },
+   "maxGeneration": 4,
+   "meanGeneration": 1.49,
+   "msPerTick": 1.674
+  },
+  {
+   "tick": 375,
+   "population": 331,
+   "births": 286,
+   "deaths": 19,
+   "avgEnergy": 0.7491,
+   "avgHealth": 0.8274,
+   "diets": [
+    105,
+    144,
+    82
+   ],
+   "families": {
+    "mlp": 78,
+    "dwraon": 121,
+    "assembly": 132
+   },
+   "maxGeneration": 5,
+   "meanGeneration": 1.63,
+   "msPerTick": 1.596
+  },
+  {
+   "tick": 400,
+   "population": 357,
+   "births": 313,
+   "deaths": 20,
+   "avgEnergy": 0.746,
+   "avgHealth": 0.8146,
+   "diets": [
+    119,
+    151,
+    87
+   ],
+   "families": {
+    "mlp": 82,
+    "dwraon": 129,
+    "assembly": 146
+   },
+   "maxGeneration": 5,
+   "meanGeneration": 1.73,
+   "msPerTick": 2.055
+  },
+  {
+   "tick": 425,
+   "population": 412,
+   "births": 370,
+   "deaths": 22,
+   "avgEnergy": 0.7636,
+   "avgHealth": 0.8188,
+   "diets": [
+    138,
+    173,
+    101
+   ],
+   "families": {
+    "mlp": 90,
+    "dwraon": 149,
+    "assembly": 173
+   },
+   "maxGeneration": 5,
+   "meanGeneration": 1.87,
+   "msPerTick": 2
+  },
+  {
+   "tick": 450,
+   "population": 478,
+   "births": 438,
+   "deaths": 24,
+   "avgEnergy": 0.7847,
+   "avgHealth": 0.8262,
+   "diets": [
+    159,
+    206,
+    113
+   ],
+   "families": {
+    "mlp": 103,
+    "dwraon": 183,
+    "assembly": 192
+   },
+   "maxGeneration": 6,
+   "meanGeneration": 2.03,
+   "msPerTick": 2.97
+  },
+  {
+   "tick": 475,
+   "population": 509,
+   "births": 472,
+   "deaths": 27,
+   "avgEnergy": 0.786,
+   "avgHealth": 0.8131,
+   "diets": [
+    166,
+    225,
+    118
+   ],
+   "families": {
+    "mlp": 102,
+    "dwraon": 195,
+    "assembly": 212
+   },
+   "maxGeneration": 6,
+   "meanGeneration": 2.09,
+   "msPerTick": 3.118
+  },
+  {
+   "tick": 500,
+   "population": 569,
+   "births": 536,
+   "deaths": 31,
+   "avgEnergy": 0.797,
+   "avgHealth": 0.8086,
+   "diets": [
+    185,
+    250,
+    134
+   ],
+   "families": {
+    "mlp": 110,
+    "dwraon": 221,
+    "assembly": 238
+   },
+   "maxGeneration": 6,
+   "meanGeneration": 2.22,
+   "msPerTick": 3.691
+  },
+  {
+   "tick": 525,
+   "population": 669,
+   "births": 639,
+   "deaths": 34,
+   "avgEnergy": 0.8176,
+   "avgHealth": 0.8197,
+   "diets": [
+    216,
+    298,
+    155
+   ],
+   "families": {
+    "mlp": 122,
+    "dwraon": 267,
+    "assembly": 280
+   },
+   "maxGeneration": 7,
+   "meanGeneration": 2.41,
+   "msPerTick": 4.054
+  },
+  {
+   "tick": 550,
+   "population": 723,
+   "births": 696,
+   "deaths": 37,
+   "avgEnergy": 0.8188,
+   "avgHealth": 0.8075,
+   "diets": [
+    230,
+    321,
+    172
+   ],
+   "families": {
+    "mlp": 126,
+    "dwraon": 293,
+    "assembly": 304
+   },
+   "maxGeneration": 7,
+   "meanGeneration": 2.5,
+   "msPerTick": 4.745
+  },
+  {
+   "tick": 575,
+   "population": 814,
+   "births": 797,
+   "deaths": 47,
+   "avgEnergy": 0.8345,
+   "avgHealth": 0.8173,
+   "diets": [
+    254,
+    370,
+    190
+   ],
+   "families": {
+    "mlp": 127,
+    "dwraon": 341,
+    "assembly": 346
+   },
+   "maxGeneration": 7,
+   "meanGeneration": 2.64,
+   "msPerTick": 5.273
+  },
+  {
+   "tick": 600,
+   "population": 948,
+   "births": 937,
+   "deaths": 55,
+   "avgEnergy": 0.8513,
+   "avgHealth": 0.827,
+   "diets": [
+    304,
+    422,
+    222
+   ],
+   "families": {
+    "mlp": 158,
+    "dwraon": 392,
+    "assembly": 398
+   },
+   "maxGeneration": 7,
+   "meanGeneration": 2.81,
+   "msPerTick": 6.286
+  },
+  {
+   "tick": 625,
+   "population": 1026,
+   "births": 1021,
+   "deaths": 61,
+   "avgEnergy": 0.853,
+   "avgHealth": 0.8197,
+   "diets": [
+    329,
+    456,
+    241
+   ],
+   "families": {
+    "mlp": 159,
+    "dwraon": 428,
+    "assembly": 439
+   },
+   "maxGeneration": 7,
+   "meanGeneration": 2.89,
+   "msPerTick": 5.856
+  },
+  {
+   "tick": 650,
+   "population": 1188,
+   "births": 1192,
+   "deaths": 70,
+   "avgEnergy": 0.8668,
+   "avgHealth": 0.8261,
+   "diets": [
+    380,
+    540,
+    268
+   ],
+   "families": {
+    "mlp": 171,
+    "dwraon": 514,
+    "assembly": 503
+   },
+   "maxGeneration": 7,
+   "meanGeneration": 3.06,
+   "msPerTick": 7.617
+  },
+  {
+   "tick": 675,
+   "population": 1375,
+   "births": 1385,
+   "deaths": 76,
+   "avgEnergy": 0.8765,
+   "avgHealth": 0.8297,
+   "diets": [
+    435,
+    630,
+    310
+   ],
+   "families": {
+    "mlp": 191,
+    "dwraon": 606,
+    "assembly": 578
+   },
+   "maxGeneration": 8,
+   "meanGeneration": 3.21,
+   "msPerTick": 9.619
+  },
+  {
+   "tick": 700,
+   "population": 1481,
+   "births": 1500,
+   "deaths": 85,
+   "avgEnergy": 0.8751,
+   "avgHealth": 0.8213,
+   "diets": [
+    465,
+    685,
+    331
+   ],
+   "families": {
+    "mlp": 203,
+    "dwraon": 650,
+    "assembly": 628
+   },
+   "maxGeneration": 8,
+   "meanGeneration": 3.32,
+   "msPerTick": 8.782
+  },
+  {
+   "tick": 725,
+   "population": 1727,
+   "births": 1761,
+   "deaths": 100,
+   "avgEnergy": 0.8818,
+   "avgHealth": 0.8304,
+   "diets": [
+    543,
+    799,
+    385
+   ],
+   "families": {
+    "mlp": 230,
+    "dwraon": 765,
+    "assembly": 732
+   },
+   "maxGeneration": 8,
+   "meanGeneration": 3.48,
+   "msPerTick": 13.156
+  },
+  {
+   "tick": 750,
+   "population": 2001,
+   "births": 2045,
+   "deaths": 110,
+   "avgEnergy": 0.8885,
+   "avgHealth": 0.8347,
+   "diets": [
+    635,
+    930,
+    436
+   ],
+   "families": {
+    "mlp": 256,
+    "dwraon": 902,
+    "assembly": 843
+   },
+   "maxGeneration": 9,
+   "meanGeneration": 3.66,
+   "msPerTick": 12.272
+  },
+  {
+   "tick": 775,
+   "population": 2124,
+   "births": 2181,
+   "deaths": 123,
+   "avgEnergy": 0.8835,
+   "avgHealth": 0.8228,
+   "diets": [
+    675,
+    993,
+    456
+   ],
+   "families": {
+    "mlp": 266,
+    "dwraon": 955,
+    "assembly": 903
+   },
+   "maxGeneration": 9,
+   "meanGeneration": 3.74,
+   "msPerTick": 14.14
+  },
+  {
+   "tick": 800,
+   "population": 2442,
+   "births": 2519,
+   "deaths": 143,
+   "avgEnergy": 0.8894,
+   "avgHealth": 0.8255,
+   "diets": [
+    774,
+    1145,
+    523
+   ],
+   "families": {
+    "mlp": 298,
+    "dwraon": 1106,
+    "assembly": 1038
+   },
+   "maxGeneration": 9,
+   "meanGeneration": 3.89,
+   "msPerTick": 15.812
+  },
+  {
+   "tick": 825,
+   "population": 2814,
+   "births": 2906,
+   "deaths": 158,
+   "avgEnergy": 0.894,
+   "avgHealth": 0.8279,
+   "diets": [
+    903,
+    1327,
+    584
+   ],
+   "families": {
+    "mlp": 340,
+    "dwraon": 1285,
+    "assembly": 1189
+   },
+   "maxGeneration": 9,
+   "meanGeneration": 4.07,
+   "msPerTick": 20.64
+  },
+  {
+   "tick": 850,
+   "population": 2984,
+   "births": 3094,
+   "deaths": 176,
+   "avgEnergy": 0.8914,
+   "avgHealth": 0.8134,
+   "diets": [
+    960,
+    1409,
+    615
+   ],
+   "families": {
+    "mlp": 358,
+    "dwraon": 1361,
+    "assembly": 1265
+   },
+   "maxGeneration": 10,
+   "meanGeneration": 4.14,
+   "msPerTick": 20.397
+  },
+  {
+   "tick": 875,
+   "population": 3389,
+   "births": 3530,
+   "deaths": 207,
+   "avgEnergy": 0.896,
+   "avgHealth": 0.82,
+   "diets": [
+    1105,
+    1602,
+    682
+   ],
+   "families": {
+    "mlp": 393,
+    "dwraon": 1552,
+    "assembly": 1444
+   },
+   "maxGeneration": 10,
+   "meanGeneration": 4.3,
+   "msPerTick": 24.017
+  },
+  {
+   "tick": 900,
+   "population": 3824,
+   "births": 3989,
+   "deaths": 231,
+   "avgEnergy": 0.8974,
+   "avgHealth": 0.8212,
+   "diets": [
+    1255,
+    1821,
+    748
+   ],
+   "families": {
+    "mlp": 443,
+    "dwraon": 1752,
+    "assembly": 1629
+   },
+   "maxGeneration": 10,
+   "meanGeneration": 4.45,
+   "msPerTick": 26.609
+  },
+  {
+   "tick": 925,
+   "population": 4059,
+   "births": 4263,
+   "deaths": 270,
+   "avgEnergy": 0.8939,
+   "avgHealth": 0.814,
+   "diets": [
+    1333,
+    1945,
+    781
+   ],
+   "families": {
+    "mlp": 470,
+    "dwraon": 1862,
+    "assembly": 1727
+   },
+   "maxGeneration": 11,
+   "meanGeneration": 4.54,
+   "msPerTick": 29.358
+  },
+  {
+   "tick": 950,
+   "population": 4597,
+   "births": 4839,
+   "deaths": 308,
+   "avgEnergy": 0.8958,
+   "avgHealth": 0.8181,
+   "diets": [
+    1524,
+    2203,
+    870
+   ],
+   "families": {
+    "mlp": 518,
+    "dwraon": 2092,
+    "assembly": 1987
+   },
+   "maxGeneration": 11,
+   "meanGeneration": 4.69,
+   "msPerTick": 30.953
+  },
+  {
+   "tick": 975,
+   "population": 5118,
+   "births": 5403,
+   "deaths": 351,
+   "avgEnergy": 0.8963,
+   "avgHealth": 0.8178,
+   "diets": [
+    1685,
+    2485,
+    948
+   ],
+   "families": {
+    "mlp": 574,
+    "dwraon": 2340,
+    "assembly": 2204
+   },
+   "maxGeneration": 12,
+   "meanGeneration": 4.85,
+   "msPerTick": 36.878
+  },
+  {
+   "tick": 1000,
+   "population": 5375,
+   "births": 5712,
+   "deaths": 403,
+   "avgEnergy": 0.8913,
+   "avgHealth": 0.8078,
+   "diets": [
+    1778,
+    2627,
+    970
+   ],
+   "families": {
+    "mlp": 595,
+    "dwraon": 2453,
+    "assembly": 2327
+   },
+   "maxGeneration": 12,
+   "meanGeneration": 4.93,
+   "msPerTick": 38.264
+  },
+  {
+   "tick": 1025,
+   "population": 5969,
+   "births": 6358,
+   "deaths": 455,
+   "avgEnergy": 0.893,
+   "avgHealth": 0.8077,
+   "diets": [
+    1993,
+    2948,
+    1028
+   ],
+   "families": {
+    "mlp": 663,
+    "dwraon": 2704,
+    "assembly": 2602
+   },
+   "maxGeneration": 12,
+   "meanGeneration": 5.09,
+   "msPerTick": 41.723
+  },
+  {
+   "tick": 1050,
+   "population": 6589,
+   "births": 7027,
+   "deaths": 504,
+   "avgEnergy": 0.8922,
+   "avgHealth": 0.8061,
+   "diets": [
+    2231,
+    3263,
+    1095
+   ],
+   "families": {
+    "mlp": 726,
+    "dwraon": 2975,
+    "assembly": 2888
+   },
+   "maxGeneration": 12,
+   "meanGeneration": 5.24,
+   "msPerTick": 48.747
+  },
+  {
+   "tick": 1075,
+   "population": 6854,
+   "births": 7368,
+   "deaths": 580,
+   "avgEnergy": 0.8885,
+   "avgHealth": 0.7967,
+   "diets": [
+    2341,
+    3385,
+    1128
+   ],
+   "families": {
+    "mlp": 758,
+    "dwraon": 3083,
+    "assembly": 3013
+   },
+   "maxGeneration": 12,
+   "meanGeneration": 5.33,
+   "msPerTick": 49.752
+  },
+  {
+   "tick": 1100,
+   "population": 7529,
+   "births": 8098,
+   "deaths": 635,
+   "avgEnergy": 0.8882,
+   "avgHealth": 0.7942,
+   "diets": [
+    2615,
+    3710,
+    1204
+   ],
+   "families": {
+    "mlp": 825,
+    "dwraon": 3364,
+    "assembly": 3340
+   },
+   "maxGeneration": 13,
+   "meanGeneration": 5.49,
+   "msPerTick": 54.381
+  },
+  {
+   "tick": 1125,
+   "population": 8168,
+   "births": 8805,
+   "deaths": 703,
+   "avgEnergy": 0.888,
+   "avgHealth": 0.7907,
+   "diets": [
+    2848,
+    4052,
+    1268
+   ],
+   "families": {
+    "mlp": 888,
+    "dwraon": 3635,
+    "assembly": 3645
+   },
+   "maxGeneration": 13,
+   "meanGeneration": 5.63,
+   "msPerTick": 60.901
+  },
+  {
+   "tick": 1150,
+   "population": 8432,
+   "births": 9163,
+   "deaths": 797,
+   "avgEnergy": 0.8825,
+   "avgHealth": 0.7807,
+   "diets": [
+    2943,
+    4197,
+    1292
+   ],
+   "families": {
+    "mlp": 917,
+    "dwraon": 3739,
+    "assembly": 3776
+   },
+   "maxGeneration": 13,
+   "meanGeneration": 5.71,
+   "msPerTick": 61.52
+  },
+  {
+   "tick": 1175,
+   "population": 9040,
+   "births": 9871,
+   "deaths": 897,
+   "avgEnergy": 0.8818,
+   "avgHealth": 0.7773,
+   "diets": [
+    3138,
+    4546,
+    1356
+   ],
+   "families": {
+    "mlp": 991,
+    "dwraon": 3987,
+    "assembly": 4062
+   },
+   "maxGeneration": 13,
+   "meanGeneration": 5.84,
+   "msPerTick": 69.443
+  },
+  {
+   "tick": 1200,
+   "population": 9589,
+   "births": 10524,
+   "deaths": 1002,
+   "avgEnergy": 0.8789,
+   "avgHealth": 0.7718,
+   "diets": [
+    3329,
+    4849,
+    1411
+   ],
+   "families": {
+    "mlp": 1038,
+    "dwraon": 4202,
+    "assembly": 4349
+   },
+   "maxGeneration": 13,
+   "meanGeneration": 5.96,
+   "msPerTick": 75.016
+  },
+  {
+   "tick": 1225,
+   "population": 9789,
+   "births": 10836,
+   "deaths": 1114,
+   "avgEnergy": 0.8729,
+   "avgHealth": 0.758,
+   "diets": [
+    3410,
+    4946,
+    1433
+   ],
+   "families": {
+    "mlp": 1077,
+    "dwraon": 4284,
+    "assembly": 4428
+   },
+   "maxGeneration": 13,
+   "meanGeneration": 6.02,
+   "msPerTick": 71.846
+  },
+  {
+   "tick": 1250,
+   "population": 10314,
+   "births": 11495,
+   "deaths": 1248,
+   "avgEnergy": 0.8717,
+   "avgHealth": 0.7541,
+   "diets": [
+    3582,
+    5238,
+    1494
+   ],
+   "families": {
+    "mlp": 1119,
+    "dwraon": 4474,
+    "assembly": 4721
+   },
+   "maxGeneration": 14,
+   "meanGeneration": 6.13,
+   "msPerTick": 79.378
+  },
+  {
+   "tick": 1275,
+   "population": 10803,
+   "births": 12116,
+   "deaths": 1380,
+   "avgEnergy": 0.8696,
+   "avgHealth": 0.749,
+   "diets": [
+    3768,
+    5475,
+    1560
+   ],
+   "families": {
+    "mlp": 1157,
+    "dwraon": 4682,
+    "assembly": 4964
+   },
+   "maxGeneration": 14,
+   "meanGeneration": 6.23,
+   "msPerTick": 86.832
+  },
+  {
+   "tick": 1300,
+   "population": 10929,
+   "births": 12389,
+   "deaths": 1527,
+   "avgEnergy": 0.8635,
+   "avgHealth": 0.7367,
+   "diets": [
+    3800,
+    5557,
+    1572
+   ],
+   "families": {
+    "mlp": 1166,
+    "dwraon": 4742,
+    "assembly": 5021
+   },
+   "maxGeneration": 15,
+   "meanGeneration": 6.28,
+   "msPerTick": 83.278
+  },
+  {
+   "tick": 1325,
+   "population": 11330,
+   "births": 12955,
+   "deaths": 1692,
+   "avgEnergy": 0.8619,
+   "avgHealth": 0.732,
+   "diets": [
+    3939,
+    5778,
+    1613
+   ],
+   "families": {
+    "mlp": 1193,
+    "dwraon": 4892,
+    "assembly": 5245
+   },
+   "maxGeneration": 15,
+   "meanGeneration": 6.37,
+   "msPerTick": 90.329
+  },
+  {
+   "tick": 1350,
+   "population": 11719,
+   "births": 13500,
+   "deaths": 1848,
+   "avgEnergy": 0.8602,
+   "avgHealth": 0.7248,
+   "diets": [
+    4068,
+    5983,
+    1668
+   ],
+   "families": {
+    "mlp": 1228,
+    "dwraon": 5078,
+    "assembly": 5413
+   },
+   "maxGeneration": 15,
+   "meanGeneration": 6.45,
+   "msPerTick": 96.583
+  },
+  {
+   "tick": 1375,
+   "population": 11794,
+   "births": 13753,
+   "deaths": 2026,
+   "avgEnergy": 0.856,
+   "avgHealth": 0.7131,
+   "diets": [
+    4105,
+    6026,
+    1663
+   ],
+   "families": {
+    "mlp": 1235,
+    "dwraon": 5098,
+    "assembly": 5461
+   },
+   "maxGeneration": 15,
+   "meanGeneration": 6.49,
+   "msPerTick": 94.734
+  },
+  {
+   "tick": 1400,
+   "population": 12086,
+   "births": 14241,
+   "deaths": 2222,
+   "avgEnergy": 0.8536,
+   "avgHealth": 0.7074,
+   "diets": [
+    4215,
+    6171,
+    1700
+   ],
+   "families": {
+    "mlp": 1260,
+    "dwraon": 5197,
+    "assembly": 5629
+   },
+   "maxGeneration": 15,
+   "meanGeneration": 6.55,
+   "msPerTick": 103.714
+  },
+  {
+   "tick": 1425,
+   "population": 12376,
+   "births": 14706,
+   "deaths": 2397,
+   "avgEnergy": 0.8524,
+   "avgHealth": 0.6996,
+   "diets": [
+    4330,
+    6308,
+    1738
+   ],
+   "families": {
+    "mlp": 1280,
+    "dwraon": 5327,
+    "assembly": 5769
+   },
+   "maxGeneration": 15,
+   "meanGeneration": 6.61,
+   "msPerTick": 105.016
+  },
+  {
+   "tick": 1450,
+   "population": 12411,
+   "births": 14956,
+   "deaths": 2612,
+   "avgEnergy": 0.8492,
+   "avgHealth": 0.6898,
+   "diets": [
+    4342,
+    6337,
+    1732
+   ],
+   "families": {
+    "mlp": 1280,
+    "dwraon": 5332,
+    "assembly": 5799
+   },
+   "maxGeneration": 15,
+   "meanGeneration": 6.64,
+   "msPerTick": 107.53
+  },
+  {
+   "tick": 1475,
+   "population": 12619,
+   "births": 15413,
+   "deaths": 2861,
+   "avgEnergy": 0.8491,
+   "avgHealth": 0.6876,
+   "diets": [
+    4426,
+    6445,
+    1748
+   ],
+   "families": {
+    "mlp": 1300,
+    "dwraon": 5403,
+    "assembly": 5916
+   },
+   "maxGeneration": 15,
+   "meanGeneration": 6.7,
+   "msPerTick": 111.195
+  },
+  {
+   "tick": 1500,
+   "population": 12852,
+   "births": 15863,
+   "deaths": 3078,
+   "avgEnergy": 0.8489,
+   "avgHealth": 0.6829,
+   "diets": [
+    4499,
+    6584,
+    1769
+   ],
+   "families": {
+    "mlp": 1314,
+    "dwraon": 5500,
+    "assembly": 6038
+   },
+   "maxGeneration": 15,
+   "meanGeneration": 6.76,
+   "msPerTick": 104.855
+  }
+ ]
+}

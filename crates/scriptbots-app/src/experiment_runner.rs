@@ -1828,7 +1828,9 @@ impl MatchedSeedExperimentRunner {
     /// initial plan or a valid immediate successor of the committed generation.
     /// A torn JSON prefix can instead retain the validated committed generation
     /// when every started run has executable continuation or completed-bundle
-    /// evidence. The prefix is preserved in one exclusive incident directory.
+    /// evidence; that prefix is retained in one exclusive incident directory.
+    /// Before the first publication, a canonical prefix that already identifies
+    /// the complete plan can be finished in place if no run has started.
     /// Malformed, stale, or plan-incompatible state never permits a tick-zero restart.
     pub fn load_or_create_status(
         &self,
@@ -1915,38 +1917,44 @@ impl MatchedSeedExperimentRunner {
         Ok(())
     }
 
-    /// Restore both complete variant cohorts from one plan-validated status.
+    /// Restore every selected variant cohort from one plan-validated status.
     ///
     /// Every call rechecks the bounded bundle bytes, run/plan/family/config
     /// identities and final owner state. Published artifact-cache membership is
     /// not evidence for a later analysis. Results are ordered by the exact seed
-    /// schedule, independently of the order in which workers completed.
+    /// schedule, independently of the order in which workers completed. Each
+    /// selected run is verified exactly once, including the shared baseline.
     pub(crate) fn verified_comparison_endpoints(
         &self,
         state_file: &Path,
         status: &ExperimentBatchStatus,
-        baseline_variant: &str,
-        challenger_variant: &str,
-    ) -> Result<[Vec<VerifiedExperimentFinalState>; 2], ExperimentRunnerError> {
-        if baseline_variant == challenger_variant {
+        variant_ids: &[&str],
+    ) -> Result<Vec<Vec<VerifiedExperimentFinalState>>, ExperimentRunnerError> {
+        if variant_ids.len() < 2 {
             return Err(ExperimentRunnerError::InvalidPlan {
-                reason: "comparison requires two distinct variants".to_owned(),
+                reason: "comparison requires at least two distinct variants".to_owned(),
             });
         }
         let plan = self.validated_plan()?;
         self.validate_status(state_file, status, &plan)?;
+        let mut selected = BTreeSet::new();
+        for &variant_id in variant_ids {
+            if !selected.insert(variant_id) {
+                return Err(ExperimentRunnerError::InvalidPlan {
+                    reason: format!("duplicate comparison variant `{variant_id}`"),
+                });
+            }
+            if !plan.variants.contains_key(variant_id) {
+                return Err(ExperimentRunnerError::InvalidPlan {
+                    reason: format!("comparison variant `{variant_id}` is not in this batch"),
+                });
+            }
+        }
         let mut expected_seeds = self.cohort.seeds.clone();
         expected_seeds.sort_unstable();
-        let mut endpoints = [Vec::new(), Vec::new()];
-        for (arm, variant_id) in [baseline_variant, challenger_variant]
-            .into_iter()
-            .enumerate()
-        {
-            let (variant, family) = plan.variants.get(variant_id).ok_or_else(|| {
-                ExperimentRunnerError::InvalidPlan {
-                    reason: format!("comparison variant `{variant_id}` is not in this batch"),
-                }
-            })?;
+        let mut endpoints = Vec::with_capacity(variant_ids.len());
+        for &variant_id in variant_ids {
+            let (variant, family) = &plan.variants[variant_id];
             let records = status
                 .runs
                 .iter()
@@ -1961,16 +1969,17 @@ impl MatchedSeedExperimentRunner {
                     ),
                 });
             }
+            let mut states = Vec::with_capacity(records.len());
             for record in records {
-                endpoints[arm].push(self.verify_completed_bundle(
+                states.push(self.verify_completed_bundle(
                     record,
                     variant,
                     *family,
                     &plan.digest,
                 )?);
             }
-            endpoints[arm].sort_by_key(|state| state.summary.seed);
-            if endpoints[arm]
+            states.sort_by_key(|state| state.summary.seed);
+            if states
                 .iter()
                 .map(|state| state.summary.seed)
                 .ne(expected_seeds.iter().copied())
@@ -1982,6 +1991,7 @@ impl MatchedSeedExperimentRunner {
                     ),
                 });
             }
+            endpoints.push(states);
         }
         Ok(endpoints)
     }
@@ -2045,7 +2055,50 @@ impl MatchedSeedExperimentRunner {
             temporary: temporary.to_path_buf(),
             committed: state_file.to_path_buf(),
         };
-        let bytes = read_experiment_file_bounded(temporary, MAX_STATUS_BYTES)?;
+        let mut bytes = read_experiment_file_bounded(temporary, MAX_STATUS_BYTES)?;
+        if !experiment_path_exists(state_file, "inspect first status publication")? {
+            let initial = self.initial_status(plan);
+            let expected = canonical_status_bytes(&initial)?;
+            if bytes != expected {
+                // Only finish a byte-exact prefix with the complete plan/build
+                // digest already on disk. Empty or generic JSON is ambiguous.
+                if !expected.starts_with(&bytes)
+                    || !bytes
+                        .windows(plan.digest.len())
+                        .any(|window| window == plan.digest.as_bytes())
+                    || u64::try_from(expected.len()).unwrap_or(u64::MAX) > MAX_STATUS_BYTES
+                    || experiment_path_exists(
+                        &failed_retry_history_directory(state_file)?,
+                        "inspect retry history before first status publication",
+                    )?
+                    || experiment_path_exists(
+                        &temporary.with_extension("interrupted"),
+                        "inspect prior status recovery before first publication",
+                    )?
+                {
+                    return Err(interrupted());
+                }
+                for run in &initial.runs {
+                    // Even a tick-zero owner acquires a persistent lease file.
+                    // Check also for detached scientific artifacts before work
+                    // can be declared pending again.
+                    let path = self.run_checkpoint_path(&run.run_id);
+                    if experiment_path_exists(
+                        &status_lock_path(&path)?,
+                        "inspect prior run ownership before first status publication",
+                    )? || self
+                        .verify_pending_recovery_source(state_file, temporary, run, plan)?
+                    {
+                        return Err(interrupted());
+                    }
+                }
+                // Append under the batch lease. Every intermediate write is
+                // another recoverable prefix; the plan-bound file never
+                // disappears. The normal validated promotion below fsyncs it.
+                append_verified_status_suffix(temporary, &bytes, &expected, interrupted)?;
+                bytes = expected;
+            }
+        }
         let candidate = match serde_json::from_slice::<ExperimentBatchStatus>(&bytes) {
             Ok(candidate) => candidate,
             Err(error) if error.is_eof() => {
@@ -2069,7 +2122,7 @@ impl MatchedSeedExperimentRunner {
                 });
             }
         };
-        let mut _retry_leases = Vec::new();
+        let mut run_leases = Vec::new();
         if let Some(bytes) = &committed_bytes {
             let committed = self.decode_status(state_file, bytes, plan)?;
             if committed.generation.checked_add(1) != Some(candidate.generation) {
@@ -2091,7 +2144,22 @@ impl MatchedSeedExperimentRunner {
                 // its exact retained failure witness and executable sources.
                 // Ordinary save_status remains strictly monotonic.
                 self.validate_failed_retry_transition(state_file, &committed, &candidate, bytes)?;
-                _retry_leases = self.validate_failed_retry_sources(&committed, plan)?;
+                run_leases = self.validate_failed_retry_sources(&committed, plan)?;
+            }
+            // A wave prepares every tick-zero owner before publishing admission.
+            // Without those owners the old Pending status could still start,
+            // but promoting Running would permanently refuse that same launch.
+            for (old, new) in committed.runs.iter().zip(&candidate.runs) {
+                if (old.state, new.state) == (RunState::Pending, RunState::Running) {
+                    let path = self.run_checkpoint_path(&new.run_id);
+                    if !experiment_path_exists(&path, "inspect interrupted run admission")? {
+                        return Err(interrupted());
+                    }
+                    run_leases.push(ExperimentStatusWriterLease::acquire(&path)?);
+                    if !self.verify_pending_recovery_source(state_file, temporary, new, plan)? {
+                        return Err(interrupted());
+                    }
+                }
             }
         } else if candidate != self.initial_status(plan) {
             return Err(interrupted());
@@ -2225,41 +2293,7 @@ impl MatchedSeedExperimentRunner {
                     )?);
                 }
                 RunState::Pending => {
-                    // A pending arm may have its prepared tick-zero cut, but it
-                    // must not hide prior scientific execution. Do not turn an
-                    // inconsistent pending status into a fresh-world restart.
-                    let path = self.run_checkpoint_path(&record.run_id);
-                    if experiment_path_exists(
-                        &self.output_dir.join(&record.run_id),
-                        "inspect pending run bundle during status recovery",
-                    )? || experiment_path_exists(
-                        &self.staged_bundle_path(&record.run_id),
-                        "inspect pending bundle staging during status recovery",
-                    )? || experiment_path_exists(
-                        &status_temporary_path(&path)?,
-                        "inspect pending checkpoint staging during status recovery",
-                    )? {
-                        return Err(interrupted());
-                    }
-                    if let Some(checkpoint) = read_optional_run_checkpoint(&path)? {
-                        self.validate_run_checkpoint(
-                            &path,
-                            &checkpoint,
-                            variant,
-                            record.seed,
-                            &record.run_id,
-                            &plan.digest,
-                        )?;
-                        if checkpoint.owner.host_checkpoint().tick().0 != 0 {
-                            return Err(interrupted());
-                        }
-                        drop(restore_run_owner(
-                            &checkpoint,
-                            *family,
-                            &record.run_id,
-                            &path,
-                        )?);
-                    }
+                    self.verify_pending_recovery_source(state_file, temporary, record, plan)?;
                 }
                 RunState::Failed => {}
             }
@@ -2325,6 +2359,56 @@ impl MatchedSeedExperimentRunner {
             "retained torn status prefix; validated committed generation remains authoritative"
         );
         Ok(committed)
+    }
+
+    /// Returns whether this pending arm has its executable, committed tick-zero
+    /// cut. A prior execution or an unresolved publication cannot witness admission.
+    fn verify_pending_recovery_source(
+        &self,
+        state_file: &Path,
+        temporary: &Path,
+        record: &RunRecord,
+        plan: &ValidatedPlan,
+    ) -> Result<bool, ExperimentRunnerError> {
+        let (variant, family) = &plan.variants[&record.variant_id];
+        let path = self.run_checkpoint_path(&record.run_id);
+        let interrupted = || ExperimentRunnerError::InterruptedStatusWrite {
+            temporary: temporary.to_path_buf(),
+            committed: state_file.to_path_buf(),
+        };
+        if experiment_path_exists(
+            &self.output_dir.join(&record.run_id),
+            "inspect pending run bundle during status recovery",
+        )? || experiment_path_exists(
+            &self.staged_bundle_path(&record.run_id),
+            "inspect pending bundle staging during status recovery",
+        )? || experiment_path_exists(
+            &status_temporary_path(&path)?,
+            "inspect pending checkpoint staging during status recovery",
+        )? {
+            return Err(interrupted());
+        }
+        let Some(checkpoint) = read_optional_run_checkpoint(&path)? else {
+            return Ok(false);
+        };
+        self.validate_run_checkpoint(
+            &path,
+            &checkpoint,
+            variant,
+            record.seed,
+            &record.run_id,
+            &plan.digest,
+        )?;
+        if checkpoint.owner.host_checkpoint().tick().0 != 0 {
+            return Err(interrupted());
+        }
+        drop(restore_run_owner(
+            &checkpoint,
+            *family,
+            &record.run_id,
+            &path,
+        )?);
+        Ok(true)
     }
 
     /// Atomically and durably flushes a validated status update to disk.
@@ -2401,7 +2485,7 @@ impl MatchedSeedExperimentRunner {
         // Keep every per-run lease until status publication. A concurrent
         // single-run execution cannot replace a validated cut in that interval.
         let _run_leases = self.validate_failed_retry_sources(&committed, &plan)?;
-        retain_failed_status_for_retry(state_file, committed.generation, &bytes)?;
+        retain_failed_status_for_retry(state_file, &committed, &bytes)?;
         self.validate_failed_retry_transition(state_file, &committed, &candidate, &bytes)?;
         if read_experiment_file_bounded(state_file, MAX_STATUS_BYTES)? != bytes {
             return Err(invalid_retry_status(
@@ -2490,7 +2574,7 @@ impl MatchedSeedExperimentRunner {
             ));
         }
         let directory = failed_retry_history_directory(state_file)?;
-        let generations = inspect_failed_retry_history(&directory)?;
+        let generations = inspect_failed_retry_history(&directory, None)?;
         if !generations.contains(&committed.generation) {
             return Err(invalid_retry_status(
                 state_file,
@@ -4328,7 +4412,11 @@ fn failed_retry_history_path(directory: &Path, generation: u64) -> PathBuf {
     directory.join(format!("generation-{generation:020}.json"))
 }
 
-fn inspect_failed_retry_history(directory: &Path) -> Result<BTreeSet<u64>, ExperimentRunnerError> {
+fn inspect_failed_retry_history(
+    directory: &Path,
+    // Only explicit retry admission may finish its own generation's staged archive.
+    allowed_staging: Option<&Path>,
+) -> Result<BTreeSet<u64>, ExperimentRunnerError> {
     let metadata = match fs::symlink_metadata(directory) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
@@ -4358,6 +4446,10 @@ fn inspect_failed_retry_history(directory: &Path) -> Result<BTreeSet<u64>, Exper
             path: directory.to_path_buf(),
             source,
         })?;
+        let path = entry.path();
+        if Some(path.as_path()) == allowed_staging {
+            continue;
+        }
         if generations.len() >= MAX_FAILED_RETRY_GENERATIONS {
             return Err(invalid_retry_status(
                 directory,
@@ -4366,7 +4458,6 @@ fn inspect_failed_retry_history(directory: &Path) -> Result<BTreeSet<u64>, Exper
                 ),
             ));
         }
-        let path = entry.path();
         let name = entry.file_name();
         let generation = name
             .to_str()
@@ -4406,21 +4497,90 @@ fn inspect_failed_retry_history(directory: &Path) -> Result<BTreeSet<u64>, Exper
     Ok(generations)
 }
 
+/// Append only to the same bounded regular file whose prefix the caller checked.
+/// The batch lease serializes cooperating writers; a conflicting observation refuses
+/// publication, and a short write leaves another prefix that can be recovered.
+fn append_verified_status_suffix(
+    path: &Path,
+    prefix: &[u8],
+    expected: &[u8],
+    conflict: impl Fn() -> ExperimentRunnerError,
+) -> Result<(), ExperimentRunnerError> {
+    if !expected.starts_with(prefix)
+        || u64::try_from(expected.len()).unwrap_or(u64::MAX) > MAX_STATUS_BYTES
+    {
+        return Err(conflict());
+    }
+    let mut options = OpenOptions::new();
+    options.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|source| ExperimentRunnerError::Io {
+            operation: "open interrupted status for completion",
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let opened = file.metadata().map_err(|_| conflict())?;
+    let named = fs::symlink_metadata(path).map_err(|_| conflict())?;
+    if !opened.is_file()
+        || !named.is_file()
+        || !same_status_file_identity(&opened, &named)
+        || read_experiment_file_bounded(path, MAX_STATUS_BYTES)? != prefix
+    {
+        return Err(conflict());
+    }
+    file.write_all(&expected[prefix.len()..])
+        .map_err(|source| ExperimentRunnerError::Io {
+            operation: "complete interrupted status",
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
 fn retain_failed_status_for_retry(
     state_file: &Path,
-    generation: u64,
+    committed: &ExperimentBatchStatus,
     bytes: &[u8],
 ) -> Result<(), ExperimentRunnerError> {
+    let generation = committed.generation;
     let directory = failed_retry_history_directory(state_file)?;
-    let generations = inspect_failed_retry_history(&directory)?;
     let retained = failed_retry_history_path(&directory, generation);
-    if generations.contains(&generation) {
-        if read_experiment_file_bounded(&retained, MAX_STATUS_BYTES)? != bytes {
+    let staging = retained.with_extension("json.tmp");
+    let generations = inspect_failed_retry_history(&directory, Some(&staging))?;
+    let has_staging = experiment_path_exists(&staging, "inspect retry archive staging")?;
+    let seal = if generations.contains(&generation) {
+        if has_staging {
             return Err(invalid_retry_status(
-                &retained,
-                "retained failed status differs; original evidence was preserved",
+                &staging,
+                "both published and staged retry archives exist",
             ));
         }
+        let prefix = read_experiment_file_bounded(&retained, MAX_STATUS_BYTES)?;
+        if prefix != bytes {
+            let conflict = || {
+                invalid_retry_status(
+                    &retained,
+                    "retained failed status differs; original evidence was preserved",
+                )
+            };
+            // Older writers reserved the final name before copying the committed
+            // failure. Require the canonical generation and complete plan digest
+            // in the observed prefix before completing that legacy archive.
+            if bytes != canonical_status_bytes(committed)?.as_slice()
+                || !prefix
+                    .windows(committed.plan_digest.len())
+                    .any(|window| window == committed.plan_digest.as_bytes())
+            {
+                return Err(conflict());
+            }
+            append_verified_status_suffix(&retained, &prefix, bytes, conflict)?;
+        }
+        &retained
     } else {
         if generations.len() >= MAX_FAILED_RETRY_GENERATIONS {
             return Err(invalid_retry_status(
@@ -4440,31 +4600,34 @@ fn retain_failed_status_for_retry(
                 source,
             })?;
         }
-        // A second admission check catches an alias or unexpected entry installed
-        // while validating the source cuts. Never replace an existing archive.
-        inspect_failed_retry_history(&directory)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&retained)
-            .map_err(|source| ExperimentRunnerError::Io {
-                operation: "reserve failed experiment status evidence",
-                path: retained.clone(),
-                source,
+        inspect_failed_retry_history(&directory, Some(&staging))?;
+        if has_staging {
+            let prefix = read_experiment_file_bounded(&staging, MAX_STATUS_BYTES)?;
+            append_verified_status_suffix(&staging, &prefix, bytes, || {
+                invalid_retry_status(
+                    &staging,
+                    "staged retry archive differs from the committed failure",
+                )
             })?;
-        file.write_all(bytes)
-            .map_err(|source| ExperimentRunnerError::Io {
-                operation: "retain failed experiment status evidence",
-                path: retained.clone(),
-                source,
-            })?;
-        file.sync_all()
-            .map_err(|source| ExperimentRunnerError::Io {
-                operation: "sync failed experiment status evidence",
-                path: retained.clone(),
-                source,
-            })?;
-    }
+        } else {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staging)
+                .map_err(|source| ExperimentRunnerError::Io {
+                    operation: "reserve failed experiment status staging",
+                    path: staging.clone(),
+                    source,
+                })?;
+            file.write_all(bytes)
+                .map_err(|source| ExperimentRunnerError::Io {
+                    operation: "stage failed experiment status evidence",
+                    path: staging.clone(),
+                    source,
+                })?;
+        }
+        &staging
+    };
     // Reused complete evidence may have survived an interrupted sync. Seal it
     // again before any retry publication names the following generation.
     let mut options = OpenOptions::new();
@@ -4475,13 +4638,32 @@ fn retain_failed_status_for_retry(
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     options
-        .open(&retained)
+        .open(seal)
         .and_then(|file| file.sync_all())
         .map_err(|source| ExperimentRunnerError::Io {
             operation: "seal retained failed experiment status",
-            path: retained,
+            path: seal.to_owned(),
             source,
         })?;
+    if read_experiment_file_bounded(seal, MAX_STATUS_BYTES)? != bytes {
+        return Err(invalid_retry_status(
+            seal,
+            "retry archive changed before publication",
+        ));
+    }
+    if seal == &staging {
+        if experiment_path_exists(&retained, "reinspect failed experiment status archive")? {
+            return Err(invalid_retry_status(
+                &retained,
+                "retry archive appeared before publication",
+            ));
+        }
+        fs::rename(&staging, &retained).map_err(|source| ExperimentRunnerError::Io {
+            operation: "publish failed experiment status evidence",
+            path: staging,
+            source,
+        })?;
+    }
     sync_parent_directory(&directory)?;
     sync_parent_directory(
         state_file
@@ -6887,7 +7069,10 @@ mod tests {
                 .unwrap(),
             completed
         );
-        assert_eq!(inspect_failed_retry_history(&history).unwrap().len(), 1);
+        assert_eq!(
+            inspect_failed_retry_history(&history, None).unwrap().len(),
+            1
+        );
     }
 
     #[test]
@@ -6944,7 +7129,7 @@ mod tests {
             "a status alone cannot authorize retry"
         );
         assert_eq!(fs::read(&state_file).unwrap(), original);
-        retain_failed_status_for_retry(&state_file, failed.generation, &original).unwrap();
+        retain_failed_status_for_retry(&state_file, &failed, &original).unwrap();
         let mut subset = candidate.clone();
         subset.runs[1] = failed.runs[1].clone();
         recompute_status_counts(&mut subset);
@@ -6971,7 +7156,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (runner, state_file, failed) = failed_retry_fixture(directory.path(), vec![7]);
         let original = fs::read(&state_file).unwrap();
-        retain_failed_status_for_retry(&state_file, failed.generation, &original).unwrap();
+        retain_failed_status_for_retry(&state_file, &failed, &original).unwrap();
         let candidate = failed_retry_status_candidate(&state_file, &failed).unwrap();
         let temporary = status_temporary_path(&state_file).unwrap();
         let successor = canonical_status_bytes(&candidate).unwrap();
@@ -6994,7 +7179,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (runner, state_file, failed) = failed_retry_fixture(directory.path(), vec![7]);
         let original = fs::read(&state_file).unwrap();
-        retain_failed_status_for_retry(&state_file, failed.generation, &original).unwrap();
+        retain_failed_status_for_retry(&state_file, &failed, &original).unwrap();
         let candidate = failed_retry_status_candidate(&state_file, &failed).unwrap();
         let temporary = status_temporary_path(&state_file).unwrap();
         let mut torn = canonical_status_bytes(&candidate).unwrap();
@@ -7027,6 +7212,68 @@ mod tests {
     }
 
     #[test]
+    fn explicit_failed_retry_completes_the_exact_archive_after_an_interrupted_copy() {
+        for case in [
+            "empty-stage",
+            "short-stage",
+            "full-stage",
+            "legacy-prefix",
+            "conflict",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (runner, state_file, failed) = failed_retry_fixture(directory.path(), vec![7]);
+            let original = fs::read(&state_file).unwrap();
+            let cut = runner.run_checkpoint_path(&failed.runs[0].run_id);
+            let cut_bytes = fs::read(&cut).unwrap();
+            let history = failed_retry_history_directory(&state_file).unwrap();
+            fs::create_dir(&history).unwrap();
+            let retained = failed_retry_history_path(&history, failed.generation);
+            let staging = retained.with_extension("json.tmp");
+            let prefix = match case {
+                "empty-stage" => &original[..0],
+                "short-stage" => &original[..19],
+                "full-stage" => original.as_slice(),
+                "legacy-prefix" => &original[..original.len() - 7],
+                "conflict" => b"foreign retry bytes".as_slice(),
+                _ => unreachable!(),
+            };
+            let partial = if case == "legacy-prefix" {
+                &retained
+            } else {
+                &staging
+            };
+            fs::write(partial, prefix).unwrap();
+
+            assert_eq!(runner.execute_batch(&state_file).unwrap(), failed);
+            assert_eq!(
+                fs::read(partial).unwrap(),
+                prefix,
+                "ordinary resume must not admit retry"
+            );
+            let retry = runner.retry_failed_runs(&state_file, failed.generation);
+            assert_eq!(fs::read(&cut).unwrap(), cut_bytes, "{case}");
+            if case == "conflict" {
+                assert!(retry.is_err());
+                assert_eq!(fs::read(&staging).unwrap(), prefix);
+                assert_eq!(fs::read(&state_file).unwrap(), original);
+                assert!(!retained.exists());
+                continue;
+            }
+            let admitted = retry.unwrap();
+            assert_eq!(admitted.generation, failed.generation + 1);
+            assert_eq!(admitted.runs[0].state, RunState::Running);
+            assert!(!staging.exists());
+            assert_eq!(fs::read(&retained).unwrap(), original);
+            assert!(matches!(
+                runner.retry_failed_runs(&state_file, failed.generation),
+                Err(ExperimentRunnerError::StaleStatusGeneration { .. })
+            ));
+            assert_eq!(runner.execute_batch(&state_file).unwrap().completed_runs, 1);
+            assert_eq!(fs::read(&retained).unwrap(), original);
+        }
+    }
+
+    #[test]
     fn explicit_failed_retry_keeps_ordinary_saves_monotonic_and_rejects_stale_evidence() {
         let directory = tempfile::tempdir().unwrap();
         let (runner, state_file, failed) = failed_retry_fixture(directory.path(), vec![7]);
@@ -7034,7 +7281,7 @@ mod tests {
         let mut candidate = failed_retry_status_candidate(&state_file, &failed).unwrap();
         candidate.generation = failed.generation;
         assert!(runner.save_status(&state_file, &mut candidate).is_err());
-        retain_failed_status_for_retry(&state_file, failed.generation, &original).unwrap();
+        retain_failed_status_for_retry(&state_file, &failed, &original).unwrap();
         assert!(
             runner.save_status(&state_file, &mut candidate).is_err(),
             "retained history cannot loosen ordinary saves"
@@ -7094,7 +7341,7 @@ mod tests {
         assert!(error.to_string().contains("generation limit"), "{error}");
         assert_eq!(fs::read(&state_file).unwrap(), bytes);
         assert_eq!(
-            inspect_failed_retry_history(&history).unwrap().len(),
+            inspect_failed_retry_history(&history, None).unwrap().len(),
             MAX_FAILED_RETRY_GENERATIONS
         );
     }
@@ -8099,6 +8346,92 @@ mod tests {
     }
 
     #[test]
+    fn torn_first_status_recovers_its_bound_plan_before_first_admission() {
+        for missing in [1, 37] {
+            let directory = tempfile::tempdir().unwrap();
+            let runner = interrupted_status_runner(directory.path());
+            let state_file = directory.path().join("status.json");
+            let temporary = status_temporary_path(&state_file).unwrap();
+            let initial = runner.initial_status(&runner.validated_plan().unwrap());
+            let bytes = canonical_status_bytes(&initial).unwrap();
+            let prefix = &bytes[..bytes.len() - missing];
+            fs::write(&temporary, prefix).unwrap();
+
+            assert_eq!(runner.load_or_create_status(&state_file).unwrap(), initial);
+            assert_eq!(fs::read(&state_file).unwrap(), bytes);
+            assert!(!temporary.exists());
+            assert!(!runner.output_dir.exists());
+            assert_eq!(runner.execute_batch(&state_file).unwrap().completed_runs, 1);
+        }
+    }
+
+    #[test]
+    fn torn_first_status_refuses_ambiguous_foreign_or_started_work() {
+        for case in [
+            "ambiguous",
+            "changed-plan",
+            "run-started",
+            "prior-retry",
+            "prior-incident",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut runner = interrupted_status_runner(directory.path());
+            let state_file = directory.path().join("status.json");
+            let temporary = status_temporary_path(&state_file).unwrap();
+            let plan = runner.validated_plan().unwrap();
+            let initial = runner.initial_status(&plan);
+            let mut prefix = canonical_status_bytes(&initial).unwrap();
+            prefix.truncate(prefix.len() - 37);
+            match case {
+                "ambiguous" => prefix.truncate(20),
+                "changed-plan" => runner.max_ticks += 1,
+                "run-started" => {
+                    let record = &initial.runs[0];
+                    let (variant, family) = &plan.variants[&record.variant_id];
+                    runner
+                        .prepare_run_checkpoint(
+                            variant,
+                            *family,
+                            record.seed,
+                            &record.run_id,
+                            &plan.digest,
+                        )
+                        .unwrap();
+                }
+                "prior-retry" => {
+                    fs::create_dir(failed_retry_history_directory(&state_file).unwrap()).unwrap();
+                }
+                "prior-incident" => {
+                    let incident = temporary.with_extension("interrupted");
+                    fs::create_dir(&incident).unwrap();
+                    fs::write(incident.join("status.tmp"), b"previous torn successor").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            fs::write(&temporary, &prefix).unwrap();
+
+            assert!(
+                matches!(
+                    runner.load_or_create_status(&state_file),
+                    Err(ExperimentRunnerError::InterruptedStatusWrite { .. })
+                ),
+                "{case}"
+            );
+            assert_eq!(fs::read(&temporary).unwrap(), prefix, "{case}");
+            assert!(!state_file.exists(), "{case}");
+            let incident = temporary.with_extension("interrupted");
+            if case == "prior-incident" {
+                assert_eq!(
+                    fs::read(incident.join("status.tmp")).unwrap(),
+                    b"previous torn successor"
+                );
+            } else {
+                assert!(!incident.exists(), "{case}");
+            }
+        }
+    }
+
+    #[test]
     fn torn_initial_successor_preserves_pending_status_without_creating_a_world() {
         let directory = tempfile::tempdir().unwrap();
         let runner = progress_runner(directory.path(), vec![7]);
@@ -8240,6 +8573,63 @@ mod tests {
             .unwrap();
         assert_eq!(final_cut.owner.host_checkpoint().tick().0, runner.max_ticks);
         assert_ne!(fs::read(&checkpoint_path).unwrap(), initial_cut);
+    }
+
+    #[test]
+    fn interrupted_admission_requires_every_prepared_owner_before_publishing_the_wave() {
+        let directory = tempfile::tempdir().unwrap();
+        let runner = progress_runner(directory.path(), vec![7, 9]);
+        let state_file = directory.path().join("status.json");
+        let temporary = status_temporary_path(&state_file).unwrap();
+        let mut candidate = runner.load_or_create_status(&state_file).unwrap();
+        let committed = fs::read(&state_file).unwrap();
+        let plan = runner.validated_plan().unwrap();
+        for record in &mut candidate.runs {
+            record.state = RunState::Running;
+        }
+        candidate.generation += 1;
+        let staged = canonical_status_bytes(&candidate).unwrap();
+        fs::write(&temporary, &staged).unwrap();
+        let prepare = |record: &RunRecord| {
+            let (variant, family) = &plan.variants[&record.variant_id];
+            runner
+                .prepare_run_checkpoint(variant, *family, record.seed, &record.run_id, &plan.digest)
+                .unwrap();
+        };
+        prepare(&candidate.runs[0]);
+        let first = runner.run_checkpoint_path(&candidate.runs[0].run_id);
+        let first_bytes = fs::read(&first).unwrap();
+        let second = runner.run_checkpoint_path(&candidate.runs[1].run_id);
+        for corrupt in [false, true] {
+            if corrupt {
+                fs::write(&second, b"damaged checkpoint").unwrap();
+            }
+            assert!(runner.load_or_create_status(&state_file).is_err());
+            assert_eq!(fs::read(&state_file).unwrap(), committed);
+            assert_eq!(fs::read(&temporary).unwrap(), staged);
+            assert_eq!(fs::read(&first).unwrap(), first_bytes);
+            if corrupt {
+                assert_eq!(fs::read(&second).unwrap(), b"damaged checkpoint");
+                fs::rename(&second, directory.path().join("retained-damaged-cut")).unwrap();
+            } else {
+                assert!(!second.exists());
+            }
+        }
+        prepare(&candidate.runs[1]);
+        let busy = ExperimentStatusWriterLease::acquire(&second).unwrap();
+        assert!(matches!(
+            runner.load_or_create_status(&state_file),
+            Err(ExperimentRunnerError::StatusWriterLeaseHeld(_))
+        ));
+        assert_eq!(fs::read(&state_file).unwrap(), committed);
+        assert_eq!(fs::read(&temporary).unwrap(), staged);
+        drop(busy);
+        assert_eq!(
+            runner.load_or_create_status(&state_file).unwrap(),
+            candidate
+        );
+        assert_eq!(fs::read(&state_file).unwrap(), staged);
+        assert!(!temporary.exists());
     }
 
     #[test]

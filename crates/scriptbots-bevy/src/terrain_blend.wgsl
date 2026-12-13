@@ -1,6 +1,7 @@
 #import bevy_pbr::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::alpha_discard,
+    pbr_types::STANDARD_MATERIAL_FLAGS_EMISSIVE_TEXTURE_BIT,
     mesh_view_bindings::view,
 }
 #ifdef PREPASS_PIPELINE
@@ -43,7 +44,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let last_mip = i32(textureNumLevels(water_texture)) - 1;
     let water_mean_rgb = textureLoad(water_texture, vec2<i32>(0, 0), last_mip).rgb;
     let water_mean = dot(water_mean_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let water_modulation = vec3<f32>(clamp(1.0 + (water_luminance - water_mean) * 25.0, 0.3, 1.8));
+    // This is the submerged bed. The separate water surface supplies the reflection.
+    let water_modulation = vec3<f32>(clamp(1.0 + (water_luminance - water_mean) * 5.0, 0.7, 1.3));
     let natural_palette = clamp(dry_light_strength / 1.2, 0.0, 1.0);
     let water_detail = mix(water_photo, water_modulation, natural_palette);
     let grass_photo = textureSample(grass_texture, grass_sampler, in.uv).rgb;
@@ -63,10 +65,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let grid = vec2<f32>(in.world_position.x + far_color_mapping.x,
                          far_color_mapping.y - in.world_position.z) / cell;
     let size = vec2<f32>(textureDimensions(far_color_texture));
-    let uv = (grid + vec2<f32>(0.5)) / size;
+    // Carry nearby texture detail across the join before blending into the
+    // bank. Extending just the last texel turns each side into a long band.
+    let field_grid = clamp(grid, vec2<f32>(0.0), size);
+    let perimeter_weight = 1.0 - smoothstep(0.0, 4.0, distance(grid, field_grid));
+    let reflected_grid = clamp(2.0 * field_grid - grid, vec2<f32>(0.0), size);
+    let uv = (reflected_grid + vec2<f32>(0.5)) / size;
     let far_color = textureSample(far_color_texture, far_color_sampler, uv);
     let distance_cells = distance(view.world_position.xyz, in.world_position.xyz) / cell;
-    let fade = smoothstep(8.0, 16.0, distance_cells) * far_color.a * far_color_mapping.w;
+    let fade = smoothstep(8.0, 16.0, distance_cells) * far_color.a
+        * far_color_mapping.w * perimeter_weight;
     // Use the existing land photos as a small-scale lighting cue, without
     // moving the geometry used by creature contact and picking. Screen-space
     // surface gradients need no mesh tangents and fade before they alias in
@@ -84,12 +92,33 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let relief = gradient * cell * 0.025 * natural_palette
         * (1.0 - smoothstep(4.0, 12.0, distance_cells));
     pbr_input.N = normalize(n - relief / max(1.0, length(relief) / 0.4));
-    // Water and land can share a chunk; use the interpolated biome weights to
-    // give water a smoother surface instead of applying a chunk-wide value.
-    pbr_input.material.perceptual_roughness = clamp(
-        pbr_input.material.perceptual_roughness * mix(1.0, 0.4, weights.x / total),
-        0.12, 1.0);
-    let base = mix(pbr_input.material.base_color.rgb, far_color.rgb, fade);
+    let tint = mix(pbr_input.material.base_color.rgb, far_color.rgb, fade);
+    // Interior chunks and the exterior hills share these surface properties.
+    // Using a chunk average for the natural palette draws its mesh partition
+    // into the reflected and ambient light even where the vertex colors meet.
+    let shares = vec3<f32>(weights.x, weights.y, rock_weight) / total;
+    let land = 1.0 - shares.x;
+    let luminance = dot(tint, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let base = mix(tint, vec3<f32>(luminance), 0.17 * land * natural_palette);
+    let previous_roughness = clamp(pbr_input.material.perceptual_roughness
+        * mix(1.0, 0.4, shares.x), 0.12, 1.0);
+    let roughness = dot(shares, vec3<f32>(0.62, 0.78, 0.64))
+        * mix(0.92, 1.08, height_hint);
+    let reflectance = dot(shares, vec3<f32>(0.055, 0.07, 0.10));
+    let indirect_fill = dot(shares, vec3<f32>(0.19, 0.25, 0.19));
+    pbr_input.material.perceptual_roughness = mix(previous_roughness, roughness, natural_palette);
+    pbr_input.material.metallic *= 1.0 - natural_palette;
+    pbr_input.material.reflectance = mix(pbr_input.material.reflectance,
+        vec3<f32>(reflectance), natural_palette);
+    // Keep authored emission textures authoritative, including the capture
+    // path that verifies genuine terrain changes can be detected.
+    if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_EMISSIVE_TEXTURE_BIT) == 0u {
+        let warm_bounce = sqrt(max(base, vec3<f32>(0.0)))
+            * vec3<f32>(0.067, 0.050, 0.030) * land;
+        pbr_input.material.emissive = vec4<f32>(
+            mix(pbr_input.material.emissive.rgb, base * indirect_fill + warm_bounce, natural_palette),
+            pbr_input.material.emissive.a);
+    }
     let peak = max(max(base.r, base.g), base.b);
     let max_gain = max(1.0, 1.0 / max(peak, 0.00001));
     let gain = min(1.0 + dry_light_strength * rock_weight / total, max_gain);

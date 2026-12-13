@@ -21,14 +21,16 @@ use super::{
 };
 use arc_swap::ArcSwap;
 use scriptbots_core::{
-    ACTIVATION_CAPTURE_BUDGET, AgentUid, AppliedInterventionRecord, BrainInspectionClientId,
-    BrainInspectionError, BrainInspectionRequest, BrainInspectionRevision, CharacterizationError,
-    CompletedStepFault, ConfigAuditEntry, ControlCommand, ControlDisposition, DynamicAgentSnapshot,
+    ACTIVATION_CAPTURE_BUDGET, AgentDebugInfo, AgentDebugQuery, AgentUid,
+    AppliedInterventionRecord, BrainInspectionClientId, BrainInspectionError,
+    BrainInspectionRequest, BrainInspectionRevision, CharacterizationError, CompletedStepFault,
+    ConfigAuditEntry, ControlCommand, ControlDisposition, DynamicAgentSnapshot,
     DynamicAgentVisuals, DynamicWorldSnapshot, MigratingAgent, NullPersistence,
     PersistenceAdmissionSession, PersistenceBatch, PersistenceCommitAuthority,
     PersistenceSessionError, ScientificStateError, ScriptBotsConfig, SelectionState, Tick,
     TickSummary, WorldDigestV1, WorldState, WorldStepTrace, WorldStepTracer, apply_control_command,
     rng_domains::IslandId,
+    visual::{LocatedWorldVisualEvent, WorldVisualEvent},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
@@ -62,7 +64,11 @@ pub const MAX_SCIENTIFIC_COMMAND_HISTORY_BYTES: usize = 1024 * 1024;
 /// Full owner checkpoint schema; distinct from the science-only core schema.
 pub const HOST_CHECKPOINT_V1_SCHEMA: &str = "scriptbots.host-checkpoint.v1";
 /// Canonical envelope revision for [`HostCheckpointV1`].
-pub const HOST_CHECKPOINT_V1_CODEC_VERSION: u16 = 4;
+///
+/// Revision 6 requires the immutable publication's exact automatic-pause reason and
+/// validates it against the retained owner latch. Revision 5 artifacts are refused;
+/// the scientific world-checkpoint format and remote binary frames are unchanged.
+pub const HOST_CHECKPOINT_V1_CODEC_VERSION: u16 = 6;
 /// Actual envelope, payload and corruption-checksum codecs.
 pub const HOST_CHECKPOINT_V1_CODEC: &str = "postcard-envelope+json+blake3-v1";
 /// Fixed resource ceiling for a complete encoded host artifact.
@@ -131,11 +137,13 @@ pub struct WorldDigestCut {
 /// Retention shares `HostCoreOptions::archived_command_capacity` and obeys
 /// [`MAX_SCIENTIFIC_COMMAND_HISTORY_BYTES`]. Oversized commands still apply but leave an
 /// observable revision gap in this history; consumers must prove interval completeness.
-/// Host checkpoint restore starts an empty presentation history rather than claiming to
-/// recover discarded input evidence. Intervention application queues its actual effect
-/// for the next science tick, preserving the ordinary core command semantics.
-#[derive(Debug, Clone)]
+/// Full owner checkpoints preserve these retained observations, including any gaps;
+/// they cannot recover discarded input evidence. Intervention application queues its
+/// actual effect for the next science tick, preserving the ordinary core command semantics.
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppliedScientificCommand {
+    command_id: CommandId,
+    admission_sequence: AdmissionSequence,
     boundary: AppliedCommand,
     command: ControlCommand,
 }
@@ -160,6 +168,20 @@ impl AppliedScientificCommand {
 }
 
 fn scientific_command_retained_bytes(command: &ControlCommand) -> Option<usize> {
+    scientific_command_owned_bytes(command, true)
+}
+
+fn scientific_command_owned_bytes(
+    command: &ControlCommand,
+    include_spare_capacity: bool,
+) -> Option<usize> {
+    let allocation = |length: usize, capacity: usize| {
+        if include_spare_capacity {
+            capacity
+        } else {
+            length
+        }
+    };
     let heap = match command {
         ControlCommand::AdjustAgentMutationRates { .. }
         | ControlCommand::SpawnAgent { .. }
@@ -168,13 +190,10 @@ fn scientific_command_retained_bytes(command: &ControlCommand) -> Option<usize> 
             use scriptbots_core::{CellId, CellSelector, Intervention, InterventionCommand};
             let selector = match &command.intervention {
                 Intervention::SpawnFromArchive { selector, .. } => match selector {
-                    CellSelector::AxisRange(axes) => {
-                        axes.capacity()
-                            .saturating_mul(size_of::<(usize, f32, f32)>())
-                    }
-                    CellSelector::Explicit(cells) => {
-                        cells.capacity().saturating_mul(size_of::<CellId>())
-                    }
+                    CellSelector::AxisRange(axes) => allocation(axes.len(), axes.capacity())
+                        .saturating_mul(size_of::<(usize, f32, f32)>()),
+                    CellSelector::Explicit(cells) => allocation(cells.len(), cells.capacity())
+                        .saturating_mul(size_of::<CellId>()),
                     CellSelector::All | CellSelector::TopKByQuality(_) => 0,
                 },
                 Intervention::Drought { .. }
@@ -186,12 +205,52 @@ fn scientific_command_retained_bytes(command: &ControlCommand) -> Option<usize> 
                 | Intervention::SetClosedWorld { .. } => 0,
             };
             size_of::<InterventionCommand>()
-                .saturating_add(command.actor.capacity())
+                .saturating_add(allocation(command.actor.len(), command.actor.capacity()))
                 .saturating_add(selector)
         }
         _ => return None,
     };
     Some(size_of::<AppliedScientificCommand>().saturating_add(heap))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScientificCommandCheckpointV1 {
+    command_id: CommandId,
+    admission_sequence: AdmissionSequence,
+    boundary: AppliedCommand,
+    command: ControlCommand,
+}
+
+fn scientific_checkpoint_history_bytes(
+    history: &[ScientificCommandCheckpointV1],
+    capacity: usize,
+    include_spare_capacity: bool,
+) -> Result<usize, HostCheckpointError> {
+    if history.len() > capacity || history.len() > MAX_HOST_CHECKPOINT_ENTRIES {
+        return Err(checkpoint_error(
+            "scientific_commands.capacity",
+            "retained scientific command history exceeds entry bound",
+        ));
+    }
+    history.iter().try_fold(0_usize, |total, entry| {
+        let bytes = scientific_command_owned_bytes(&entry.command, include_spare_capacity)
+            .ok_or_else(|| {
+                checkpoint_error(
+                    "scientific_commands.command",
+                    "unsupported retained scientific command",
+                )
+            })?;
+        total
+            .checked_add(bytes)
+            .filter(|total| *total <= MAX_SCIENTIFIC_COMMAND_HISTORY_BYTES)
+            .ok_or_else(|| {
+                checkpoint_error(
+                    "scientific_commands.bytes",
+                    "retained scientific command payloads exceed byte bound",
+                )
+            })
+    })
 }
 
 /// Capture, wire or continued-owner reconstruction refusal.
@@ -424,9 +483,12 @@ struct HostCheckpointStateV1 {
     next_audit_order: u64,
     commands: Vec<CommandAuthority>,
     archived: Vec<ArchivedIdempotency>,
+    scientific_commands: Vec<ScientificCommandCheckpointV1>,
     last_applied: Option<(AdmissionSequence, CommandId)>,
     visible_boundary: AppliedCommand,
     latest_completed_summary: Option<TickSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_pause: Option<AutoPauseRule>,
     step_traces: Vec<WorldStepTrace>,
     protocol_events: Vec<HostEvent>,
     events: super::EventHubCheckpointV1,
@@ -569,10 +631,54 @@ impl HostCheckpointV1 {
         self.state.revisions.config
     }
 
+    /// Actual scientific revision retained at the same atomic owner cut.
+    #[must_use]
+    pub const fn scientific_revision(&self) -> ScientificRevision {
+        self.state.revisions.scientific
+    }
+
+    /// Whether the science component can be retained without losing companion state.
+    ///
+    /// Checking the component alone cannot detect history retained after its feature
+    /// was disabled. Catalogs use this paired check before choosing the raw format.
+    pub fn validate_standalone_projection(
+        &self,
+    ) -> Result<(), scriptbots_core::WorldCheckpointError> {
+        self.state
+            .continuity
+            .validate_standalone_projection(&self.world)
+    }
+
     /// Actual playback state retained at the owner cut.
     #[must_use]
     pub const fn playback(&self) -> PlaybackSnapshot {
         self.state.playback
+    }
+
+    /// A nonzero frontend namespace unused by the retained command authority.
+    ///
+    /// Rejections and archived receipts reserve identities just like applied commands.
+    /// The last applied command is also retained independently of the bounded authority
+    /// maps, and the host's lifecycle namespace is never available to a frontend.
+    /// This observes the captured owner only: it does not reserve the namespace for
+    /// concurrent clients or inspect additional history in an external durable journal.
+    #[must_use]
+    pub fn available_client_namespace(&self) -> Option<u64> {
+        let occupied = self
+            .state
+            .commands
+            .iter()
+            .map(|entry| entry.status.command_id())
+            .chain(
+                self.state
+                    .archived
+                    .iter()
+                    .map(|entry| entry.status.command_id()),
+            )
+            .chain(self.state.last_applied.map(|(_, id)| id))
+            .map(CommandId::client_namespace)
+            .collect::<HashSet<_>>();
+        (1..LIFECYCLE_COMMAND_NAMESPACE).find(|namespace| !occupied.contains(namespace))
     }
 
     /// Bind an exclusive caller's next command identity to the retained owner authority.
@@ -613,6 +719,21 @@ impl HostCheckpointV1 {
     ) -> Result<WorldState, HostCheckpointError> {
         self.validate()?;
         Ok(WorldState::restore_host_checkpoint_v1(
+            &self.world,
+            &self.state.continuity,
+            registry,
+        )?)
+    }
+
+    /// Restore complete science for detached inspection with persistence disabled.
+    ///
+    /// This projection cannot continue the captured owner or its storage session.
+    pub fn restore_science_projection(
+        &self,
+        registry: scriptbots_core::BrainRegistry,
+    ) -> Result<WorldState, HostCheckpointError> {
+        self.validate()?;
+        Ok(WorldState::restore_host_science_projection_v1(
             &self.world,
             &self.state.continuity,
             registry,
@@ -676,8 +797,24 @@ impl HostCheckpointV1 {
         if *blake3::hash(&wire.payload).as_bytes() != wire.payload_blake3 {
             return Err(checkpoint_error("payload.hash", "payload BLAKE3 mismatch"));
         }
-        let state: HostCheckpointStateV1 = serde_json::from_slice(&wire.payload)
+        let mut state: HostCheckpointStateV1 = serde_json::from_slice(&wire.payload)
             .map_err(|error| checkpoint_error("payload.decode", error.to_string()))?;
+        // Refuse oversized content before copying it. JSON's growing String/Vec decoder
+        // can retain more spare capacity than the exact clones kept by the live owner.
+        // Normalize those allocations before checking the actual retained-byte ceiling.
+        scientific_checkpoint_history_bytes(
+            &state.scientific_commands,
+            state.options.archived_command_capacity,
+            false,
+        )?;
+        state.scientific_commands = state
+            .scientific_commands
+            .into_iter()
+            .map(|entry| ScientificCommandCheckpointV1 {
+                command: entry.command.clone(),
+                ..entry
+            })
+            .collect();
         let world = scriptbots_core::WorldCheckpointV1::decode(&state.world_bytes)?;
         let checkpoint = Self { state, world };
         checkpoint.validate()?;
@@ -693,6 +830,16 @@ impl HostCheckpointV1 {
     fn validate(&self) -> Result<(), HostCheckpointError> {
         let state = &self.state;
         validate_options(state.options)?;
+        if state
+            .options
+            .stop_at_tick
+            .is_some_and(|limit| self.tick() > limit)
+        {
+            return Err(checkpoint_error(
+                "options.stop_at_tick",
+                "checkpoint science is beyond its terminal world tick",
+            ));
+        }
         for capacity in [
             state.options.command_capacity,
             state.options.archived_command_capacity,
@@ -718,7 +865,9 @@ impl HostCheckpointV1 {
             ));
         }
         self.validate_owner_counters()?;
+        self.validate_auto_pause_reason()?;
         self.validate_command_history()?;
+        self.validate_scientific_command_history()?;
         self.validate_schedule()?;
         self.validate_step_traces()?;
         state.events.validate(
@@ -765,6 +914,7 @@ impl HostCheckpointV1 {
                 || state.next_lifecycle_command_sequence != state.cut.session_id.get()
                 || !state.commands.is_empty()
                 || !state.archived.is_empty()
+                || !state.scientific_commands.is_empty()
                 || state.last_applied.is_some()
                 || !state.protocol_events.is_empty()
                 || !state.step_traces.is_empty()
@@ -801,6 +951,13 @@ impl HostCheckpointV1 {
             || state.snapshot.revisions.control != state.revisions.control
             || state.snapshot.revisions.config != state.revisions.config
             || state.snapshot.playback != state.playback
+            || state.auto_pause.is_some_and(|rule| {
+                !state.playback.paused
+                    || !state
+                        .latest_completed_summary
+                        .as_ref()
+                        .is_some_and(|summary| rule.matches(summary))
+            })
             || state.snapshot.config.as_ref() != state.continuity.config()
             || !matches!(
                 state.health,
@@ -838,6 +995,27 @@ impl HostCheckpointV1 {
             return Err(checkpoint_error(
                 "owner.counters",
                 "incoherent owner revision, publication or sequence",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_auto_pause_reason(&self) -> Result<(), HostCheckpointError> {
+        let state = &self.state;
+        let expected = if state.snapshot.completed_summary == state.latest_completed_summary {
+            published_auto_pause_reason(
+                state.auto_pause,
+                state.snapshot.playback,
+                state.snapshot.world.tick,
+                state.snapshot.completed_summary.as_ref(),
+            )
+        } else {
+            None
+        };
+        if state.snapshot.auto_pause_reason != expected {
+            return Err(checkpoint_error(
+                "owner.auto_pause_reason",
+                "publication reason differs from its retained stopped boundary",
             ));
         }
         Ok(())
@@ -910,6 +1088,107 @@ impl HostCheckpointV1 {
                 "commands.last_applied",
                 "last admission exceeds captured cut",
             ));
+        }
+        Ok(())
+    }
+
+    fn validate_scientific_command_history(&self) -> Result<(), HostCheckpointError> {
+        let state = &self.state;
+        scientific_checkpoint_history_bytes(
+            &state.scientific_commands,
+            state.options.archived_command_capacity,
+            true,
+        )?;
+        let statuses: HashMap<_, _> = state
+            .commands
+            .iter()
+            .map(|authority| &authority.status)
+            .chain(state.archived.iter().map(|archived| &archived.status))
+            .filter_map(|status| {
+                status
+                    .admission_sequence()
+                    .map(|sequence| (sequence, status))
+            })
+            .collect();
+        let envelopes: HashMap<_, _> = state
+            .commands
+            .iter()
+            .filter_map(|authority| {
+                authority
+                    .status
+                    .admission_sequence()
+                    .zip(authority.envelope.as_ref())
+            })
+            .collect();
+        let owner_command_ordinal = state.revisions.scientific.get() - self.tick().0;
+        let mut previous: Option<(&ScientificCommandCheckpointV1, u64)> = None;
+        for entry in &state.scientific_commands {
+            entry.command.validate().map_err(|error| {
+                checkpoint_error("scientific_commands.command", error.to_string())
+            })?;
+            let boundary = entry.boundary;
+            let command_ordinal = boundary
+                .revisions
+                .scientific
+                .get()
+                .checked_sub(boundary.tick.0)
+                .filter(|ordinal| *ordinal != 0)
+                .ok_or_else(|| {
+                    checkpoint_error(
+                        "scientific_commands.boundary",
+                        "scientific input has no command revision beyond its completed tick",
+                    )
+                })?;
+            if entry.admission_sequence.get() == 0
+                || entry.admission_sequence >= state.next_admission
+                || boundary.tick > self.tick()
+                || boundary.revisions.control > state.revisions.control
+                || boundary.revisions.config > state.revisions.config
+                || boundary.revisions.scientific > state.revisions.scientific
+                || command_ordinal > boundary.revisions.control.get()
+                || command_ordinal > owner_command_ordinal
+            {
+                return Err(checkpoint_error(
+                    "scientific_commands.boundary",
+                    "scientific input boundary exceeds the captured owner cut",
+                ));
+            }
+            if previous.is_some_and(|(earlier, ordinal)| {
+                entry.admission_sequence <= earlier.admission_sequence
+                    || boundary.tick < earlier.boundary.tick
+                    || boundary.revisions.config < earlier.boundary.revisions.config
+                    || boundary.revisions.control <= earlier.boundary.revisions.control
+                    || command_ordinal <= ordinal
+            }) {
+                return Err(checkpoint_error(
+                    "scientific_commands.order",
+                    "scientific inputs do not identify distinct chronological applications",
+                ));
+            }
+            // Volatile idempotency is bounded: an evicted ID may be admitted again.
+            // Admission sequences distinguish those applications, including a flush that
+            // reuses the current control boundary without advancing a revision.
+            if let Some(status) = statuses.get(&entry.admission_sequence)
+                && (status.command_id() != entry.command_id
+                    || status.application() != &ApplicationState::Applied(boundary))
+            {
+                return Err(checkpoint_error(
+                    "scientific_commands.identity",
+                    "scientific input disagrees with retained application authority",
+                ));
+            }
+            if let Some(envelope) = envelopes.get(&entry.admission_sequence) {
+                let command = HostCommand::try_from(entry.command.clone()).map_err(|error| {
+                    checkpoint_error("scientific_commands.command", error.to_string())
+                })?;
+                if envelope.command != command {
+                    return Err(checkpoint_error(
+                        "scientific_commands.identity",
+                        "scientific input payload disagrees with its retained envelope",
+                    ));
+                }
+            }
+            previous = Some((entry, command_ordinal));
         }
         Ok(())
     }
@@ -1098,6 +1377,13 @@ pub struct HostCoreOptions {
     /// Zero selects the unchanged ordinary step path. A nonzero capacity uses the existing
     /// core tracer at the owner's science step and retains its exact success/error captures.
     pub trace_history_capacity: usize,
+    /// Inclusive terminal world tick for a finite run, including any bootstrap ticks.
+    ///
+    /// The owner refuses later science and requests its ordinary ordered shutdown at this
+    /// boundary. Automatic catch-up, queued Steps and resumed checkpoints share the limit.
+    /// This bounds scientific transitions, not wall time, population or stored bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_at_tick: Option<Tick>,
 }
 
 impl Default for HostCoreOptions {
@@ -1115,6 +1401,7 @@ impl Default for HostCoreOptions {
             volatile_event_history_capacity: DEFAULT_VOLATILE_EVENT_HISTORY_CAPACITY,
             capture_agent_visuals: false,
             trace_history_capacity: 0,
+            stop_at_tick: None,
         }
     }
 }
@@ -2671,6 +2958,12 @@ struct PendingJournalPersistence {
     requirement: ShutdownCommitRequirement,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct JournalStallObservation {
+    batch_id: JournalBatchId,
+    since: ManualInstant,
+}
+
 #[derive(Clone)]
 struct SnapshotLayerCache {
     revisions: SnapshotLayerRevisions,
@@ -3206,7 +3499,9 @@ pub struct HostCore {
     applied_interventions: Arc<Vec<AppliedInterventionRecord>>,
     last_published_intervention_seq: u64,
     latest_completed_summary: Option<TickSummary>,
+    auto_pause: Option<AutoPauseRule>,
     step_traces: VecDeque<WorldStepTrace>,
+    creature_cues: Option<CreatureCueHistory>,
     scientific_commands: VecDeque<AppliedScientificCommand>,
     scientific_command_bytes: usize,
     next_journal_sequence: u64,
@@ -3220,6 +3515,11 @@ pub struct HostCore {
     event_pressure: Option<HostBlocker>,
     inflight_journal: HashMap<JournalBatchId, InflightJournal>,
     pending_journal_persistence: Option<PendingJournalPersistence>,
+    // Native liveness observations are not scientific state or checkpoint evidence.
+    // Their clock continues while a full-owner capture holds the science cadence.
+    journal_stall: Option<JournalStallObservation>,
+    journal_stall_last_now: Option<ManualInstant>,
+    journal_stall_terminal: bool,
     shutdown_receipt: Option<(JournalBatchId, ShutdownCommitRequirement)>,
     failed_journal_batches: HashSet<JournalBatchId>,
     latched_fault: Option<HostFault>,
@@ -3235,6 +3535,43 @@ pub struct HostCore {
     staged_immigrant: Option<MigratingAgent>,
     /// Provenance and local identity of the most recent completed arrival.
     last_arrival: Option<MigrationArrival>,
+}
+
+// A browser can publish several scientific steps at once. Keep transient
+// combat/meal cues until those frames can be seen. Keep deaths in their own
+// queue so even a sustained fight or a feeding crowd cannot hide the kill.
+#[derive(Default)]
+struct CreatureCueHistory {
+    deaths: VecDeque<LocatedWorldVisualEvent>,
+    important: VecDeque<LocatedWorldVisualEvent>,
+    grazing: VecDeque<LocatedWorldVisualEvent>,
+}
+
+impl CreatureCueHistory {
+    fn observe(&mut self, world: &WorldState) {
+        let oldest = world.tick().0.saturating_sub(26);
+        self.deaths.retain(|event| event.tick.0 >= oldest);
+        self.important.retain(|event| event.tick.0 >= oldest);
+        self.grazing.retain(|event| event.tick.0 >= oldest);
+        for event in world.visual_events() {
+            let (queue, limit) = match event.event {
+                WorldVisualEvent::Eat { .. } => (&mut self.grazing, 128),
+                WorldVisualEvent::CombatHit { .. } | WorldVisualEvent::CarcassFeed { .. } => {
+                    (&mut self.important, 96)
+                }
+                WorldVisualEvent::Death {
+                    cause:
+                        scriptbots_core::DeathCause::CombatCarnivore
+                        | scriptbots_core::DeathCause::CombatHerbivore,
+                } => (&mut self.deaths, 24),
+                _ => continue,
+            };
+            if queue.len() == limit {
+                queue.pop_front();
+            }
+            queue.push_back(*event);
+        }
+    }
 }
 
 /// Caller-prepared executable resolver for a retained scheduled configuration suffix.
@@ -3388,6 +3725,17 @@ impl HostCore {
         journal: Box<dyn JournalPort>,
         events: EventHub,
     ) -> Result<Self, HostCoreBuildError> {
+        if options
+            .stop_at_tick
+            .is_some_and(|limit| world.tick() > limit)
+        {
+            return Err(HostCoreBuildError::InvalidOptions {
+                message: "stop_at_tick precedes the supplied world's current tick".to_owned(),
+            });
+        }
+        if let Some(error @ ScientificStateError::SenseProvider { .. }) = world.scientific_fault() {
+            return Err(error.clone().into());
+        }
         events.refresh_genesis_origins(&world, options.genesis_origin_capacity);
         let revisions = HostRevisions {
             control: ControlRevision::new(0),
@@ -3455,6 +3803,7 @@ impl HostCore {
             revision: SnapshotRevision::new(1),
             revisions,
             playback,
+            auto_pause_reason: None,
             lifecycle,
             health: health.clone(),
             command_queue_depth: 0,
@@ -3531,7 +3880,9 @@ impl HostCore {
             applied_interventions,
             last_published_intervention_seq,
             latest_completed_summary,
+            auto_pause: None,
             step_traces: VecDeque::new(),
+            creature_cues: None,
             scientific_commands: VecDeque::new(),
             scientific_command_bytes: 0,
             next_journal_sequence: 1,
@@ -3545,6 +3896,9 @@ impl HostCore {
             event_pressure: None,
             inflight_journal: HashMap::new(),
             pending_journal_persistence: None,
+            journal_stall: None,
+            journal_stall_last_now: None,
+            journal_stall_terminal: false,
             shutdown_receipt: None,
             failed_journal_batches: HashSet::new(),
             latched_fault: None,
@@ -3788,9 +4142,42 @@ impl HostCore {
     }
 
     fn request_scheduled_failure_shutdown(&mut self) -> Result<(), HostAccessError> {
-        if !self.scheduled_failure_shutdown || self.shutdown_command_id().is_some() {
+        if self.journal_stall_terminal
+            || !self.scheduled_failure_shutdown
+            || self.shutdown_command_id().is_some()
+        {
             return Ok(());
         }
+        match self.request_shutdown() {
+            Ok(_)
+            | Err(HostAccessError::CommandAuthorityLookup {
+                failure:
+                    crate::CommandAuthorityLookupFailure::Pending
+                    | crate::CommandAuthorityLookupFailure::Busy
+                    | crate::CommandAuthorityLookupFailure::Capacity { .. },
+                ..
+            }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn tick_limit_reached(&self) -> bool {
+        self.options
+            .stop_at_tick
+            .is_some_and(|limit| self.world.tick() >= limit)
+    }
+
+    fn request_tick_limit_shutdown(&mut self) -> Result<(), HostAccessError> {
+        if !self.tick_limit_reached()
+            || self.latched_fault.is_some()
+            || self.shutdown_command_id().is_some()
+        {
+            return Ok(());
+        }
+        // Stop cadence immediately, even while the reserved lifecycle command waits for
+        // journal authority or earlier admissions. No receipt is claimed by this request.
+        self.playback.paused = true;
+        self.cadence_credit = 0;
         match self.request_shutdown() {
             Ok(_)
             | Err(HostAccessError::CommandAuthorityLookup {
@@ -3829,6 +4216,13 @@ impl HostCore {
     /// retained by either live or archived idempotency authority are skipped,
     /// while the current sequence remains admissible before a successor is required.
     pub fn request_shutdown(&mut self) -> Result<CommandStatus, HostAccessError> {
+        if self.journal_stall_terminal {
+            return self
+                .shutdown_command_status()
+                .ok_or(HostAccessError::CommandEvidenceClosed {
+                    lifecycle: self.lifecycle,
+                });
+        }
         self.shared
             .borrow_mut()
             .cancel_pending_non_shutdown_authority();
@@ -3871,6 +4265,11 @@ impl HostCore {
     /// lifecycle namespace as shutdown. Exhaustion is checked before submission so an
     /// exhausted flush cannot consume the final shutdown identity or queue unreported work.
     pub fn request_persistence_flush(&mut self) -> Result<CommandStatus, HostAccessError> {
+        if self.journal_stall_terminal {
+            return Err(HostAccessError::CommandEvidenceClosed {
+                lifecycle: self.lifecycle,
+            });
+        }
         loop {
             let sequence = self.next_lifecycle_command_sequence;
             let advanced = sequence
@@ -3923,6 +4322,27 @@ impl HostCore {
             .map(|pending| pending.envelope.command_id)
     }
 
+    /// Stable receipt threshold for observers of this owner's journal.
+    pub(crate) fn journal_commit_requirement(&self) -> ShutdownCommitRequirement {
+        self.journal.shutdown_commit_requirement()
+    }
+
+    /// The automatic-pause observation at the latest published stopped boundary.
+    #[must_use]
+    pub fn auto_pause_reason(&self) -> Option<String> {
+        self.auto_pause?;
+        let publication = self.snapshots.latest();
+        let summary = publication.completed_summary.as_ref()?;
+        if !self.playback.paused
+            || !publication.playback.paused
+            || publication.world.tick != summary.tick.0
+            || self.latest_completed_summary.as_ref() != Some(summary)
+        {
+            return None;
+        }
+        publication.auto_pause_reason.clone()
+    }
+
     /// Next admission sequence, exposed as a monotonic accounting cursor.
     #[must_use]
     pub(crate) fn admission_cursor(&self) -> AdmissionSequence {
@@ -3935,7 +4355,44 @@ impl HostCore {
         self.snapshots.latest()
     }
 
+    /// Enable bounded event history for a client drawing the live creature field.
+    /// Headless owners and fast-forward playback can leave it disabled.
+    pub fn set_creature_cues_enabled(&mut self, enabled: bool) {
+        if enabled && self.creature_cues.is_none() {
+            let mut history = CreatureCueHistory::default();
+            if !self.has_incomplete_scientific_step() {
+                history.observe(&self.world);
+            }
+            self.creature_cues = Some(history);
+        } else if !enabled {
+            self.creature_cues = None;
+        }
+    }
+
+    /// Retained visual events for the active field. A missing iterator means
+    /// capture is disabled. Sampling the history does not consume it.
+    #[must_use]
+    pub fn creature_cues(&self) -> Option<impl Iterator<Item = &LocatedWorldVisualEvent>> {
+        self.creature_cues.as_ref().map(|history| {
+            history
+                .deaths
+                .iter()
+                .chain(&history.important)
+                .chain(&history.grazing)
+        })
+    }
+
+    fn ensure_complete_inspection_boundary(&self) -> Result<(), HostAccessError> {
+        if let Some(error @ ScientificStateError::SenseProvider { .. }) =
+            self.world.scientific_fault()
+        {
+            return Err(error.clone().into());
+        }
+        Ok(())
+    }
+
     /// Pull bounded selected-brain detail for one client without mutating host or science state.
+    /// An incomplete sensing transition cannot supply a completed-tick projection.
     pub fn inspect_brains(
         &self,
         request: &BrainProjectionRequest,
@@ -3974,6 +4431,7 @@ impl HostCore {
         &self,
         uid: AgentUid,
     ) -> Result<crate::inspector::BrainActivityInspection, HostAccessError> {
+        self.ensure_complete_inspection_boundary()?;
         let request = BrainProjectionRequest::focused(
             crate::ProjectionClientId::new(0),
             crate::ProjectionRequestRevision::new(0),
@@ -4002,6 +4460,7 @@ impl HostCore {
         locus_offset: usize,
         delta_offset: usize,
     ) -> Result<crate::inspector::GenomeInspection, HostAccessError> {
+        self.ensure_complete_inspection_boundary()?;
         let latest = self.latest_snapshot();
         crate::inspector::GenomeInspection::from_world(
             &self.world,
@@ -4024,7 +4483,8 @@ impl HostCore {
         &self.health
     }
 
-    /// Read-only access to the underlying world state.
+    /// Read-only diagnostic access to the underlying world state.
+    /// A terminal sensing failure can leave an incomplete transition in this live state.
     #[must_use]
     pub const fn world(&self) -> &WorldState {
         &self.world
@@ -4105,8 +4565,7 @@ impl HostCore {
     /// indeterminate handoff are refused. The resulting data never attests storage durability.
     pub fn capture_host_checkpoint_v1(&self) -> Result<HostCheckpointV1, HostCheckpointError> {
         self.ensure_host_checkpoint_quiescent()?;
-        let world = self.world.capture_checkpoint_quiescent()?;
-        let continuity = self.world.capture_host_continuity_v1(&world)?;
+        let (world, continuity) = self.world.capture_host_checkpoint_parts_v1()?;
         let events = self.events.capture_checkpoint()?;
         let shared = self.shared.borrow();
         let mut commands: Vec<_> = shared.commands.values().cloned().collect();
@@ -4162,9 +4621,20 @@ impl HostCore {
             next_audit_order: shared.next_audit_order,
             commands,
             archived,
+            scientific_commands: self
+                .scientific_commands
+                .iter()
+                .map(|entry| ScientificCommandCheckpointV1 {
+                    command_id: entry.command_id,
+                    admission_sequence: entry.admission_sequence,
+                    boundary: entry.boundary,
+                    command: entry.command.clone(),
+                })
+                .collect(),
             last_applied: shared.last_applied,
             visible_boundary: shared.visible_boundary,
             latest_completed_summary: self.latest_completed_summary.clone(),
+            auto_pause: self.auto_pause,
             step_traces: self.step_traces.iter().cloned().collect(),
             protocol_events: shared.events.iter().cloned().collect(),
             events,
@@ -4307,8 +4777,7 @@ impl HostCore {
                 "sink session is not freshly bound",
             ));
         }
-        let actual_science = world.capture_checkpoint_quiescent()?;
-        let actual_continuity = world.capture_host_continuity_v1(&actual_science)?;
+        let (actual_science, actual_continuity) = world.capture_host_checkpoint_parts_v1()?;
         if actual_science.encode()? != state.world_bytes
             || serde_json::to_vec(&actual_continuity)
                 .map_err(|error| checkpoint_error("world.continuity.encode", error.to_string()))?
@@ -4351,7 +4820,7 @@ impl HostCore {
             persistence,
         )?;
         host.events.restore_checkpoint(&state.events)?;
-        host.restore_checkpoint_observers(state);
+        host.restore_checkpoint_observers(state)?;
         host.schedule = schedule;
         host.scheduled_patches =
             if state.snapshot.scheduled_patches.as_ref() == &state.scheduled_patches {
@@ -4374,7 +4843,34 @@ impl HostCore {
         Ok(host)
     }
 
-    fn restore_checkpoint_observers(&mut self, state: &HostCheckpointStateV1) {
+    fn restore_checkpoint_observers(
+        &mut self,
+        state: &HostCheckpointStateV1,
+    ) -> Result<(), HostCheckpointError> {
+        let scientific_commands: VecDeque<_> = state
+            .scientific_commands
+            .iter()
+            .map(|entry| AppliedScientificCommand {
+                command_id: entry.command_id,
+                admission_sequence: entry.admission_sequence,
+                boundary: entry.boundary,
+                command: entry.command.clone(),
+            })
+            .collect();
+        let scientific_command_bytes =
+            scientific_commands
+                .iter()
+                .try_fold(0_usize, |total, entry| {
+                    scientific_command_retained_bytes(&entry.command)
+                        .and_then(|bytes| total.checked_add(bytes))
+                        .filter(|total| *total <= MAX_SCIENTIFIC_COMMAND_HISTORY_BYTES)
+                        .ok_or_else(|| {
+                            checkpoint_error(
+                                "scientific_commands.bytes",
+                                "restored scientific command allocations exceed byte bound",
+                            )
+                        })
+                })?;
         {
             let mut shared = self.shared.borrow_mut();
             shared.next_admission = state.next_admission;
@@ -4432,8 +4928,12 @@ impl HostCore {
             .map_or(0, |record| record.seq);
         self.latest_completed_summary
             .clone_from(&state.latest_completed_summary);
+        self.auto_pause = state.auto_pause;
         self.step_traces = state.step_traces.iter().cloned().collect();
+        self.scientific_commands = scientific_commands;
+        self.scientific_command_bytes = scientific_command_bytes;
         self.snapshot_layers = layers;
+        Ok(())
     }
 
     /// Capture focused inspector data without sharing the world or its evaluator.
@@ -4452,6 +4952,16 @@ impl HostCore {
         uid: AgentUid,
     ) -> Result<Option<crate::channel::AgentInspectorData>, HostAccessError> {
         self.inspect_agent_with_attribution(uid, None, 0, false)
+    }
+
+    /// Read filtered debug rows from a completed scientific boundary.
+    /// An incomplete sensing transition cannot supply any rows, even for an empty query.
+    pub fn debug_agents(
+        &self,
+        query: AgentDebugQuery,
+    ) -> Result<Vec<AgentDebugInfo>, HostAccessError> {
+        self.ensure_complete_inspection_boundary()?;
+        Ok(self.world.agent_debug_view(query))
     }
 
     fn validate_inspector_request(
@@ -4483,6 +4993,7 @@ impl HostCore {
         include_genome: bool,
     ) -> Result<Option<crate::channel::AgentInspectorData>, HostAccessError> {
         Self::validate_inspector_request(max_contributors, genome_offset)?;
+        self.ensure_complete_inspection_boundary()?;
         let page_size = crate::channel::INSPECTOR_GENOME_PAGE_SIZE;
         let Some(id) = self
             .world
@@ -4644,9 +5155,11 @@ impl HostCore {
 
     /// Read the owned world through a closure, without handing out a borrow.
     ///
-    /// `&self` is the whole safety argument: every mutating entry point on this type
-    /// takes `&mut self`, so the borrow checker already forbids observing a
-    /// partially-stepped world. Returning `&WorldState` directly would let a caller hold
+    /// Every mutating entry point on this type takes `&mut self`, so a reader cannot
+    /// interleave with a running step. A terminal sensing failure can leave an incomplete
+    /// transition for diagnosis; inspect the world's scientific fault before treating this
+    /// live state as a completed boundary. Published snapshots retain the last completed
+    /// projection in that case. Returning `&WorldState` directly would let a caller hold
     /// that borrow across a barrier in a future refactor; a closure cannot escape.
     ///
     /// Exists because science readouts (per-island species, lineage, gene flow) need the
@@ -4671,6 +5184,16 @@ impl HostCore {
     /// Current scheduling interest for a platform-owned driver.
     #[must_use]
     pub fn drive_interest(&self) -> HostDriveInterest {
+        // A later authority lookup or an earlier scientific-fault drain cannot
+        // hide terminal journal/protocol failure. Preserve its evidence and stop.
+        if self.journal_stall_terminal
+            || matches!(
+                &self.latched_fault,
+                Some(HostFault::Journal { .. } | HostFault::Protocol { .. })
+            )
+        {
+            return HostDriveInterest::Faulted;
+        }
         if self.shared.borrow().pending_command_authority.is_some() {
             return HostDriveInterest::Draining;
         }
@@ -4690,23 +5213,22 @@ impl HostCore {
                 if code == "scheduled_config_application" || code == "scheduled_config_resolution")
             && self.failed_journal_batches.is_empty()
         {
-            return if self.retained_journal.is_some() {
+            return if self.retained_journal.is_some() && !self.journal_full_retry_needed() {
                 HostDriveInterest::WakeOnly
             } else {
                 HostDriveInterest::Draining
             };
         }
-        if let Some(HostFault::Scientific { tick, .. }) = &self.latched_fault
-            && self
-                .pending_journal_persistence
-                .as_ref()
-                .is_some_and(|pending| pending.batch.summary.tick == *tick)
+        if matches!(&self.latched_fault, Some(HostFault::Scientific { .. }))
+            && (!self.inflight_journal.is_empty() || self.journal_full_retry_needed())
             && self.failed_journal_batches.is_empty()
         {
-            // The fault was discovered after a completed tick. Its exact persistence work
-            // still needs the qualifying receipt that synchronous admission used to await
-            // before surfacing the fault. Drain that obligation without allowing more science;
-            // a journal/protocol failure or its settlement restores the ordinary fault exit.
+            // A scientific fault does not cancel journal work already admitted by this owner.
+            // This includes the fault's event/command audit when persistence is disabled, an
+            // independent sink has already sealed the core batch, and earlier inflight work.
+            // Drain every obligation to this journal's terminal commitment without more
+            // science. A retained Full batch still needs admission on the driver's maintenance
+            // cadence; a journal/protocol failure restores the ordinary terminal fault exit.
             return HostDriveInterest::Draining;
         }
         if self.health.fault().is_some() {
@@ -4739,6 +5261,7 @@ impl HostCore {
         // parking a paused host then would leave its Durable receipt unread.
         let journal_drain_required = !self.inflight_journal.is_empty();
         if self.lifecycle == HostLifecycle::Stopping
+            || self.tick_limit_reached()
             || (journal_drain_required
                 && (self.playback.paused || speed_units(self.playback.speed_multiplier) == 0))
         {
@@ -4755,6 +5278,145 @@ impl HostCore {
     #[must_use]
     pub fn pending_journal_batch(&self) -> Option<Arc<JournalBatch>> {
         self.retained_journal.as_ref().map(Arc::clone)
+    }
+
+    /// Observe native journal liveness without advancing the scientific clock.
+    ///
+    /// Only the oldest obligation's required terminal receipt releases its deadline.
+    /// Admission, weaker/duplicate receipts, publications and later batches do not.
+    /// An already executing synchronous adapter call cannot be interrupted here.
+    #[cfg_attr(
+        not(all(feature = "native-asupersync", not(target_arch = "wasm32"))),
+        allow(
+            dead_code,
+            reason = "the native channel adapter owns elapsed journal policy"
+        )
+    )]
+    pub(crate) fn observe_journal_stall(
+        &mut self,
+        now: ManualInstant,
+        timeout_nanos: u64,
+    ) -> Result<(), HostAccessError> {
+        if self.journal_stall_last_now.is_some_and(|last| now < last) {
+            return Err(protocol_violation("journal watchdog time moved backwards"));
+        }
+        self.journal_stall_last_now = Some(now);
+        if self.journal_stall_terminal
+            || matches!(
+                &self.latched_fault,
+                Some(HostFault::Journal { .. } | HostFault::Protocol { .. })
+            )
+            || self.lifecycle == HostLifecycle::Stopped
+        {
+            return Ok(());
+        }
+        // An already delivered qualifying receipt settles through its normal path
+        // before absence of proof can become a timeout.
+        let changed = self.poll_journal_receipts()?;
+        let oldest = self
+            .inflight_journal
+            .keys()
+            .copied()
+            .chain(self.retained_journal.as_ref().map(|batch| batch.id()))
+            .min_by_key(|batch_id| batch_id.sequence());
+        let mut faulted = false;
+        if !matches!(
+            &self.latched_fault,
+            Some(HostFault::Journal { .. } | HostFault::Protocol { .. })
+        ) {
+            match (self.journal_stall, oldest) {
+                (Some(observed), Some(batch_id)) if observed.batch_id == batch_id => {
+                    let waited = now.as_nanos().saturating_sub(observed.since.as_nanos());
+                    if waited >= timeout_nanos {
+                        self.latch_journal_stall(batch_id, waited, timeout_nanos)?;
+                        faulted = true;
+                    }
+                }
+                (_, Some(batch_id)) => {
+                    self.journal_stall = Some(JournalStallObservation {
+                        batch_id,
+                        since: now,
+                    });
+                }
+                (_, None) => self.journal_stall = None,
+            }
+        }
+        if changed || faulted {
+            self.publish_snapshot()?;
+        }
+        Ok(())
+    }
+
+    fn latch_journal_stall(
+        &mut self,
+        batch_id: JournalBatchId,
+        waited_nanos: u64,
+        timeout_nanos: u64,
+    ) -> Result<(), HostAccessError> {
+        let requirement = self.journal.shutdown_commit_requirement();
+        tracing::error!(
+            ?batch_id,
+            ?requirement,
+            waited_nanos,
+            timeout_nanos,
+            prior_fault = ?self.latched_fault,
+            "lossless journal commitment stalled; terminating without resolving retained obligations"
+        );
+        // A deadline observes missing proof, not rollback or an external write failure.
+        // Keep the first diagnosis, exact allocations and every receipt status intact.
+        self.journal_stall_terminal = true;
+        if self.latched_fault.is_none() {
+            self.latched_fault = Some(HostFault::Journal {
+                batch_id,
+                failure: JournalFailure {
+                    code: "journal_stalled".to_owned(),
+                    message: format!(
+                        "oldest lossless journal batch {batch_id:?} has not reached {requirement:?} after {waited_nanos} ns (limit {timeout_nanos} ns); commitment remains unconfirmed and retained work is unchanged while this owner exists"
+                    ),
+                },
+            });
+        }
+        if self.lifecycle == HostLifecycle::Running {
+            self.lifecycle = HostLifecycle::Stopping;
+            let mut shared = self.shared.borrow_mut();
+            shared.admission_lifecycle = HostLifecycle::Stopping;
+            shared.emit(HostEventKind::LifecycleChanged(HostLifecycle::Stopping))?;
+        }
+        self.synchronize_health().map(|_| ())
+    }
+
+    /// Remaining native budget for the oldest observed lossless obligation.
+    #[cfg_attr(
+        not(all(feature = "native-asupersync", not(target_arch = "wasm32"))),
+        allow(
+            dead_code,
+            reason = "the native channel adapter owns elapsed journal policy"
+        )
+    )]
+    pub(crate) fn journal_stall_remaining_nanos(
+        &self,
+        now: ManualInstant,
+        timeout_nanos: u64,
+    ) -> Option<u64> {
+        self.journal_stall.map(|observed| {
+            timeout_nanos.saturating_sub(now.as_nanos().saturating_sub(observed.since.as_nanos()))
+        })
+    }
+
+    /// Full work remains retryable even when the published health carries a scientific fault.
+    #[must_use]
+    pub fn journal_full_retry_needed(&self) -> bool {
+        !self.journal_stall_terminal
+            && self.failed_journal_batches.is_empty()
+            && matches!(
+                &self.latched_fault,
+                None | Some(HostFault::Scientific { .. })
+            )
+            && matches!(
+                self.retained_blocker,
+                Some(HostBlocker::JournalFull { batch_id, .. })
+                    if self.retained_journal.as_ref().is_some_and(|batch| batch.id() == batch_id)
+            )
     }
 
     /// Exact command whose owner boundary did not return normally.
@@ -5124,10 +5786,12 @@ impl HostCore {
                 JournalReceiptState::Failed(failure) => {
                     self.inflight_journal.remove(&batch_id);
                     self.failed_journal_batches.insert(batch_id);
-                    self.latched_fault = Some(HostFault::Journal {
-                        batch_id,
-                        failure: failure.clone(),
-                    });
+                    if !self.journal_stall_terminal {
+                        self.latched_fault = Some(HostFault::Journal {
+                            batch_id,
+                            failure: failure.clone(),
+                        });
+                    }
                     changed = true;
                 }
             }
@@ -5250,10 +5914,12 @@ impl HostCore {
         code: impl Into<String>,
         message: impl Into<String>,
     ) -> Result<(), HostAccessError> {
-        self.latched_fault = Some(HostFault::Protocol {
-            code: code.into(),
-            message: message.into(),
-        });
+        if !self.journal_stall_terminal {
+            self.latched_fault = Some(HostFault::Protocol {
+                code: code.into(),
+                message: message.into(),
+            });
+        }
         self.synchronize_health().map(|_| ())
     }
 
@@ -5263,6 +5929,7 @@ impl HostCore {
         // preserve playback intent and resume after its retained batch clears.
         let playback_changed = self.latched_fault.is_some() && !self.playback.paused;
         if self.latched_fault.is_some() {
+            self.auto_pause = None;
             self.playback.paused = true;
             self.cadence_credit = 0;
         }
@@ -5380,7 +6047,63 @@ impl HostCore {
         }
     }
 
+    const fn has_incomplete_scientific_step(&self) -> bool {
+        matches!(
+            self.world.scientific_fault(),
+            Some(ScientificStateError::SenseProvider { .. })
+        )
+    }
+
+    fn publish_incomplete_step_fault(&mut self) -> Result<(), HostAccessError> {
+        // Sensing can fail after interventions, aging and food have changed the live world.
+        // Keep every scientific payload and its own revisions from the last publication,
+        // which can predate the latest completed tick when snapshot cadence is sparse.
+        // Only owner health and control metadata describe this later failed attempt.
+        let mut snapshot = self.snapshots.latest().as_ref().clone();
+        let following_revision = self
+            .next_snapshot
+            .checked_next()
+            .ok_or_else(|| protocol_violation("snapshot revision exhausted"))?;
+        snapshot.revision = self.next_snapshot;
+        snapshot.revisions.control = self.revisions.control;
+        snapshot.playback = self.playback;
+        snapshot.auto_pause_reason = None;
+        snapshot.lifecycle = self.lifecycle;
+        snapshot.health = self.health.clone();
+        (snapshot.command_queue_depth, snapshot.last_applied_command) =
+            self.snapshot_command_queue_state();
+        snapshot.build = snapshot_build_stats(
+            &snapshot.world,
+            AgentPayloadCapacities {
+                visuals: snapshot.agent_visuals.capacity(),
+                selection: snapshot.agent_selection.capacity(),
+            },
+            &snapshot.summary_history,
+            snapshot.summary_history.capacity(),
+            false,
+            &self.snapshot_layers,
+            LayerRefreshStats::default(),
+        );
+        // Cloning the publication copies only the dynamic vector; all other bulk
+        // payloads above are shared Arcs. Charge the allocation actually performed.
+        snapshot.build.bulk_allocations = usize::from(snapshot.world.agents.capacity() != 0);
+        snapshot.build.newly_allocated_capacity_bytes = snapshot
+            .world
+            .agents
+            .capacity()
+            .saturating_mul(size_of::<DynamicAgentSnapshot>());
+        account_narrative_payload(&mut snapshot.build, &snapshot.narrative_events, false);
+        snapshot.scheduled_patches = self.snapshot_scheduled(&mut snapshot.build);
+        self.snapshots.publish(Arc::new(snapshot))?;
+        self.next_snapshot = following_revision;
+        self.shared.borrow_mut().visible_boundary = self.applied_boundary();
+        Ok(())
+    }
+
     fn publish_snapshot(&mut self) -> Result<(), HostAccessError> {
+        if self.has_incomplete_scientific_step() {
+            return self.publish_incomplete_step_fault();
+        }
         self.refresh_open_genesis_origins();
         let revision = self.next_snapshot;
         let following_revision = revision
@@ -5432,6 +6155,12 @@ impl HostCore {
             revision,
             revisions: self.revisions,
             playback: self.playback,
+            auto_pause_reason: published_auto_pause_reason(
+                self.auto_pause,
+                self.playback,
+                dynamic_world.tick,
+                self.latest_completed_summary.as_ref(),
+            ),
             lifecycle: self.lifecycle,
             health: self.health.clone(),
             command_queue_depth,
@@ -5634,6 +6363,10 @@ impl HostCore {
             return Ok(result);
         }
 
+        if let Some(result) = self.reject_tick_limit_science(admission, &envelope)? {
+            return Ok(result);
+        }
+
         let next_control = self
             .revisions
             .control
@@ -5647,6 +6380,9 @@ impl HostCore {
             }
             HostCommand::Resume => {
                 self.playback.paused = false;
+                if speed_units(self.playback.speed_multiplier) == 0 {
+                    self.playback.speed_multiplier = 1.0;
+                }
                 self.complete_playback_command(admission, &retry_envelope, next_control)
             }
             HostCommand::SetSpeed(speed) => {
@@ -5745,6 +6481,13 @@ impl HostCore {
         update: &scriptbots_core::SimulationCommand,
         next_control: ControlRevision,
     ) -> Result<ApplyResult, HostAccessError> {
+        if update.paused == Some(false)
+            && !update.step_once
+            && update.speed_multiplier.is_none()
+            && speed_units(self.playback.speed_multiplier) == 0
+        {
+            self.playback.speed_multiplier = 1.0;
+        }
         if let Some(paused) = update.paused {
             self.playback.paused = paused;
         }
@@ -5809,14 +6552,62 @@ impl HostCore {
         admission: AdmissionSequence,
         envelope: &CommandEnvelope,
     ) -> Result<Option<ApplyResult>, HostAccessError> {
-        if self.latched_fault.is_none()
+        let selection_on_incomplete_step = self.has_incomplete_scientific_step()
+            && matches!(&envelope.command, HostCommand::UpdateSelection(_));
+        let blocked_by_fault = selection_on_incomplete_step
+            || matches!(
+                &envelope.command,
+                HostCommand::Step
+                    | HostCommand::Resume
+                    | HostCommand::UpdateSimulation(
+                        scriptbots_core::SimulationCommand {
+                            paused: Some(false),
+                            ..
+                        } | scriptbots_core::SimulationCommand {
+                            step_once: true,
+                            ..
+                        }
+                    )
+                    | HostCommand::UpdateConfig(_)
+                    | HostCommand::AdjustAgentMutationRates { .. }
+                    | HostCommand::SpawnAgent { .. }
+                    | HostCommand::SpawnCrossover { .. }
+                    | HostCommand::Emigrate { .. }
+                    | HostCommand::Immigrate { .. }
+                    | HostCommand::ApplyMap { .. }
+                    | HostCommand::Intervention(_)
+            );
+        if self.latched_fault.is_none() || !blocked_by_fault {
+            return Ok(None);
+        }
+        let blocked = self.complete_failed(
+            envelope.command_id,
+            admission,
+            "science_blocked",
+            "host science is stopped by a latched fault".to_owned(),
+        )?;
+        Ok(Some(ApplyResult::completed(blocked)))
+    }
+
+    fn reject_tick_limit_science(
+        &mut self,
+        admission: AdmissionSequence,
+        envelope: &CommandEnvelope,
+    ) -> Result<Option<ApplyResult>, HostAccessError> {
+        if !self.tick_limit_reached()
             || !matches!(
                 &envelope.command,
                 HostCommand::Step
-                    | HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
-                        step_once: true,
-                        ..
-                    })
+                    | HostCommand::Resume
+                    | HostCommand::UpdateSimulation(
+                        scriptbots_core::SimulationCommand {
+                            paused: Some(false),
+                            ..
+                        } | scriptbots_core::SimulationCommand {
+                            step_once: true,
+                            ..
+                        }
+                    )
                     | HostCommand::UpdateConfig(_)
                     | HostCommand::AdjustAgentMutationRates { .. }
                     | HostCommand::SpawnAgent { .. }
@@ -5832,8 +6623,11 @@ impl HostCore {
         let blocked = self.complete_failed(
             envelope.command_id,
             admission,
-            "science_blocked",
-            "host science is stopped by a latched fault".to_owned(),
+            "tick_limit_reached",
+            format!(
+                "the finite run reached its terminal world tick {}; no later science is allowed",
+                self.world.tick().0
+            ),
         )?;
         Ok(Some(ApplyResult::completed(blocked)))
     }
@@ -5844,6 +6638,9 @@ impl HostCore {
         envelope: &CommandEnvelope,
         next_control: ControlRevision,
     ) -> Result<ApplyResult, HostAccessError> {
+        if !self.playback.paused {
+            self.auto_pause = None;
+        }
         self.revisions.control = next_control;
         self.complete_applied(envelope.command_id, admission)?;
         let blocked = self.offer_terminal_command_audit(envelope.command_id)?;
@@ -5930,6 +6727,8 @@ impl HostCore {
         self.complete_applied_with(envelope.command_id, admission, applied)?;
         if let Some(command) = retained_scientific_command {
             let retained = AppliedScientificCommand {
+                command_id: envelope.command_id,
+                admission_sequence: admission,
                 boundary: applied,
                 command,
             };
@@ -6116,6 +6915,7 @@ impl HostCore {
             }
         };
         self.playback.paused = true;
+        self.auto_pause = None;
         self.events.seal_genesis_origins();
         self.cadence_credit = 0;
         let scriptbots_core::StepCompletion {
@@ -6151,7 +6951,20 @@ impl HostCore {
             scientific = scientific.with_fault(fault);
         }
         let scientific = Arc::new(scientific);
-        let persistence = persistence.into_batch();
+        let persistence = if completed_fault.is_some() {
+            // No later science tick can reach the next persistence cadence after this fault.
+            // Include the exact partial tail in the fault's own journal batch instead of
+            // leaving lifecycle, narrative, and replay records stranded in the stopped world.
+            self.persistence
+                .stage_final_batch(&mut self.world)
+                .map_err(|error| {
+                    protocol_violation(format!(
+                        "could not stage completed fault persistence: {error}"
+                    ))
+                })?
+        } else {
+            persistence.into_batch()
+        };
         let applied = AppliedCommand {
             tick,
             revisions: self.revisions,
@@ -6195,11 +7008,15 @@ impl HostCore {
                     "shutdown_finalization",
                     error.to_string(),
                 )?;
-                self.latched_fault = Some(HostFault::Scientific {
-                    tick: self.world.tick(),
-                    code: "shutdown_finalization".to_owned(),
-                    message: error.to_string(),
-                });
+                // A refused tail can be a consequence of the original incomplete step.
+                // Keep that first diagnosis while recording shutdown's own failed receipt.
+                if self.latched_fault.is_none() {
+                    self.latched_fault = Some(HostFault::Scientific {
+                        tick: self.world.tick(),
+                        code: "shutdown_finalization".to_owned(),
+                        message: error.to_string(),
+                    });
+                }
                 self.synchronize_health()?;
                 return Ok(ApplyResult::completed(blocked));
             }
@@ -6496,16 +7313,32 @@ impl HostCore {
         tick: Tick,
         fault: &ScientificBoundaryFault,
     ) -> Result<(), HostAccessError> {
-        self.latched_fault = Some(HostFault::Scientific {
-            tick,
-            code: fault.code().to_owned(),
-            message: fault.message().to_owned(),
-        });
+        // Admission can already have failed with a closed or identity-mismatched journal.
+        // Preserve that terminal diagnosis; the scientific boundary still carries its own
+        // fault record, but it must not hide the fact that its evidence was not admitted.
+        if self.latched_fault.is_none() {
+            self.latched_fault = Some(HostFault::Scientific {
+                tick,
+                code: fault.code().to_owned(),
+                message: fault.message().to_owned(),
+            });
+        }
         self.synchronize_health().map(|_| ())
     }
 
     fn automatic_step(&mut self) -> Result<ApplyResult, HostAccessError> {
         self.ensure_journal_sequence_available()?;
+        let previous_config = self.revisions.config;
+        let previous_summary = self
+            .latest_completed_summary
+            .as_ref()
+            .filter(|prior| {
+                self.events.hot.load().entries.back().is_some_and(|entry| {
+                    entry.event.tick == prior.tick
+                        && entry.event.revisions.config == previous_config
+                })
+            })
+            .cloned();
         let next_scientific = self
             .revisions
             .scientific
@@ -6542,15 +7375,16 @@ impl HostCore {
         } = outcome;
         self.revisions.scientific = next_scientific;
         self.revisions.config = ConfigRevision::new(config_revision);
-        let control = &self.world.config().control;
-        if (control.auto_pause_on_spike_hit && summary.spike_hits > 0)
-            || control
-                .auto_pause_age_above
-                .is_some_and(|limit| summary.max_age >= limit)
-            || control
-                .auto_pause_population_below
-                .is_some_and(|limit| summary.agent_count <= limit as usize)
+        // Run acknowledges each active rule independently. A different rule may
+        // still stop playback, and a cleared condition rearms when it recurs.
+        let prior = if previous_config == self.revisions.config {
+            previous_summary.as_ref()
+        } else {
+            None
+        };
+        if let Some(rule) = AutoPauseRule::triggered(&self.world.config().control, &summary, prior)
         {
+            self.auto_pause = Some(rule);
             self.playback.paused = true;
             self.cadence_credit = 0;
         }
@@ -6574,7 +7408,17 @@ impl HostCore {
             scientific = scientific.with_fault(fault);
         }
         let scientific = Arc::new(scientific);
-        let persistence = persistence.into_batch();
+        let persistence = if completed_fault.is_some() {
+            self.persistence
+                .stage_final_batch(&mut self.world)
+                .map_err(|error| {
+                    protocol_violation(format!(
+                        "could not stage completed fault persistence: {error}"
+                    ))
+                })?
+        } else {
+            persistence.into_batch()
+        };
         let applied = AppliedCommand {
             tick,
             revisions: self.revisions,
@@ -6591,35 +7435,51 @@ impl HostCore {
     fn step_world_outcome(
         &mut self,
     ) -> Result<scriptbots_core::StepCompletion, scriptbots_core::WorldStepError> {
-        if self.options.trace_history_capacity == 0 {
-            return self.persistence.step_outcome(&mut self.world);
-        }
-        let mut tracer = WorldStepTracer::default();
-        let completion = self
-            .persistence
-            .step_traced_outcome(&mut self.world, &mut tracer);
-        if let Some(trace) = tracer.latest() {
-            if self.step_traces.len() == self.options.trace_history_capacity {
-                self.step_traces.pop_front();
+        let completion = if self.options.trace_history_capacity == 0 {
+            self.persistence.step_outcome(&mut self.world)
+        } else {
+            let mut tracer = WorldStepTracer::default();
+            let completion = self
+                .persistence
+                .step_traced_outcome(&mut self.world, &mut tracer);
+            if completion.is_ok()
+                && let Some(trace) = tracer.latest()
+            {
+                if self.step_traces.len() == self.options.trace_history_capacity {
+                    self.step_traces.pop_front();
+                }
+                self.step_traces.push_back(trace.clone());
             }
-            self.step_traces.push_back(trace.clone());
+            completion
+        };
+        if completion.is_ok()
+            && let Some(history) = &mut self.creature_cues
+        {
+            history.observe(&self.world);
         }
         completion
     }
 
-    fn automatic_budget(&mut self, elapsed_nanos: u64, speed_multiplier: f32) -> AutomaticBudget {
+    fn automatic_budget(
+        &mut self,
+        elapsed_nanos: u64,
+        speed_multiplier: f32,
+        step_limit: usize,
+    ) -> AutomaticBudget {
         let speed_units = speed_units(speed_multiplier);
         let threshold = u128::from(self.options.tick_period_nanos) * SPEED_SCALE;
-        let maximum_steps =
-            u128::try_from(self.options.max_automatic_steps_per_drive).unwrap_or(u128::MAX);
+        let step_limit = step_limit.min(self.options.max_automatic_steps_per_drive);
+        let step_limit = self.options.stop_at_tick.map_or(step_limit, |limit| {
+            step_limit.min(
+                usize::try_from(limit.0.saturating_sub(self.world.tick().0)).unwrap_or(usize::MAX),
+            )
+        });
         let total_credit = self
             .cadence_credit
             .saturating_add(u128::from(elapsed_nanos).saturating_mul(u128::from(speed_units)));
         let due = total_credit / threshold;
-        let admitted = due.min(maximum_steps);
-        let steps = usize::try_from(admitted)
-            .unwrap_or(self.options.max_automatic_steps_per_drive)
-            .min(self.options.max_automatic_steps_per_drive);
+        let admitted = due.min(u128::try_from(step_limit).unwrap_or(u128::MAX));
+        let steps = usize::try_from(admitted).unwrap_or(step_limit);
         let skipped = due.saturating_sub(admitted);
         self.cadence_credit =
             (total_credit % threshold).saturating_add(admitted.saturating_mul(threshold));
@@ -6634,18 +7494,26 @@ impl HostCore {
         let threshold = u128::from(self.options.tick_period_nanos) * SPEED_SCALE;
         self.cadence_credit = self.cadence_credit.saturating_sub(threshold);
     }
-}
 
-impl ManualHostDriver for HostCore {
-    fn session_id(&self) -> HostSessionId {
-        self.session_id
-    }
-
+    /// Drive one monotonic boundary with a per-call limit on automatic science.
+    ///
+    /// The configured catch-up bound still applies. Whole opportunities beyond
+    /// the effective limit are reported as skipped, and fractional credit follows
+    /// the ordinary playback rules. A zero limit services commands and journal
+    /// receipts while suppressing automatic science.
+    ///
+    /// # Errors
+    /// Returns a host access error if time moves backwards or the owner cannot
+    /// process the boundary.
     #[allow(
         clippy::too_many_lines,
         reason = "the sole-owner boundary keeps its ordered command, science, health, and publication phases visible together"
     )]
-    fn drive(&mut self, now: ManualInstant) -> Result<DriveReceipt, HostAccessError> {
+    pub fn drive_with_automatic_step_limit(
+        &mut self,
+        now: ManualInstant,
+        step_limit: usize,
+    ) -> Result<DriveReceipt, HostAccessError> {
         if self.last_now.is_some_and(|last| now < last) {
             return Err(protocol_violation("manual time moved backwards"));
         }
@@ -6664,6 +7532,7 @@ impl ManualHostDriver for HostCore {
         let authority_blocked = self.shared.borrow_mut().poll_pending_command_authority();
         if !authority_blocked {
             self.request_scheduled_failure_shutdown()?;
+            self.request_tick_limit_shutdown()?;
         }
         if self.event_pressure.is_some() {
             self.prepare_scientific_event_slot()?;
@@ -6688,15 +7557,14 @@ impl ManualHostDriver for HostCore {
                 {
                     break;
                 }
-                let requests_science = self.next_command_requires_scientific_event();
+                let requests_science =
+                    self.next_command_requires_scientific_event() && !self.tick_limit_reached();
                 if (self.scheduled_barrier.is_some() || requests_science)
                     && !self.service_due_config_patch(requests_science)?
                 {
                     break;
                 }
-                if self.next_command_requires_scientific_event()
-                    && !self.prepare_scientific_event_slot()?
-                {
+                if requests_science && !self.prepare_scientific_event_slot()? {
                     break;
                 }
                 let Some(admitted) = self.pop_command() else {
@@ -6741,14 +7609,18 @@ impl ManualHostDriver for HostCore {
             && self.pending_journal_persistence.is_none()
             && self.scheduled_barrier.is_none()
             && self.latched_fault.is_none()
+            && !self.tick_limit_reached()
             && self.event_pressure.is_none()
             && !event_was_pressured
             && !authority_blocked
         {
-            let budget = self.automatic_budget(elapsed_nanos, prior_speed);
+            let budget = self.automatic_budget(elapsed_nanos, prior_speed, step_limit);
             automatic_steps_due = budget.due;
             automatic_steps_skipped = budget.skipped;
             for _ in 0..budget.steps {
+                if self.tick_limit_reached() {
+                    break;
+                }
                 if !self.service_due_config_patch(true)? {
                     break;
                 }
@@ -6775,6 +7647,7 @@ impl ManualHostDriver for HostCore {
             self.cadence_credit = 0;
         }
 
+        self.request_tick_limit_shutdown()?;
         self.synchronize_health()?;
         let latest = self.snapshots.latest();
         let (command_queue_depth, last_applied_command) = {
@@ -6786,8 +7659,9 @@ impl ManualHostDriver for HostCore {
         };
         let presentation_changed = latest.revisions.control != self.revisions.control
             || !Arc::ptr_eq(&latest.scheduled_patches, &self.scheduled_patches)
-            || latest.revisions.config != self.revisions.config
-            || latest.config.closed != self.world.is_closed()
+            || (!self.has_incomplete_scientific_step()
+                && (latest.revisions.config != self.revisions.config
+                    || latest.config.closed != self.world.is_closed()))
             || latest.playback != self.playback
             || latest.lifecycle != self.lifecycle
             || latest.health != self.health
@@ -6820,6 +7694,16 @@ impl ManualHostDriver for HostCore {
             events_published,
             blocker: self.current_blocker(),
         })
+    }
+}
+
+impl ManualHostDriver for HostCore {
+    fn session_id(&self) -> HostSessionId {
+        self.session_id
+    }
+
+    fn drive(&mut self, now: ManualInstant) -> Result<DriveReceipt, HostAccessError> {
+        self.drive_with_automatic_step_limit(now, self.options.max_automatic_steps_per_drive)
     }
 }
 
@@ -6924,6 +7808,68 @@ fn validate_options(options: HostCoreOptions) -> Result<(), HostCoreBuildError> 
     Ok(())
 }
 
+fn published_auto_pause_reason(
+    rule: Option<AutoPauseRule>,
+    playback: PlaybackSnapshot,
+    tick: u64,
+    summary: Option<&TickSummary>,
+) -> Option<String> {
+    let rule = rule?;
+    let summary = summary?;
+    if !playback.paused || summary.tick.0 != tick || !rule.matches(summary) {
+        return None;
+    }
+    Some(match rule {
+        AutoPauseRule::SpikeHit => format!("Tick {tick}: {} spike hits", summary.spike_hits),
+        AutoPauseRule::MaxAge(limit) => {
+            format!(
+                "Tick {tick}: maximum age {} reached {limit}",
+                summary.max_age
+            )
+        }
+        AutoPauseRule::LowPopulation(limit) => {
+            format!(
+                "Tick {tick}: population {} at or below {limit}",
+                summary.agent_count
+            )
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum AutoPauseRule {
+    SpikeHit,
+    MaxAge(u32),
+    LowPopulation(u32),
+}
+
+impl AutoPauseRule {
+    fn triggered(
+        policy: &scriptbots_core::ControlSettings,
+        summary: &TickSummary,
+        previous_summary: Option<&TickSummary>,
+    ) -> Option<Self> {
+        [
+            policy.auto_pause_on_spike_hit.then_some(Self::SpikeHit),
+            policy.auto_pause_age_above.map(Self::MaxAge),
+            policy.auto_pause_population_below.map(Self::LowPopulation),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|rule| {
+            rule.matches(summary) && previous_summary.is_none_or(|prior| !rule.matches(prior))
+        })
+    }
+
+    fn matches(self, summary: &TickSummary) -> bool {
+        match self {
+            Self::SpikeHit => summary.spike_hits > 0,
+            Self::MaxAge(limit) => summary.max_age >= limit,
+            Self::LowPopulation(limit) => summary.agent_count <= limit as usize,
+        }
+    }
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -6953,6 +7899,259 @@ fn completed_fault_record(fault: &CompletedStepFault) -> ScientificBoundaryFault
 fn protocol_violation(message: impl Into<String>) -> HostAccessError {
     HostAccessError::ProtocolViolation {
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fault_retry_fixture {
+    use super::*;
+    use scriptbots_core::{BrainSpawnError, ScriptBotsConfig};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Outcome {
+        Durable,
+        Failed,
+        Closed,
+    }
+
+    #[derive(Default)]
+    pub struct State {
+        attempts: Vec<(u64, Arc<JournalBatch>)>,
+        receipts: VecDeque<JournalReceipt>,
+        polls: usize,
+        sink_calls: Arc<Mutex<usize>>,
+    }
+
+    struct Sink {
+        authority: PersistenceCommitAuthority,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl scriptbots_core::WorldPersistence for Sink {
+        fn on_tick(
+            &mut self,
+            _: &PersistenceBatch,
+        ) -> Result<(), scriptbots_core::PersistenceAdmissionError> {
+            *self.calls.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        fn commit_authority(&self) -> Option<PersistenceCommitAuthority> {
+            Some(self.authority.clone())
+        }
+    }
+
+    struct Journal {
+        state: Rc<RefCell<State>>,
+        authority: PersistenceCommitAuthority,
+        now: Box<dyn Fn() -> u64>,
+        full_remaining: usize,
+        outcome: Outcome,
+    }
+
+    impl JournalPort for Journal {
+        fn try_admit(&mut self, batch: &Arc<JournalBatch>) -> JournalAdmission {
+            let mut state = self.state.borrow_mut();
+            state.attempts.push(((self.now)(), Arc::clone(batch)));
+            let fault = batch
+                .scientific()
+                .is_some_and(|science| science.fault().is_some());
+            if fault && self.full_remaining > 0 {
+                self.full_remaining -= 1;
+                return JournalAdmission::Full {
+                    batch_id: batch.id(),
+                    capacity: 1,
+                };
+            }
+            if fault && self.outcome == Outcome::Closed {
+                return JournalAdmission::Closed {
+                    batch_id: batch.id(),
+                };
+            }
+            if fault {
+                // A weaker receipt must not let a durable owner exit before its real result.
+                state.receipts.push_back(JournalReceipt::new(
+                    batch.id(),
+                    JournalReceiptState::CommittedVolatile,
+                ));
+            }
+            let terminal = if fault && self.outcome == Outcome::Failed {
+                JournalReceiptState::Failed(JournalFailure {
+                    code: "fault_retry_storage_failure".to_owned(),
+                    message: "the completed fault could not commit".to_owned(),
+                })
+            } else {
+                JournalReceiptState::Durable
+            };
+            state
+                .receipts
+                .push_back(JournalReceipt::new(batch.id(), terminal));
+            JournalAdmission::Accepted {
+                batch_id: batch.id(),
+            }
+        }
+
+        fn poll_receipts(&mut self, limit: usize) -> Vec<JournalReceipt> {
+            let mut state = self.state.borrow_mut();
+            state.polls += 1;
+            assert!(
+                state.polls < 256,
+                "driver failed to finish the bounded journal script"
+            );
+            // Separate weak and terminal acknowledgements across actual owner boundaries.
+            let count = limit.min(1).min(state.receipts.len());
+            state.receipts.drain(..count).collect()
+        }
+
+        fn command_authority_mode(&self) -> CommandAuthorityMode {
+            CommandAuthorityMode::ProcessLocal
+        }
+
+        fn persistence_commit_authority(&self) -> Option<PersistenceCommitAuthority> {
+            Some(self.authority.clone())
+        }
+    }
+
+    pub fn host(
+        interval: u32,
+        outcome: Outcome,
+        now: Box<dyn Fn() -> u64>,
+    ) -> (HostCore, Rc<RefCell<State>>) {
+        let mut world = WorldState::new(ScriptBotsConfig {
+            world_width: 200,
+            world_height: 200,
+            food_cell_size: 20,
+            rng_seed: Some(0x5eed_cafe),
+            persistence_interval: interval,
+            population_minimum: 1,
+            population_spawn_interval: 0,
+            closed: false,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        world
+            .brain_registry_mut()
+            .unwrap()
+            .register("test.driver-fault", |_rng| {
+                Err(BrainSpawnError::new(
+                    "test.driver-fault",
+                    std::io::Error::other("deliberate completed population failure"),
+                ))
+            });
+        let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
+        let state = Rc::new(RefCell::new(State::default()));
+        let persistence = world
+            .bind_persistence(Box::new(Sink {
+                authority: authority.clone(),
+                calls: Arc::clone(&state.borrow().sink_calls),
+            }))
+            .unwrap();
+        let core = HostCore::with_journal_and_persistence(
+            HostSessionId::new(0x517e),
+            world,
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    ..PlaybackSnapshot::default()
+                },
+                ..HostCoreOptions::default()
+            },
+            Box::new(Journal {
+                state: Rc::clone(&state),
+                authority,
+                now,
+                full_remaining: 2,
+                outcome,
+            }),
+            persistence,
+        )
+        .unwrap();
+        (core, state)
+    }
+
+    pub fn assert_finished(
+        core: &HostCore,
+        state: &State,
+        interval: u32,
+        outcome: Outcome,
+        maintenance: u64,
+    ) {
+        let attempts = state
+            .attempts
+            .iter()
+            .filter(|(_, batch)| batch.scientific().is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            attempts.len(),
+            3,
+            "Full must retry through the actual driver"
+        );
+        for pair in attempts.windows(2) {
+            assert!(Arc::ptr_eq(&pair[0].1, &pair[1].1));
+            assert!(
+                pair[1].0 - pair[0].0 >= maintenance,
+                "retry ran before maintenance"
+            );
+        }
+        let batch = &attempts[0].1;
+        assert!(batch.scientific().unwrap().fault().is_some());
+        assert_eq!(batch.persistence().is_some(), interval != 0);
+        assert_eq!(
+            core.world_tick(),
+            Tick(1),
+            "fault must prevent later science"
+        );
+        assert_eq!(*state.sink_calls.lock().unwrap(), 0);
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+        assert_eq!(
+            core.persistence.last_admitted_tick(),
+            (interval != 0 && outcome == Outcome::Durable).then_some(Tick(1))
+        );
+        if outcome == Outcome::Durable {
+            assert!(matches!(
+                core.health(),
+                HostHealth::Faulted(HostFault::Scientific { code, .. }) if code == "brain_spawn"
+            ));
+            assert!(!core.persistence.has_pending_batch());
+            let mut port = core.local_port();
+            for id in 1..=3 {
+                let status = port.command_status(CommandId::new(id)).unwrap().unwrap();
+                assert_eq!(status.journal(), &JournalState::Durable);
+                if id == 2 {
+                    assert!(matches!(
+                        status.application(),
+                        ApplicationState::Failed(failure) if failure.code == "science_blocked"
+                    ));
+                } else {
+                    assert!(matches!(
+                        status.application(),
+                        ApplicationState::Applied(applied) if applied.tick == Tick(1)
+                    ));
+                }
+            }
+        } else {
+            let expected = if outcome == Outcome::Closed {
+                "journal_closed"
+            } else {
+                "fault_retry_storage_failure"
+            };
+            assert!(matches!(
+                core.health(),
+                HostHealth::Faulted(HostFault::Journal { failure, .. }) if failure.code == expected
+            ));
+            assert_eq!(core.persistence.has_pending_batch(), interval != 0);
+            if interval != 0 {
+                assert!(std::ptr::eq(
+                    core.persistence.pending_batch().unwrap(),
+                    batch.persistence().unwrap().as_ref()
+                ));
+            }
+            if outcome == Outcome::Closed {
+                assert!(Arc::ptr_eq(batch, &core.pending_journal_batch().unwrap()));
+                assert!(!core.journal_full_retry_needed());
+            }
+        }
     }
 }
 
@@ -7661,12 +8860,9 @@ mod tests {
         let mut configured = options(true);
         configured.archived_command_capacity = 2;
         let mut owner = HostCore::new(HostSessionId::new(0xa6e7), world(0), configured).unwrap();
-        assert!(
-            owner
-                .scientific_digest_cut()
-                .unwrap()
-                .scientific_commands
-                .is_empty()
+        assert_eq!(
+            owner.scientific_digest_cut().unwrap().scientific_commands,
+            [] as [AppliedScientificCommand; 0]
         );
         for (id, tendency) in [(1_u128, 0.25), (2, 0.5), (3, 0.75)] {
             settle_continuation_command(
@@ -7771,12 +8967,9 @@ mod tests {
                 .application(),
             ApplicationState::Failed(_)
         ));
-        assert!(
-            owner
-                .scientific_digest_cut()
-                .unwrap()
-                .scientific_commands
-                .is_empty()
+        assert_eq!(
+            owner.scientific_digest_cut().unwrap().scientific_commands,
+            [] as [AppliedScientificCommand; 0]
         );
         let before_noop = owner.scientific_digest_v1().unwrap();
         settle_continuation_command(
@@ -7987,6 +9180,413 @@ mod tests {
         );
     }
 
+    fn restore_scientific_history_owner(owner: HostCore) -> HostCore {
+        let captured = owner.capture_host_checkpoint_v1().unwrap();
+        let bytes = captured.encode().unwrap();
+        let decoded = HostCheckpointV1::decode(&bytes).unwrap();
+        assert_eq!(decoded.encode().unwrap(), bytes);
+        assert_eq!(
+            decoded.state.scientific_commands,
+            captured.state.scientific_commands
+        );
+        let world = decoded
+            .restore_world(scriptbots_core::BrainRegistry::new())
+            .unwrap();
+        let persistence = world.bind_persistence(Box::new(NullPersistence)).unwrap();
+        HostCore::restore_host_checkpoint_v1(
+            &decoded,
+            world,
+            persistence,
+            owner.journal,
+            None,
+            ManualInstant::from_nanos(1_000),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real owner journey compares retained inputs and eviction with uninterrupted science"
+    )]
+    fn full_host_checkpoint_retains_scientific_inputs_and_continues_bounded_eviction() {
+        use scriptbots_core::{Intervention, InterventionCommand, InterventionSurface, Region};
+        let mut configured = options(true);
+        configured.archived_command_capacity = 4;
+        let make_owner = || {
+            let mut world = WorldState::new(ScriptBotsConfig {
+                persistence_interval: 0,
+                ..continuation_world().config().clone()
+            })
+            .unwrap();
+            for _ in 0..3 {
+                world.try_spawn_agent(AgentData::default()).unwrap();
+            }
+            world.set_resource_ledger_enabled(true);
+            HostCore::new(HostSessionId::new(0xa6ea), world, configured).unwrap()
+        };
+        let mut original = make_owner();
+        let mut oracle = make_owner();
+        // Crossover parents need committed origins from an earlier tick. Recording stays
+        // disabled from construction so later control births do not target a sealed tick.
+        for owner in [&mut original, &mut oracle] {
+            settle_continuation_command(
+                owner,
+                CommandEnvelope::new(CommandId::new(90), HostCommand::Step),
+                0,
+            );
+        }
+        let first_parent = original.latest_snapshot().world.agents[0].uid;
+        let second_parent = original.latest_snapshot().world.agents[1].uid;
+        let commands = [
+            HostCommand::SpawnAgent {
+                herbivore_tendency: 0.25,
+            },
+            HostCommand::SpawnCrossover {
+                parent_a: first_parent,
+                parent_b: second_parent,
+            },
+            HostCommand::AdjustAgentMutationRates {
+                agent_uid: first_parent,
+                delta_primary: 0.125,
+                delta_secondary: 0.25,
+            },
+            HostCommand::Intervention(Box::new(InterventionCommand::new(
+                Intervention::Embargo {
+                    region: Region::All,
+                    ticks: 3,
+                },
+                InterventionSurface::Script,
+                "x".repeat(MAX_SCIENTIFIC_COMMAND_HISTORY_BYTES / 2 + 7),
+            ))),
+            HostCommand::Step,
+        ];
+        for (index, command) in commands.into_iter().enumerate() {
+            let sequence = u64::try_from(index + 1).unwrap();
+            let envelope = CommandEnvelope::new(CommandId::new(u128::from(sequence)), command);
+            settle_continuation_command(&mut original, envelope.clone(), sequence);
+            settle_continuation_command(&mut oracle, envelope, sequence);
+        }
+        let before = original.scientific_digest_cut().unwrap();
+        assert_eq!(before.scientific_commands.len(), 4);
+        let mut restored = restore_scientific_history_owner(original);
+        let after = restored.scientific_digest_cut().unwrap();
+        assert_eq!(
+            after.digest, before.digest,
+            "restore does not reapply any scientific input"
+        );
+        assert_eq!(after.scientific_commands, before.scientific_commands);
+        assert_eq!(
+            restored.scientific_command_bytes,
+            oracle.scientific_command_bytes
+        );
+        for (sequence, command) in [
+            (
+                6_u64,
+                HostCommand::SpawnAgent {
+                    herbivore_tendency: 0.75,
+                },
+            ),
+            (7, HostCommand::Step),
+        ] {
+            let envelope = CommandEnvelope::new(CommandId::new(u128::from(sequence)), command);
+            settle_continuation_command(&mut restored, envelope.clone(), 1_000 + sequence);
+            settle_continuation_command(&mut oracle, envelope, sequence);
+        }
+        assert_continued_owner_outputs(&restored, &oracle);
+        let continued = restored.scientific_digest_cut().unwrap();
+        assert_eq!(continued.scientific_commands.len(), 4);
+        assert_eq!(
+            continued.scientific_commands[0].command_id,
+            CommandId::new(2)
+        );
+        assert_eq!(
+            continued.scientific_commands,
+            oracle.scientific_digest_cut().unwrap().scientific_commands
+        );
+        assert_eq!(
+            restored.scientific_command_bytes,
+            restored
+                .scientific_commands
+                .iter()
+                .map(AppliedScientificCommand::retained_bytes)
+                .sum::<usize>()
+        );
+        assert_eq!(
+            restored
+                .capture_host_checkpoint_v1()
+                .unwrap()
+                .encode()
+                .unwrap(),
+            oracle
+                .capture_host_checkpoint_v1()
+                .unwrap()
+                .encode()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn full_host_checkpoint_retains_scientific_occurrences_across_flush_and_id_reuse() {
+        let mut configured = options(true);
+        configured.archived_command_capacity = 2;
+        let mut original =
+            HostCore::new(HostSessionId::new(0xa6eb), continuation_world(), configured).unwrap();
+        settle_continuation_command(
+            &mut original,
+            CommandEnvelope::new(
+                CommandId::new(1),
+                HostCommand::SpawnAgent {
+                    herbivore_tendency: 0.5,
+                },
+            ),
+            1,
+        );
+        settle_continuation_command(
+            &mut original,
+            CommandEnvelope::new(CommandId::new(2), HostCommand::FlushPersistence),
+            2,
+        );
+        assert_eq!(
+            original.scientific_commands[0].boundary(),
+            original.applied_boundary()
+        );
+        let mut restored = restore_scientific_history_owner(original);
+        for sequence in 3_u64..=5 {
+            settle_continuation_command(
+                &mut restored,
+                CommandEnvelope::new(CommandId::new(u128::from(sequence)), HostCommand::Pause),
+                1_000 + sequence,
+            );
+        }
+        assert!(
+            !restored
+                .shared
+                .borrow()
+                .archived_idempotency
+                .contains_key(&CommandId::new(1))
+        );
+        settle_continuation_command(
+            &mut restored,
+            CommandEnvelope::new(
+                CommandId::new(1),
+                HostCommand::AdjustAgentMutationRates {
+                    agent_uid: AgentUid(u64::MAX),
+                    delta_primary: 0.1,
+                    delta_secondary: 0.2,
+                },
+            ),
+            1_006,
+        );
+        let before = restored.scientific_digest_cut().unwrap();
+        assert_eq!(before.scientific_commands.len(), 2);
+        assert!(
+            before
+                .scientific_commands
+                .iter()
+                .all(|entry| entry.command_id == CommandId::new(1))
+        );
+        assert!(
+            before.scientific_commands[0].admission_sequence
+                < before.scientific_commands[1].admission_sequence
+        );
+        let continued = restore_scientific_history_owner(restored);
+        assert_eq!(
+            continued
+                .scientific_digest_cut()
+                .unwrap()
+                .scientific_commands,
+            before.scientific_commands
+        );
+    }
+
+    #[test]
+    fn full_host_checkpoint_preserves_omitted_scientific_input_gaps() {
+        use scriptbots_core::{Intervention, InterventionCommand, InterventionSurface};
+        let mut owner = HostCore::new(
+            HostSessionId::new(0xa6ec),
+            continuation_world(),
+            options(true),
+        )
+        .unwrap();
+        let commands = [
+            HostCommand::AdjustAgentMutationRates {
+                agent_uid: AgentUid(u64::MAX),
+                delta_primary: 0.1,
+                delta_secondary: 0.2,
+            },
+            HostCommand::Intervention(Box::new(InterventionCommand::new(
+                Intervention::SetClosedWorld { closed: true },
+                InterventionSurface::Script,
+                "x".repeat(MAX_SCIENTIFIC_COMMAND_HISTORY_BYTES + 1),
+            ))),
+            HostCommand::Step,
+        ];
+        for (index, command) in commands.into_iter().enumerate() {
+            let sequence = u64::try_from(index + 1).unwrap();
+            settle_continuation_command(
+                &mut owner,
+                CommandEnvelope::new(CommandId::new(u128::from(sequence)), command),
+                sequence,
+            );
+        }
+        let before = owner.scientific_digest_cut().unwrap();
+        assert_eq!(before.scientific_revision.get() - before.digest.tick.0, 2);
+        assert_eq!(before.scientific_commands.len(), 1);
+        let restored = restore_scientific_history_owner(owner);
+        let after = restored.scientific_digest_cut().unwrap();
+        assert_eq!(after.scientific_commands, before.scientific_commands);
+        assert_eq!(after.scientific_revision, before.scientific_revision);
+        assert_eq!(after.digest, before.digest);
+        assert_eq!(
+            after.scientific_commands[0]
+                .boundary()
+                .revisions
+                .scientific
+                .get(),
+            1
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one valid owner fixture isolates each rehashed scientific-history contract violation"
+    )]
+    fn full_host_checkpoint_refuses_rehashed_scientific_history_corruption() {
+        use scriptbots_core::{Intervention, InterventionCommand, InterventionSurface};
+        let mut configured = options(true);
+        configured.archived_command_capacity = 8;
+        let mut owner =
+            HostCore::new(HostSessionId::new(0xa6ed), continuation_world(), configured).unwrap();
+        for sequence in 1_u64..=6 {
+            let command = if sequence % 2 == 0 {
+                HostCommand::Step
+            } else {
+                HostCommand::AdjustAgentMutationRates {
+                    agent_uid: AgentUid(u64::MAX),
+                    delta_primary: 0.1,
+                    delta_secondary: 0.2,
+                }
+            };
+            settle_continuation_command(
+                &mut owner,
+                CommandEnvelope::new(CommandId::new(u128::from(sequence)), command),
+                sequence,
+            );
+        }
+        let checkpoint = owner.capture_host_checkpoint_v1().unwrap();
+        let encoded = checkpoint.encode().unwrap();
+        for mutation in 0..13 {
+            let mut changed = checkpoint.clone();
+            let history = &mut changed.state.scientific_commands;
+            let expected = match mutation {
+                0 => {
+                    history.resize(configured.archived_command_capacity + 1, history[0].clone());
+                    "scientific_commands.capacity"
+                }
+                1 => {
+                    history[0].command =
+                        ControlCommand::Intervention(Box::new(InterventionCommand::new(
+                            Intervention::SetClosedWorld { closed: true },
+                            InterventionSurface::Script,
+                            "x".repeat(MAX_SCIENTIFIC_COMMAND_HISTORY_BYTES + 1),
+                        )));
+                    "scientific_commands.bytes"
+                }
+                2 => {
+                    history[0].command = ControlCommand::Pause;
+                    "scientific_commands.command"
+                }
+                3 => {
+                    history[0].command = ControlCommand::SpawnCrossover {
+                        parent_a: AgentUid(1),
+                        parent_b: AgentUid(1),
+                    };
+                    "scientific_commands.command"
+                }
+                4 => {
+                    history[0].boundary.tick = Tick(4);
+                    "scientific_commands.boundary"
+                }
+                5 => {
+                    history[0].boundary.revisions.scientific = ScientificRevision::new(0);
+                    "scientific_commands.boundary"
+                }
+                6 => {
+                    history[2].boundary.tick = Tick(1);
+                    "scientific_commands.boundary"
+                }
+                7 => {
+                    history[0].admission_sequence = AdmissionSequence::new(0);
+                    "scientific_commands.boundary"
+                }
+                8 => {
+                    history[0].admission_sequence = changed.state.next_admission;
+                    "scientific_commands.boundary"
+                }
+                9 => {
+                    history.swap(0, 1);
+                    "scientific_commands.order"
+                }
+                10 => {
+                    history[2].boundary.tick = Tick(3);
+                    "scientific_commands.order"
+                }
+                11 => {
+                    history[0].command_id = CommandId::new(999);
+                    "scientific_commands.identity"
+                }
+                _ => {
+                    history[0].boundary.revisions.control = ControlRevision::new(2);
+                    "scientific_commands.identity"
+                }
+            };
+            let mut wire: HostCheckpointWireV1 = postcard::from_bytes(&encoded).unwrap();
+            wire.payload = serde_json::to_vec(&changed.state).unwrap();
+            wire.payload_blake3 = *blake3::hash(&wire.payload).as_bytes();
+            assert!(
+                matches!(HostCheckpointV1::decode(&postcard::to_allocvec(&wire).unwrap()), Err(HostCheckpointError::Contract { path, .. }) if path == expected),
+                "mutation {mutation} must fail its semantic contract after rehashing"
+            );
+        }
+        let mut nonfinite = checkpoint;
+        nonfinite.state.scientific_commands[0].command = ControlCommand::SpawnAgent {
+            herbivore_tendency: f32::NAN,
+        };
+        assert!(matches!(
+            nonfinite.encode(),
+            Err(HostCheckpointError::Contract {
+                path: "scientific_commands.command",
+                ..
+            })
+        ));
+        for missing in [true, false] {
+            let mut wire: HostCheckpointWireV1 = postcard::from_bytes(&encoded).unwrap();
+            let mut payload: serde_json::Value = serde_json::from_slice(&wire.payload).unwrap();
+            if missing {
+                assert!(
+                    payload
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("scientific_commands")
+                        .is_some()
+                );
+            } else {
+                payload["scientific_commands"][0]["unrecognized"] = serde_json::json!(true);
+            }
+            wire.payload = serde_json::to_vec(&payload).unwrap();
+            wire.payload_blake3 = *blake3::hash(&wire.payload).as_bytes();
+            assert!(matches!(
+                HostCheckpointV1::decode(&postcard::to_allocvec(&wire).unwrap()),
+                Err(HostCheckpointError::Contract {
+                    path: "payload.decode",
+                    ..
+                })
+            ));
+        }
+    }
+
     #[test]
     fn scientific_digest_cut_does_not_flush_deferred_persistence_output() {
         let mut deferred =
@@ -8053,10 +9653,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "interdependent checkpoint-continuation test"
-    )]
     fn full_host_checkpoint_continues_nonempty_owner_schedule_counters_and_exact_retries() {
         let declared = [
             scheduled(1, 1, serde_json::json!({"food_max": 0.61})),
@@ -8912,6 +10508,7 @@ mod tests {
             volatile_event_history_capacity: 512,
             capture_agent_visuals: false,
             trace_history_capacity: 0,
+            stop_at_tick: None,
         }
     }
 
@@ -9156,7 +10753,10 @@ mod tests {
             record.tick == Tick(1) && record.cause == scriptbots_core::DeathCause::MapIncompatible
         }));
         assert_eq!(boundary.summary.deaths, 0);
-        assert!(page.events[2].event.boundary.deaths.is_empty());
+        assert_eq!(
+            page.events[2].event.boundary.deaths,
+            [] as [scriptbots_core::DeathRecord; 0]
+        );
         assert_lifecycle_timestamp_refusals(&checkpoint, &page, false);
     }
 
@@ -9188,6 +10788,348 @@ mod tests {
             // ubs:ignore[rust.ownership.panic-macro] — test helper requires real application.
             application => panic!("expected applied status, got {application:?}"),
         }
+    }
+
+    struct FailingSenseProvider {
+        malformed: bool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl scriptbots_core::sense_fixed::SenseProvider for FailingSenseProvider {
+        fn compute_accumulators(
+            &mut self,
+            _world: &WorldState,
+            _handles: &[scriptbots_core::AgentId],
+        ) -> Result<
+            Vec<scriptbots_core::sense_fixed::SenseAccum>,
+            scriptbots_core::sense_fixed::SenseProviderError,
+        > {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.malformed {
+                Ok(Vec::new())
+            } else {
+                Err(scriptbots_core::sense_fixed::SenseProviderError::Execution(
+                    "injected sensing failure".to_owned(),
+                ))
+            }
+        }
+    }
+
+    fn sensing_failure_world() -> WorldState {
+        let mut world = WorldState::new(ScriptBotsConfig {
+            world_width: 40,
+            world_height: 40,
+            food_cell_size: 10,
+            rng_seed: Some(0x5e45_ef01),
+            persistence_interval: 0,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            reproduction_energy_threshold: f32::MAX,
+            metabolism_drain: 0.0,
+            movement_drain: 0.0,
+            temperature_discomfort_rate: 0.0,
+            aging_health_decay_rate: 0.0,
+            aging_energy_penalty_rate: 0.0,
+            closed: false,
+            ..ScriptBotsConfig::default()
+        })
+        .expect("bounded sensing fixture");
+        world
+            .try_spawn_agent(AgentData::default())
+            .expect("real founder");
+        world
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real owner journey verifies incomplete sensing, retained publication and ordered failed-shutdown evidence"
+    )]
+    fn sensing_fault_preserves_completed_publication_and_original_shutdown_diagnosis() {
+        for explicit_step in [false, true] {
+            for malformed in [false, true] {
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let mut configured = options(explicit_step);
+                configured.capture_agent_visuals = true;
+                configured.trace_history_capacity = 2;
+                configured.snapshot_interval_ticks = 4;
+                let mut core = HostCore::new(
+                    HostSessionId::new(0x5e45),
+                    sensing_failure_world(),
+                    configured,
+                )
+                .expect("actual owner");
+                let mut port = core.local_port();
+                core.drive(ManualInstant::from_nanos(0)).unwrap();
+                if explicit_step {
+                    submit(&mut port, 1, HostCommand::Step);
+                }
+                assert_eq!(
+                    core.drive(ManualInstant::from_nanos(10))
+                        .unwrap()
+                        .scientific_steps,
+                    1
+                );
+                core.drive(ManualInstant::from_nanos(10)).unwrap();
+                let previous = core.latest_snapshot();
+                let completed_tick = core.world_tick();
+                let completed_revision = core.revisions.scientific;
+                let events_before = core.events.published_total();
+                let traces_before = core.step_traces.clone();
+                assert_eq!(traces_before.len(), 1);
+                if !explicit_step {
+                    assert!(
+                        previous.world.tick < completed_tick.0,
+                        "exercise a publication older than the last complete tick"
+                    );
+                }
+                core.world
+                    .enqueue_intervention(scriptbots_core::Intervention::SetClosedWorld {
+                        closed: true,
+                    })
+                    .unwrap();
+                core.world
+                    .set_sense_provider(Box::new(FailingSenseProvider {
+                        malformed,
+                        calls: Arc::clone(&calls),
+                    }));
+                if explicit_step {
+                    submit(&mut port, 2, HostCommand::Step);
+                }
+                let failed = core.drive(ManualInstant::from_nanos(20)).unwrap();
+                assert_eq!(failed.scientific_steps, 0);
+                assert_eq!(failed.events_published, 0);
+                assert_eq!(core.world_tick(), completed_tick);
+                assert_eq!(core.revisions.scientific, completed_revision);
+                assert_eq!(core.events.published_total(), events_before);
+                assert_eq!(core.step_traces, traces_before);
+                assert!(
+                    core.world.is_closed(),
+                    "the attempted transition really mutated state"
+                );
+                assert!(!previous.config.closed);
+                assert!(core.world.has_sense_provider());
+                if explicit_step {
+                    assert!(matches!(
+                        status(&mut port, 2).application(),
+                        ApplicationState::Failed(failure) if failure.code == "world_step"
+                    ));
+                }
+                let fault = core.health().clone();
+                assert!(matches!(
+                    &fault,
+                    HostHealth::Faulted(HostFault::Scientific { code, .. })
+                        if code == "world_step"
+                ));
+                let snapshot = core.latest_snapshot();
+                assert!(snapshot.revision > previous.revision);
+                assert_eq!(snapshot.world, previous.world);
+                assert_eq!(snapshot.revisions.scientific, previous.revisions.scientific);
+                assert_eq!(snapshot.revisions.config, previous.revisions.config);
+                assert_eq!(snapshot.completed_summary, previous.completed_summary);
+                assert_eq!(snapshot.health, fault);
+                assert!(snapshot.playback.paused);
+                assert!(Arc::ptr_eq(&snapshot.config, &previous.config));
+                assert!(Arc::ptr_eq(&snapshot.layers.food, &previous.layers.food));
+                assert!(Arc::ptr_eq(
+                    &snapshot.layers.terrain,
+                    &previous.layers.terrain
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.agent_visuals,
+                    &previous.agent_visuals
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.agent_selection,
+                    &previous.agent_selection
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.summary_history,
+                    &previous.summary_history
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.applied_interventions,
+                    &previous.applied_interventions
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.narrative_events,
+                    &previous.narrative_events
+                ));
+                assert!(Arc::ptr_eq(
+                    &snapshot.visual_events,
+                    &previous.visual_events
+                ));
+                assert_eq!(
+                    snapshot.build.newly_allocated_capacity_bytes,
+                    snapshot.world.agents.capacity() * size_of::<DynamicAgentSnapshot>()
+                );
+                assert_eq!(snapshot.build.bulk_allocations, 1);
+                assert!(core.capture_checkpoint_v1().is_err());
+                assert!(core.capture_host_checkpoint_v1().is_err());
+                assert!(core.scientific_digest_v1().is_err());
+                assert_eq!(
+                    core.drive(ManualInstant::from_nanos(21))
+                        .unwrap()
+                        .snapshots_published,
+                    0,
+                    "partial closure changes must not force repeated fault publications"
+                );
+                submit(
+                    &mut port,
+                    3,
+                    HostCommand::UpdateSelection(SelectionUpdate {
+                        mode: SelectionMode::Replace,
+                        agent_ids: vec![previous.world.agents[0].id],
+                        state: SelectionState::Selected,
+                    }),
+                );
+                core.drive(ManualInstant::from_nanos(22)).unwrap();
+                assert!(matches!(
+                    status(&mut port, 3).application(),
+                    ApplicationState::Failed(failure) if failure.code == "science_blocked"
+                ));
+                let shutdown = core.request_shutdown().unwrap();
+                core.drive(ManualInstant::from_nanos(23)).unwrap();
+                assert!(matches!(
+                    port.command_status(shutdown.command_id())
+                        .unwrap()
+                        .unwrap()
+                        .application(),
+                    ApplicationState::Failed(failure) if failure.code == "shutdown_finalization"
+                ));
+                assert_eq!(core.health(), &fault);
+                assert_eq!(core.latest_snapshot().health, fault);
+                assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopping);
+                assert_eq!(core.latest_snapshot().world, previous.world);
+                core.drive(ManualInstant::from_nanos(24)).unwrap();
+                assert!(matches!(
+                    port.command_status(shutdown.command_id())
+                        .unwrap()
+                        .unwrap()
+                        .journal(),
+                    JournalState::CommittedVolatile
+                ));
+                assert!(core.inflight_journal.is_empty());
+                assert!(!core.persistence.has_pending_batch());
+                assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+                assert_eq!(core.events.published_total(), events_before);
+                assert_eq!(core.step_traces, traces_before);
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn sensing_fault_refuses_live_inspections_at_the_previous_completed_tick() {
+        for malformed in [false, true] {
+            let mut core = HostCore::new(
+                HostSessionId::new(0x5e47),
+                sensing_failure_world(),
+                options(true),
+            )
+            .expect("actual inspector owner");
+            let mut port = core.local_port();
+            core.drive(ManualInstant::from_nanos(0)).unwrap();
+            submit(&mut port, 1, HostCommand::Step);
+            core.drive(ManualInstant::from_nanos(10)).unwrap();
+            core.drive(ManualInstant::from_nanos(10)).unwrap();
+            let completed = core.latest_snapshot();
+            let uid = completed.world.agents[0].uid;
+            let request = BrainProjectionRequest::focused(
+                ProjectionClientId::new(1),
+                ProjectionRequestRevision::new(1),
+                uid,
+            );
+            assert!(core.inspect_agent_basic(uid).unwrap().is_some());
+            assert!(core.inspect_agent(uid, 1).unwrap().is_some());
+            assert!(core.inspect_brains(&request).is_ok());
+            assert!(core.inspect_brain_activity(uid).is_ok());
+            assert!(core.inspect_genome_page(uid, 0, 0).is_ok());
+            assert_eq!(
+                core.debug_agents(AgentDebugQuery::default()).unwrap().len(),
+                1
+            );
+
+            core.world
+                .enqueue_intervention(scriptbots_core::Intervention::SetClosedWorld {
+                    closed: true,
+                })
+                .unwrap();
+            core.world
+                .set_sense_provider(Box::new(FailingSenseProvider {
+                    malformed,
+                    calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                }));
+            submit(&mut port, 2, HostCommand::Step);
+            core.drive(ManualInstant::from_nanos(20)).unwrap();
+            let fault = core.world.scientific_fault().cloned().unwrap();
+            assert_eq!(core.world_tick().0, completed.world.tick);
+            assert_eq!(core.revisions.scientific, completed.revisions.scientific);
+            assert!(core.with_world(WorldState::is_closed));
+            assert!(!completed.config.closed);
+
+            assert!(matches!(
+                core.inspect_agent_basic(uid),
+                Err(HostAccessError::ScientificState(error)) if error == fault
+            ));
+            assert!(matches!(
+                core.inspect_agent(uid, 1),
+                Err(HostAccessError::ScientificState(error)) if error == fault
+            ));
+            assert!(matches!(
+                core.inspect_agent_with_attribution(uid, Some(1), 0, false),
+                Err(HostAccessError::ScientificState(error)) if error == fault
+            ));
+            assert!(matches!(
+                core.inspect_brains(&request),
+                Err(BrainInspectionError::IncompleteScientificStep { detail })
+                    if detail == fault.to_string()
+            ));
+            assert!(matches!(
+                core.inspect_brain_activity(uid),
+                Err(HostAccessError::ScientificState(error)) if error == fault
+            ));
+            assert!(matches!(
+                core.inspect_genome_page(uid, 0, 0),
+                Err(HostAccessError::ScientificState(error)) if error == fault
+            ));
+            for query in [
+                AgentDebugQuery::default(),
+                AgentDebugQuery {
+                    ids: Some(Vec::new()),
+                    ..AgentDebugQuery::default()
+                },
+                AgentDebugQuery {
+                    limit: Some(0),
+                    ..AgentDebugQuery::default()
+                },
+                AgentDebugQuery {
+                    ids: Some(vec![u64::MAX]),
+                    ..AgentDebugQuery::default()
+                },
+            ] {
+                assert!(matches!(
+                    core.debug_agents(query),
+                    Err(HostAccessError::ScientificState(error)) if error == fault
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn host_construction_refuses_an_incomplete_sensing_transition() {
+        let mut world = sensing_failure_world();
+        world.set_sense_provider(Box::new(FailingSenseProvider {
+            malformed: false,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }));
+        assert!(world.step().is_err());
+        assert!(matches!(
+            HostCore::new(HostSessionId::new(0x5e46), world, options(true)),
+            Err(HostCoreBuildError::ScientificState(
+                ScientificStateError::SenseProvider { .. }
+            ))
+        ));
     }
 
     #[test]
@@ -12494,6 +14436,10 @@ mod tests {
                 .expect("catch up");
             assert_eq!(result.scientific_steps, if should_pause { 1 } else { 4 });
             assert_eq!(core.latest_snapshot().playback.paused, should_pause);
+            assert_eq!(
+                core.latest_snapshot().auto_pause_reason.as_deref(),
+                should_pause.then_some("Tick 1: population 0 at or below 0")
+            );
             if should_pause {
                 assert_eq!(
                     core.drive(ManualInstant::from_nanos(200))
@@ -12503,6 +14449,835 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn auto_pause_reason_waits_for_a_matching_stopped_publication() {
+        let mut config = world(0).config().clone();
+        config.control.auto_pause_population_below = Some(0);
+        let world = WorldState::new(config).unwrap();
+        let mut core = HostCore::new(HostSessionId::new(0xa071), world, options(false)).unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        let publication = core.latest_snapshot();
+        assert!(!publication.playback.paused);
+        assert_eq!(publication.world.tick, 0);
+        assert!(publication.auto_pause_reason.is_none());
+
+        let next_snapshot = core.next_snapshot;
+        core.next_snapshot = SnapshotRevision::new(u64::MAX);
+        assert!(matches!(
+            core.drive(ManualInstant::from_nanos(100)),
+            Err(HostAccessError::ProtocolViolation { message })
+                if message == "snapshot revision exhausted"
+        ));
+        assert_eq!(core.world_tick(), Tick(1));
+        assert_eq!(core.auto_pause, Some(AutoPauseRule::LowPopulation(0)));
+        assert!(Arc::ptr_eq(&publication, &core.latest_snapshot()));
+        assert!(core.latest_snapshot().auto_pause_reason.is_none());
+        assert!(
+            core.auto_pause_reason().is_none(),
+            "an unpublished stop must not be attached to the old running frame"
+        );
+
+        core.next_snapshot = next_snapshot;
+        assert_eq!(
+            core.drive(ManualInstant::from_nanos(100))
+                .unwrap()
+                .scientific_steps,
+            0
+        );
+        assert_eq!(core.latest_snapshot().world.tick, 1);
+        assert!(core.latest_snapshot().playback.paused);
+        assert_eq!(
+            core.auto_pause_reason().as_deref(),
+            Some("Tick 1: population 0 at or below 0")
+        );
+        assert_eq!(
+            core.latest_snapshot().auto_pause_reason,
+            core.auto_pause_reason()
+        );
+        assert!(
+            publication.auto_pause_reason.is_none(),
+            "the retained running publication cannot acquire a later trigger"
+        );
+    }
+
+    #[test]
+    fn explicit_step_clears_published_auto_pause_without_disabling_rules() {
+        let mut config = world(0).config().clone();
+        config.control.auto_pause_population_below = Some(0);
+        let mut core = HostCore::new(
+            HostSessionId::new(0xa072),
+            WorldState::new(config).unwrap(),
+            options(false),
+        )
+        .unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        core.drive(ManualInstant::from_nanos(100)).unwrap();
+        let trigger = core.latest_snapshot();
+        assert_eq!(
+            trigger.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 0 at or below 0")
+        );
+
+        settle_continuation_command(&mut core, envelope(1, HostCommand::Step), 100);
+        let stepped = core.latest_snapshot();
+        assert_eq!(stepped.world.tick, 2);
+        assert!(stepped.playback.paused);
+        assert!(stepped.auto_pause_reason.is_none());
+        assert!(core.auto_pause_reason().is_none());
+        assert_eq!(stepped.config.control.auto_pause_population_below, Some(0));
+        assert_eq!(
+            trigger.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 0 at or below 0"),
+            "a retained publication keeps its original diagnosis"
+        );
+        settle_continuation_command(&mut core, envelope(2, HostCommand::Pause), 100);
+        assert_eq!(core.latest_snapshot().world.tick, 2);
+        assert!(core.latest_snapshot().auto_pause_reason.is_none());
+    }
+
+    #[test]
+    fn real_spike_hit_publishes_its_completed_trigger_and_run_overrides_it() {
+        struct SpikeBrain;
+
+        impl BrainRunner for SpikeBrain {
+            fn kind(&self) -> &'static str {
+                "runtime.pause-rule-spike"
+            }
+
+            fn tick(&mut self, _inputs: &[f32; INPUT_SIZE]) -> [f32; OUTPUT_SIZE] {
+                let mut outputs = [0.0; OUTPUT_SIZE];
+                outputs[scriptbots_core::OutputChannel::SpikeTarget.index()] = 1.0;
+                outputs
+            }
+
+            fn state_digest(&self) -> Option<u64> {
+                Some(0xa076)
+            }
+        }
+
+        let mut config = sensing_failure_world().config().clone();
+        config.control.auto_pause_on_spike_hit = true;
+        config.spike_radius = 20.0;
+        config.spike_damage = 0.1;
+        config.spike_energy_cost = 0.0;
+        config.spike_min_length = 0.1;
+        config.spike_alignment_cosine = 0.1;
+        config.spike_speed_damage_bonus = 0.0;
+        config.spike_length_damage_bonus = 0.0;
+        let mut world = WorldState::new(config).unwrap();
+        let attacker = world
+            .try_spawn_agent_with(
+                AgentData {
+                    position: Position::new(10.0, 10.0),
+                    spike_length: 1.0,
+                    ..AgentData::default()
+                },
+                |runtime| {
+                    runtime.herbivore_tendency = 0.0;
+                    runtime.energy = 1.0;
+                },
+            )
+            .unwrap();
+        let victim = world
+            .try_spawn_agent_with(
+                AgentData {
+                    position: Position::new(15.0, 10.0),
+                    ..AgentData::default()
+                },
+                |runtime| {
+                    runtime.herbivore_tendency = 1.0;
+                    runtime.energy = 1.0;
+                },
+            )
+            .unwrap();
+        let registry = world.brain_registry_mut().unwrap();
+        let attacker_family =
+            registry.register_with_state_digest("runtime.pause-rule-spike", 0xa076, |_rng| {
+                Ok(Box::new(SpikeBrain))
+            });
+        let victim_family = registry.register_with_state_digest(
+            "runtime.projection",
+            PROJECTION_BRAIN_DIGEST,
+            |_rng| Ok(Box::new(ProjectionBrain)),
+        );
+        assert!(world.bind_agent_brain(attacker, attacker_family).unwrap());
+        assert!(world.bind_agent_brain(victim, victim_family).unwrap());
+        let mut core = HostCore::new(HostSessionId::new(0xa076), world, options(false)).unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        assert_eq!(
+            core.drive(ManualInstant::from_nanos(100))
+                .unwrap()
+                .scientific_steps,
+            1
+        );
+        let trigger = core.latest_snapshot();
+        assert_eq!(trigger.world.tick, 1);
+        assert_eq!(trigger.completed_summary.as_ref().unwrap().spike_hits, 1);
+        assert_eq!(
+            trigger.auto_pause_reason.as_deref(),
+            Some("Tick 1: 1 spike hits")
+        );
+        settle_continuation_command(&mut core, envelope(1, HostCommand::Resume), 100);
+        assert!(core.latest_snapshot().auto_pause_reason.is_none());
+        assert!(
+            core.drive(ManualInstant::from_nanos(200))
+                .unwrap()
+                .scientific_steps
+                > 1
+        );
+        assert_eq!(
+            core.latest_snapshot()
+                .completed_summary
+                .as_ref()
+                .unwrap()
+                .spike_hits,
+            1
+        );
+        assert!(core.latest_snapshot().auto_pause_reason.is_none());
+    }
+
+    #[test]
+    fn incomplete_step_fault_cannot_keep_an_old_auto_pause_diagnosis() {
+        let mut world = sensing_failure_world();
+        let mut config = world.config().clone();
+        config.control.auto_pause_population_below = Some(1);
+        world.apply_config_update(config).unwrap();
+        let mut core = HostCore::new(HostSessionId::new(0xa073), world, options(false)).unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        core.drive(ManualInstant::from_nanos(100)).unwrap();
+        let trigger = core.latest_snapshot();
+        assert_eq!(
+            trigger.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 1 at or below 1")
+        );
+        core.world
+            .set_sense_provider(Box::new(FailingSenseProvider {
+                malformed: false,
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }));
+        let mut port = core.local_port();
+        submit(&mut port, 1, HostCommand::Step);
+        core.drive(ManualInstant::from_nanos(100)).unwrap();
+        let faulted = core.latest_snapshot();
+        assert!(matches!(faulted.health, HostHealth::Faulted(_)));
+        assert_eq!(faulted.world, trigger.world);
+        assert!(faulted.playback.paused);
+        assert!(faulted.auto_pause_reason.is_none());
+        assert!(core.auto_pause_reason().is_none());
+        assert!(trigger.auto_pause_reason.is_some());
+    }
+
+    #[test]
+    fn host_checkpoint_preserves_published_auto_pause_and_run_override() {
+        let mut config = world(0).config().clone();
+        config.control.auto_pause_population_below = Some(0);
+        let mut original = HostCore::new(
+            HostSessionId::new(0xa074),
+            WorldState::new(config).unwrap(),
+            options(false),
+        )
+        .unwrap();
+        original.drive(ManualInstant::from_nanos(0)).unwrap();
+        original.drive(ManualInstant::from_nanos(100)).unwrap();
+        settle_continuation_command(
+            &mut original,
+            envelope(1, HostCommand::FlushPersistence),
+            100,
+        );
+        let triggered = original.latest_snapshot();
+        let paired = original.capture_volatile_host_checkpoint_v1().unwrap();
+        let encoded = paired.encode().unwrap();
+        let decoded = VolatileHostCheckpointV1::decode(&encoded).unwrap();
+        assert_eq!(decoded.encode().unwrap(), encoded);
+        assert_eq!(
+            decoded.host.state.snapshot.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 0 at or below 0")
+        );
+        let world = decoded
+            .host_checkpoint()
+            .restore_world(scriptbots_core::BrainRegistry::new())
+            .unwrap();
+        let persistence = world.bind_persistence(Box::new(NullPersistence)).unwrap();
+        let mut restored = HostCore::restore_volatile_host_checkpoint_v1(
+            &decoded,
+            world,
+            persistence,
+            None,
+            ManualInstant::from_nanos(1_000),
+        )
+        .unwrap();
+        assert_eq!(restored.latest_snapshot().as_ref(), triggered.as_ref());
+        assert_eq!(restored.auto_pause_reason(), triggered.auto_pause_reason);
+        settle_continuation_command(&mut restored, envelope(2, HostCommand::Resume), 1_000);
+        assert!(restored.latest_snapshot().auto_pause_reason.is_none());
+        assert!(!restored.latest_snapshot().playback.paused);
+        assert!(
+            restored
+                .drive(ManualInstant::from_nanos(1_100))
+                .unwrap()
+                .scientific_steps
+                > 1
+        );
+        assert!(restored.latest_snapshot().auto_pause_reason.is_none());
+        assert_eq!(
+            restored.latest_snapshot().config.control,
+            triggered.config.control
+        );
+        assert_eq!(
+            triggered.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 0 at or below 0")
+        );
+    }
+
+    #[test]
+    fn host_checkpoint_refuses_missing_or_forged_auto_pause_publications() {
+        let mut config = world(0).config().clone();
+        config.control.auto_pause_population_below = Some(0);
+        let mut core = HostCore::new(
+            HostSessionId::new(0xa075),
+            WorldState::new(config).unwrap(),
+            options(false),
+        )
+        .unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        core.drive(ManualInstant::from_nanos(100)).unwrap();
+        settle_continuation_command(&mut core, envelope(1, HostCommand::FlushPersistence), 100);
+        let checkpoint = core.capture_host_checkpoint_v1().unwrap();
+        let encoded = checkpoint.encode().unwrap();
+        for (reason, expected_path) in [
+            (None, "payload.decode"),
+            (Some(serde_json::Value::Null), "owner.auto_pause_reason"),
+            (
+                Some(serde_json::json!("Tick 2: population 0 at or below 0")),
+                "owner.auto_pause_reason",
+            ),
+            (Some(serde_json::json!("")), "payload.decode"),
+            (
+                Some(serde_json::json!(
+                    "x".repeat(crate::MAX_AUTO_PAUSE_REASON_BYTES + 1)
+                )),
+                "payload.decode",
+            ),
+        ] {
+            let mut wire: HostCheckpointWireV1 = postcard::from_bytes(&encoded).unwrap();
+            let mut payload: serde_json::Value = serde_json::from_slice(&wire.payload).unwrap();
+            let snapshot = payload["snapshot"].as_object_mut().unwrap();
+            if let Some(reason) = reason {
+                snapshot.insert("auto_pause_reason".to_owned(), reason);
+            } else {
+                snapshot.remove("auto_pause_reason");
+            }
+            wire.payload = serde_json::to_vec(&payload).unwrap();
+            wire.payload_blake3 = *blake3::hash(&wire.payload).as_bytes();
+            assert!(
+                matches!(
+                    HostCheckpointV1::decode(&postcard::to_allocvec(&wire).unwrap()),
+                    Err(HostCheckpointError::Contract { path, .. }) if path == expected_path
+                ),
+                "recomputed checksums cannot authorize an absent or invented trigger"
+            );
+        }
+        let mut without_latch = checkpoint;
+        without_latch.state.auto_pause = None;
+        assert!(matches!(
+            without_latch.encode(),
+            Err(HostCheckpointError::Contract {
+                path: "owner.auto_pause_reason",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn pause_reason_uses_completed_counts_and_inclusive_limits() {
+        let (mut core, _) = host(false);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        core.drive(ManualInstant::from_nanos(100)).unwrap();
+        let mut summary = core.latest_completed_summary.unwrap();
+        summary.max_age = 9;
+        summary.agent_count = 3;
+        summary.spike_hits = 0;
+        let policy = scriptbots_core::ControlSettings {
+            auto_pause_on_spike_hit: true,
+            auto_pause_age_above: Some(10),
+            auto_pause_population_below: Some(2),
+        };
+        assert_eq!(AutoPauseRule::triggered(&policy, &summary, None), None);
+        summary.agent_count = 2;
+        assert_eq!(
+            AutoPauseRule::triggered(&policy, &summary, None),
+            Some(AutoPauseRule::LowPopulation(2))
+        );
+        summary.max_age = 10;
+        assert_eq!(
+            AutoPauseRule::triggered(&policy, &summary, None),
+            Some(AutoPauseRule::MaxAge(10))
+        );
+        summary.spike_hits = 1;
+        assert_eq!(
+            AutoPauseRule::triggered(&policy, &summary, None),
+            Some(AutoPauseRule::SpikeHit)
+        );
+
+        let mut previous = summary.clone();
+        assert_eq!(
+            AutoPauseRule::triggered(&policy, &summary, Some(&previous)),
+            None
+        );
+        previous.agent_count = 3;
+        assert_eq!(
+            AutoPauseRule::triggered(&policy, &summary, Some(&previous)),
+            Some(AutoPauseRule::LowPopulation(2))
+        );
+        previous.spike_hits = 0;
+        assert_eq!(
+            AutoPauseRule::triggered(&policy, &summary, Some(&previous)),
+            Some(AutoPauseRule::SpikeHit)
+        );
+    }
+
+    #[test]
+    fn new_pause_rule_interrupts_an_acknowledged_population_condition() {
+        let mut world = WorldState::new(ScriptBotsConfig {
+            world_width: 200,
+            world_height: 200,
+            food_cell_size: 20,
+            rng_seed: Some(0x5eed_cafe),
+            persistence_interval: 0,
+            closed: true,
+            population_spawn_interval: 0,
+            reproduction_energy_threshold: f32::MAX,
+            aging_tick_interval: 1,
+            metabolism_drain: 0.0,
+            movement_drain: 0.0,
+            control: scriptbots_core::ControlSettings {
+                auto_pause_on_spike_hit: true,
+                auto_pause_age_above: Some(3),
+                auto_pause_population_below: Some(1),
+            },
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        world.try_spawn_agent(AgentData::default()).unwrap();
+        let mut core = HostCore::new(HostSessionId::new(0xa070), world, options(false)).unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        assert_eq!(
+            core.drive(ManualInstant::from_nanos(100))
+                .unwrap()
+                .scientific_steps,
+            1
+        );
+        assert_eq!(core.world_tick(), Tick(1));
+        assert_eq!(core.auto_pause, Some(AutoPauseRule::LowPopulation(1)));
+        let population_trigger = core.latest_snapshot();
+        assert_eq!(
+            population_trigger.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 1 at or below 1")
+        );
+
+        settle_continuation_command(&mut core, envelope(1, HostCommand::Resume), 100);
+        assert!(core.auto_pause_reason().is_none());
+        assert!(core.latest_snapshot().auto_pause_reason.is_none());
+        assert_eq!(
+            core.drive(ManualInstant::from_nanos(200))
+                .unwrap()
+                .scientific_steps,
+            2,
+            "catch-up must stop when the independent age rule first matches"
+        );
+        assert_eq!(core.world_tick(), Tick(3));
+        assert_eq!(core.auto_pause, Some(AutoPauseRule::MaxAge(3)));
+        assert_eq!(
+            core.auto_pause_reason().as_deref(),
+            Some("Tick 3: maximum age 3 reached 3")
+        );
+        assert_eq!(
+            core.latest_snapshot().auto_pause_reason,
+            core.auto_pause_reason()
+        );
+        assert_eq!(
+            population_trigger.auto_pause_reason.as_deref(),
+            Some("Tick 1: population 1 at or below 1")
+        );
+        assert!(core.latest_snapshot().playback.paused);
+
+        settle_continuation_command(&mut core, envelope(2, HostCommand::Resume), 200);
+        assert_eq!(
+            core.drive(ManualInstant::from_nanos(300))
+                .unwrap()
+                .scientific_steps,
+            4
+        );
+        assert_eq!(core.world_tick(), Tick(7));
+        assert!(core.auto_pause_reason().is_none());
+        assert!(!core.latest_snapshot().playback.paused);
+    }
+
+    #[test]
+    fn run_advances_past_the_same_trigger_without_changing_configuration() {
+        for resume in [
+            HostCommand::Resume,
+            HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
+                paused: Some(false),
+                speed_multiplier: Some(1.25),
+                step_once: false,
+            }),
+        ] {
+            let mut config = world(0).config().clone();
+            config.control.auto_pause_population_below = Some(0);
+            config.control.auto_pause_age_above = Some(0);
+            config.control.auto_pause_on_spike_hit = true;
+            let world = WorldState::new(config).expect("auto-pause world");
+            let mut core = HostCore::new(HostSessionId::new(94), world, options(false))
+                .expect("auto-pause host");
+            let mut port = core.local_port();
+            core.drive(ManualInstant::from_nanos(0)).expect("epoch");
+            assert_eq!(
+                core.drive(ManualInstant::from_nanos(100))
+                    .unwrap()
+                    .scientific_steps,
+                1
+            );
+            assert!(core.latest_snapshot().playback.paused);
+            submit(&mut port, 1, HostCommand::SetSpeed(0.0));
+            submit(&mut port, 2, resume);
+            core.drive(ManualInstant::from_nanos(200)).expect("Run");
+            assert!(matches!(
+                status(&mut port, 2).application(),
+                ApplicationState::Applied(_)
+            ));
+            let published = core.latest_snapshot();
+            assert!(!published.playback.paused);
+            assert!(published.playback.speed_multiplier >= 1.0);
+            assert_eq!(published.revisions.config, ConfigRevision::new(0));
+            assert!(published.config.control.auto_pause_on_spike_hit);
+            assert_eq!(published.config.control.auto_pause_age_above, Some(0));
+            assert_eq!(
+                published.config.control.auto_pause_population_below,
+                Some(0)
+            );
+            assert!(
+                core.drive(ManualInstant::from_nanos(300))
+                    .unwrap()
+                    .scientific_steps
+                    > 1
+            );
+            assert!(!core.latest_snapshot().playback.paused);
+        }
+    }
+
+    #[test]
+    fn startup_resume_leaves_auto_pause_armed_until_it_triggers() {
+        let mut config = world(0).config().clone();
+        config.control.auto_pause_population_below = Some(0);
+        let world = WorldState::new(config).expect("auto-pause world");
+        let mut core =
+            HostCore::new(HostSessionId::new(95), world, options(true)).expect("auto-pause host");
+        let mut port = core.local_port();
+        submit(&mut port, 1, HostCommand::Resume);
+        core.drive(ManualInstant::from_nanos(0)).expect("start");
+        assert!(!core.latest_snapshot().playback.paused);
+        assert_eq!(
+            core.latest_snapshot()
+                .config
+                .control
+                .auto_pause_population_below,
+            Some(0)
+        );
+        core.drive(ManualInstant::from_nanos(100))
+            .expect("first automatic pause");
+        assert_eq!(core.world_tick(), Tick(1));
+        assert!(core.latest_snapshot().playback.paused);
+    }
+
+    #[test]
+    fn run_reports_a_latched_fault_without_changing_the_paused_world() {
+        let (mut core, mut port) = host(true);
+        core.latched_fault = Some(HostFault::Scientific {
+            tick: Tick(0),
+            code: "test_stop".to_owned(),
+            message: "incomplete scientific step".to_owned(),
+        });
+        submit(&mut port, 1, HostCommand::Resume);
+        core.drive(ManualInstant::from_nanos(0))
+            .expect("faulted Run");
+        assert!(matches!(
+            status(&mut port, 1).application(),
+            ApplicationState::Failed(failure) if failure.code == "science_blocked"
+        ));
+        assert!(core.latest_snapshot().playback.paused);
+        assert_eq!(core.world_tick(), Tick(0));
+        assert_eq!(
+            core.latest_snapshot().revisions.config,
+            ConfigRevision::new(0)
+        );
+    }
+
+    #[test]
+    fn finite_run_clamps_catch_up_and_uses_ordered_shutdown() {
+        let mut core = HostCore::new(
+            HostSessionId::new(7),
+            world(0),
+            HostCoreOptions {
+                stop_at_tick: Some(Tick(3)),
+                ..options(false)
+            },
+        )
+        .expect("finite owner");
+        let mut port = core.local_port();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        let receipt = core.drive(ManualInstant::from_nanos(1_000)).unwrap();
+        assert_eq!(receipt.scientific_steps, 3);
+        assert_eq!(receipt.automatic_steps_due, 100);
+        assert_eq!(receipt.automatic_steps_skipped, 97);
+        assert_eq!(core.world_tick(), Tick(3));
+        assert!(core.latest_snapshot().playback.paused);
+        assert!(core.shutdown_command_id().is_some());
+        assert!(core.health().fault().is_none());
+        assert!(matches!(
+            submit(&mut port, 91, HostCommand::Step).application(),
+            ApplicationState::Rejected(RejectionReason::HostStopping)
+        ));
+
+        let (mut oracle, _) = host(false);
+        oracle.drive(ManualInstant::from_nanos(0)).unwrap();
+        oracle.drive(ManualInstant::from_nanos(30)).unwrap();
+        assert_eq!(
+            core.scientific_digest_v1().unwrap(),
+            oracle.scientific_digest_v1().unwrap(),
+            "the horizon must not change the science at the last legal tick"
+        );
+        for now in 1_001..=1_004 {
+            core.drive(ManualInstant::from_nanos(now)).unwrap();
+        }
+        assert_eq!(core.world_tick(), Tick(3));
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopped);
+        assert_eq!(core.drive_interest(), HostDriveInterest::Terminated);
+        assert_eq!(
+            core.shutdown_command_status().unwrap().journal(),
+            &JournalState::CommittedVolatile
+        );
+    }
+
+    #[test]
+    fn finite_run_refuses_queued_steps_resumes_and_world_changes_at_the_boundary() {
+        let mut core = HostCore::new(
+            HostSessionId::new(7),
+            world(0),
+            HostCoreOptions {
+                stop_at_tick: Some(Tick(2)),
+                ..options(true)
+            },
+        )
+        .unwrap();
+        let original_growth = core.world.config().food_growth_rate;
+        let mut config = core.world.config().clone();
+        config.food_growth_rate = original_growth + 0.1;
+        let mut port = core.local_port();
+        submit(&mut port, 1, HostCommand::Step);
+        submit(
+            &mut port,
+            2,
+            HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
+                step_once: true,
+                ..Default::default()
+            }),
+        );
+        submit(&mut port, 3, HostCommand::Resume);
+        submit(
+            &mut port,
+            4,
+            HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
+                step_once: true,
+                paused: Some(false),
+                speed_multiplier: Some(7.0),
+            }),
+        );
+        submit(
+            &mut port,
+            5,
+            HostCommand::SpawnAgent {
+                herbivore_tendency: 0.5,
+            },
+        );
+        submit(&mut port, 6, HostCommand::UpdateConfig(Box::new(config)));
+        let receipt = core.drive(ManualInstant::from_nanos(0)).unwrap();
+        assert_eq!(receipt.scientific_steps, 2);
+        assert_eq!(core.world_tick(), Tick(2));
+        assert_eq!(applied(&status(&mut port, 1)).tick, Tick(1));
+        assert_eq!(applied(&status(&mut port, 2)).tick, Tick(2));
+        for id in 3..=6 {
+            assert!(matches!(
+                status(&mut port, id).application(),
+                ApplicationState::Failed(failure) if failure.code == "tick_limit_reached"
+            ));
+        }
+        assert_eq!(core.world.config().food_growth_rate, original_growth);
+        assert_eq!(core.playback.speed_multiplier, 1.0);
+        assert!(core.playback.paused);
+        assert!(core.health().fault().is_none());
+        for now in 1..=4 {
+            core.drive(ManualInstant::from_nanos(now)).unwrap();
+        }
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopped);
+        assert_eq!(core.world_tick(), Tick(2));
+    }
+
+    #[test]
+    fn finite_run_zero_horizon_shuts_down_without_starting_science() {
+        let mut core = HostCore::new(
+            HostSessionId::new(7),
+            world(0),
+            HostCoreOptions {
+                stop_at_tick: Some(Tick(0)),
+                ..options(false)
+            },
+        )
+        .unwrap();
+        let mut port = core.local_port();
+        submit(&mut port, 1, HostCommand::Step);
+        for now in 0..=3 {
+            let receipt = core.drive(ManualInstant::from_nanos(now)).unwrap();
+            assert_eq!(receipt.scientific_steps, 0);
+        }
+        assert!(matches!(
+            status(&mut port, 1).application(),
+            ApplicationState::Failed(failure) if failure.code == "tick_limit_reached"
+        ));
+        assert_eq!(core.world_tick(), Tick(0));
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopped);
+    }
+
+    #[test]
+    fn finite_run_waits_for_durable_final_tail_without_advancing_again() {
+        let journal_state = Rc::new(RefCell::new(FakeJournalState {
+            suppress_receipts: true,
+            ..FakeJournalState::default()
+        }));
+        let mut core = HostCore::with_journal(
+            HostSessionId::new(19),
+            world(60),
+            HostCoreOptions {
+                stop_at_tick: Some(Tick(2)),
+                ..options(true)
+            },
+            Box::new(FakeJournal {
+                state: Rc::clone(&journal_state),
+            }),
+        )
+        .unwrap();
+        let mut port = core.local_port();
+        submit(&mut port, 1, HostCommand::Step);
+        submit(&mut port, 2, HostCommand::Step);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        core.drive(ManualInstant::from_nanos(1)).unwrap();
+        let attempts = journal_state.borrow().attempts.clone();
+        let tail = attempts
+            .iter()
+            .find(|batch| {
+                batch
+                    .command()
+                    .is_some_and(|command| matches!(&command.command, HostCommand::Shutdown))
+            })
+            .expect("ordinary shutdown journal batch");
+        assert_eq!(tail.persistence().unwrap().summary.tick, Tick(2));
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopping);
+        assert_eq!(core.world_tick(), Tick(2));
+        for batch in &attempts {
+            journal_state
+                .borrow_mut()
+                .receipts
+                .push_back(JournalReceipt::new(
+                    batch.id(),
+                    JournalReceiptState::CommittedVolatile,
+                ));
+        }
+        core.drive(ManualInstant::from_nanos(2)).unwrap();
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopping);
+        assert_eq!(core.drive_interest(), HostDriveInterest::Draining);
+        assert_eq!(core.world_tick(), Tick(2));
+        for batch in &attempts {
+            journal_state
+                .borrow_mut()
+                .receipts
+                .push_back(JournalReceipt::new(
+                    batch.id(),
+                    JournalReceiptState::Durable,
+                ));
+        }
+        core.drive(ManualInstant::from_nanos(3)).unwrap();
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopped);
+        assert_eq!(core.world_tick(), Tick(2));
+        assert_eq!(
+            core.shutdown_command_status().unwrap().journal(),
+            &JournalState::Durable
+        );
+        assert_eq!(core.persistence.last_admitted_tick(), Some(Tick(2)));
+    }
+
+    #[test]
+    fn finite_run_checkpoint_preserves_remaining_horizon() {
+        let mut original = HostCore::new(
+            HostSessionId::new(0xf101),
+            continuation_world(),
+            HostCoreOptions {
+                stop_at_tick: Some(Tick(3)),
+                ..options(true)
+            },
+        )
+        .unwrap();
+        settle_continuation_command(&mut original, envelope(1, HostCommand::Step), 0);
+        let paired = original.capture_volatile_host_checkpoint_v1().unwrap();
+        let encoded = paired.encode().unwrap();
+        let decoded = VolatileHostCheckpointV1::decode(&encoded).unwrap();
+        assert_eq!(decoded.host.state.options.stop_at_tick, Some(Tick(3)));
+        assert_eq!(decoded.encode().unwrap(), encoded);
+        let mut invalid = decoded.host.clone();
+        invalid.state.options.stop_at_tick = Some(Tick(0));
+        assert!(
+            invalid.encode().is_err(),
+            "past-horizon owner cuts must refuse"
+        );
+
+        let world = decoded
+            .host_checkpoint()
+            .restore_world(scriptbots_core::BrainRegistry::new())
+            .unwrap();
+        let persistence = world.bind_persistence(Box::new(NullPersistence)).unwrap();
+        let mut restored = HostCore::restore_volatile_host_checkpoint_v1(
+            &decoded,
+            world,
+            persistence,
+            None,
+            ManualInstant::from_nanos(100),
+        )
+        .unwrap();
+        let mut port = restored.local_port();
+        for id in 2..=5 {
+            submit(&mut port, id, HostCommand::Step);
+        }
+        for now in 100..=110 {
+            restored.drive(ManualInstant::from_nanos(now)).unwrap();
+        }
+        assert_eq!(restored.world_tick(), Tick(3));
+        assert_eq!(restored.latest_snapshot().lifecycle, HostLifecycle::Stopped);
+        for id in 4..=5 {
+            assert!(matches!(
+                status(&mut port, id).application(),
+                ApplicationState::Failed(failure) if failure.code == "tick_limit_reached"
+            ));
+        }
+        let unbounded = serde_json::to_value(options(true)).unwrap();
+        assert!(unbounded.get("stop_at_tick").is_none());
+        assert_eq!(
+            serde_json::from_value::<HostCoreOptions>(unbounded)
+                .unwrap()
+                .stop_at_tick,
+            None,
+            "existing unbounded checkpoint options retain their canonical representation"
+        );
     }
 
     #[test]
@@ -13723,6 +16498,353 @@ mod tests {
     }
 
     #[test]
+    fn journal_watchdog_full_retry_preserves_payload_and_original_deadline() {
+        let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
+        let ReceiptPersistenceFixture {
+            mut core,
+            mut port,
+            state,
+            sink_calls,
+        } = receipt_persistence_fixture(
+            Some(authority.clone()),
+            Some(authority),
+            ShutdownCommitRequirement::Durable,
+            true,
+        );
+        state.borrow_mut().full = true;
+        submit(&mut port, 1, HostCommand::Step);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        let batch = core.pending_journal_batch().unwrap();
+        let persistence = Arc::clone(batch.persistence().unwrap());
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100)
+            .unwrap();
+        for now in [25, 50] {
+            assert!(matches!(
+                core.retry_retained_journal().unwrap(),
+                Some(JournalAdmission::Full { .. })
+            ));
+            core.observe_journal_stall(ManualInstant::from_nanos(now), 100)
+                .unwrap();
+            assert!(Arc::ptr_eq(&batch, &core.pending_journal_batch().unwrap()));
+            assert!(core.health().fault().is_none());
+        }
+        state.borrow_mut().full = false;
+        core.retry_retained_journal().unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(99), 100)
+            .unwrap();
+        assert!(core.pending_journal_batch().is_none());
+        assert!(Arc::ptr_eq(
+            &persistence,
+            &core.pending_journal_persistence.as_ref().unwrap().batch
+        ));
+        core.observe_journal_stall(ManualInstant::from_nanos(100), 100)
+            .unwrap();
+        assert!(matches!(
+            core.health().fault(),
+            Some(HostFault::Journal { batch_id, failure })
+                if *batch_id == batch.id() && failure.code == "journal_stalled"
+        ));
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+        assert_eq!(status(&mut port, 1).journal(), &JournalState::Pending);
+        assert_eq!(core.persistence.last_admitted_tick(), None);
+        assert_eq!(*sink_calls.lock().unwrap(), 0);
+        assert!(std::ptr::eq(
+            core.persistence.pending_batch().unwrap(),
+            persistence.as_ref()
+        ));
+        assert_eq!(core.latest_snapshot().lifecycle, HostLifecycle::Stopping);
+        assert!(core.latest_snapshot().playback.paused);
+        assert_eq!(core.latest_snapshot().health, *core.health());
+    }
+
+    #[test]
+    fn journal_watchdog_later_and_weaker_receipts_do_not_reset_oldest_commitment() {
+        let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
+        let ReceiptPersistenceFixture {
+            mut core,
+            mut port,
+            state,
+            ..
+        } = receipt_persistence_fixture(
+            Some(authority.clone()),
+            Some(authority),
+            ShutdownCommitRequirement::Durable,
+            true,
+        );
+        submit(&mut port, 1, HostCommand::Step);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        let science = state.borrow().attempts[0].id();
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100)
+            .unwrap();
+        submit(&mut port, 2, HostCommand::Pause);
+        core.drive(ManualInstant::from_nanos(20)).unwrap();
+        let control = state.borrow().attempts[1].id();
+        state
+            .borrow_mut()
+            .receipts
+            .push_back(JournalReceipt::new(control, JournalReceiptState::Durable));
+        core.observe_journal_stall(ManualInstant::from_nanos(40), 100)
+            .unwrap();
+        assert_eq!(status(&mut port, 2).journal(), &JournalState::Durable);
+        for now in [60, 99] {
+            state.borrow_mut().receipts.push_back(JournalReceipt::new(
+                science,
+                JournalReceiptState::CommittedVolatile,
+            ));
+            core.observe_journal_stall(ManualInstant::from_nanos(now), 100)
+                .unwrap();
+            assert!(core.health().fault().is_none());
+            assert_eq!(core.persistence.last_admitted_tick(), None);
+            assert_eq!(
+                core.journal_stall_remaining_nanos(ManualInstant::from_nanos(now), 100),
+                Some(100 - now)
+            );
+        }
+        let digest = core.scientific_digest_v1().unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(100), 100)
+            .unwrap();
+        let fault = core.health().fault().cloned().unwrap();
+        assert_eq!(
+            status(&mut port, 1).journal(),
+            &JournalState::CommittedVolatile
+        );
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+
+        // A real later terminal receipt may settle its original obligation, but
+        // cannot erase the deadline or restart science on this terminal owner.
+        state
+            .borrow_mut()
+            .receipts
+            .push_back(JournalReceipt::new(science, JournalReceiptState::Durable));
+        assert_eq!(
+            core.drive(ManualInstant::from_nanos(200))
+                .unwrap()
+                .scientific_steps,
+            0
+        );
+        assert_eq!(status(&mut port, 1).journal(), &JournalState::Durable);
+        assert_eq!(core.persistence.last_admitted_tick(), Some(Tick(1)));
+        assert_eq!(core.health().fault(), Some(&fault));
+        assert_eq!(core.scientific_digest_v1().unwrap(), digest);
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+        let refused = port.submit(envelope(3, HostCommand::Step));
+        assert!(
+            refused.is_err()
+                || refused.is_ok_and(|status| matches!(
+                    status.application(),
+                    ApplicationState::Rejected(_)
+                ))
+        );
+    }
+
+    #[test]
+    fn journal_watchdog_qualifying_receipt_at_deadline_releases_exact_obligation() {
+        for requirement in [
+            ShutdownCommitRequirement::CommittedVolatile,
+            ShutdownCommitRequirement::Durable,
+        ] {
+            let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
+            let ReceiptPersistenceFixture {
+                mut core,
+                mut port,
+                state,
+                ..
+            } = receipt_persistence_fixture(
+                Some(authority.clone()),
+                Some(authority),
+                requirement,
+                true,
+            );
+            submit(&mut port, 1, HostCommand::Step);
+            core.drive(ManualInstant::from_nanos(0)).unwrap();
+            let first = state.borrow().attempts[0].id();
+            core.observe_journal_stall(ManualInstant::from_nanos(0), 100)
+                .unwrap();
+            let committed = match requirement {
+                ShutdownCommitRequirement::CommittedVolatile => {
+                    JournalReceiptState::CommittedVolatile
+                }
+                ShutdownCommitRequirement::Durable => JournalReceiptState::Durable,
+            };
+            state
+                .borrow_mut()
+                .receipts
+                .push_back(JournalReceipt::new(first, committed));
+            core.observe_journal_stall(ManualInstant::from_nanos(100), 100)
+                .unwrap();
+            assert!(core.health().fault().is_none());
+            assert!(core.journal_stall.is_none());
+            assert_eq!(core.persistence.last_admitted_tick(), Some(Tick(1)));
+            submit(&mut port, 2, HostCommand::Step);
+            core.drive(ManualInstant::from_nanos(101)).unwrap();
+            let second = state.borrow().attempts[1].id();
+            core.observe_journal_stall(ManualInstant::from_nanos(101), 100)
+                .unwrap();
+            core.observe_journal_stall(ManualInstant::from_nanos(200), 100)
+                .unwrap();
+            assert!(core.health().fault().is_none());
+            core.observe_journal_stall(ManualInstant::from_nanos(201), 100)
+                .unwrap();
+            assert!(matches!(
+                core.health().fault(),
+                Some(HostFault::Journal { batch_id, failure })
+                    if *batch_id == second && failure.code == "journal_stalled"
+            ));
+        }
+    }
+
+    #[test]
+    fn journal_watchdog_scientific_fault_drain_ends_without_replacing_first_diagnosis() {
+        let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
+        let ReceiptPersistenceFixture {
+            mut core,
+            mut port,
+            state,
+            ..
+        } = receipt_persistence_fixture(
+            Some(authority.clone()),
+            Some(authority),
+            ShutdownCommitRequirement::Durable,
+            true,
+        );
+        submit(&mut port, 1, HostCommand::Step);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        let payload = Arc::clone(&core.pending_journal_persistence.as_ref().unwrap().batch);
+        let scientific = HostFault::Scientific {
+            tick: Tick(1),
+            code: "injected_scientific_fault".to_owned(),
+            message: "the earlier scientific diagnosis must survive journal timeout".to_owned(),
+        };
+        core.latched_fault = Some(scientific.clone());
+        core.synchronize_health().unwrap();
+        assert_eq!(core.drive_interest(), HostDriveInterest::Draining);
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100)
+            .unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(100), 100)
+            .unwrap();
+        assert_eq!(core.health().fault(), Some(&scientific));
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+        assert_eq!(core.latest_snapshot().health.fault(), Some(&scientific));
+        assert!(Arc::ptr_eq(
+            &payload,
+            &core.pending_journal_persistence.as_ref().unwrap().batch
+        ));
+        assert_eq!(status(&mut port, 1).journal(), &JournalState::Pending);
+        assert!(!core.journal_full_retry_needed());
+
+        core.scheduled_failure_shutdown = true;
+        core.request_scheduled_failure_shutdown().unwrap();
+        assert!(core.shutdown_command_id().is_none());
+
+        // Explicit diagnostic polling can learn a real later failure. Preserve
+        // that receipt while keeping the terminal owner's original diagnosis.
+        let batch_id = core.pending_journal_persistence.as_ref().unwrap().batch_id;
+        let failure = JournalFailure {
+            code: "late_storage_failure".to_owned(),
+            message: "a real terminal receipt arrived after the host deadline".to_owned(),
+        };
+        state.borrow_mut().receipts.push_back(JournalReceipt::new(
+            batch_id,
+            JournalReceiptState::Failed(failure.clone()),
+        ));
+        core.drive(ManualInstant::from_nanos(200)).unwrap();
+        assert_eq!(
+            status(&mut port, 1).journal(),
+            &JournalState::Failed(failure.clone())
+        );
+        assert_eq!(core.health().fault(), Some(&scientific));
+        assert!(Arc::ptr_eq(
+            &payload,
+            &core.pending_journal_persistence.as_ref().unwrap().batch
+        ));
+        state.borrow_mut().receipts.push_back(JournalReceipt::new(
+            batch_id,
+            JournalReceiptState::Failed(failure),
+        ));
+        core.drive(ManualInstant::from_nanos(201)).unwrap();
+        assert_eq!(core.health().fault(), Some(&scientific));
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+    }
+
+    #[test]
+    fn journal_watchdog_timeout_outranks_unresolved_later_command_authority() {
+        let ReceiptPersistenceFixture {
+            mut core, mut port, ..
+        } = receipt_persistence_fixture(None, None, ShutdownCommitRequirement::Durable, true);
+        submit(&mut port, 1, HostCommand::Step);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100)
+            .unwrap();
+        let waiting = envelope(2, HostCommand::Step);
+        core.shared.borrow_mut().command_authority_reader =
+            Some(Arc::new(ScriptedCommandAuthority {
+                outcomes: Mutex::new(HashMap::from([(
+                    waiting.command_id,
+                    VecDeque::from([crate::CommandAuthorityLookup::Failed(
+                        crate::CommandAuthorityLookupFailure::Pending,
+                    )]),
+                )])),
+            }));
+        assert!(matches!(
+            port.submit(waiting.clone()),
+            Err(HostAccessError::CommandAuthorityLookup {
+                failure: crate::CommandAuthorityLookupFailure::Pending,
+                ..
+            })
+        ));
+        let cursor = core.admission_cursor();
+        core.observe_journal_stall(ManualInstant::from_nanos(100), 100)
+            .unwrap();
+        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+        let lifecycle_sequence = core.next_lifecycle_command_sequence;
+        assert!(matches!(
+            core.request_shutdown(),
+            Err(HostAccessError::CommandEvidenceClosed {
+                lifecycle: HostLifecycle::Stopping
+            })
+        ));
+        assert!(matches!(
+            core.request_persistence_flush(),
+            Err(HostAccessError::CommandEvidenceClosed {
+                lifecycle: HostLifecycle::Stopping
+            })
+        ));
+        assert_eq!(core.next_lifecycle_command_sequence, lifecycle_sequence);
+        assert_eq!(core.admission_cursor(), cursor);
+        assert_eq!(
+            core.shared
+                .borrow()
+                .pending_command_authority
+                .as_ref()
+                .unwrap()
+                .envelope,
+            waiting
+        );
+        assert_eq!(status(&mut port, 1).journal(), &JournalState::Pending);
+    }
+
+    #[test]
+    fn journal_watchdog_idle_owner_has_no_deadline_and_rejects_regressing_observations() {
+        let mut core = HostCore::new(HostSessionId::new(919), world(0), options(true)).unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(0), 100)
+            .unwrap();
+        core.observe_journal_stall(ManualInstant::from_nanos(1_000), 100)
+            .unwrap();
+        assert!(core.health().fault().is_none());
+        assert_eq!(core.drive_interest(), HostDriveInterest::WakeOnly);
+        assert_eq!(
+            core.journal_stall_remaining_nanos(ManualInstant::from_nanos(1_000), 100),
+            None
+        );
+        let snapshot = core.latest_snapshot();
+        assert!(
+            core.observe_journal_stall(ManualInstant::from_nanos(999), 100)
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&snapshot, &core.latest_snapshot()));
+    }
+
+    #[test]
     #[allow(
         clippy::too_many_lines,
         reason = "one ordered journey proves responsive control, exact receipt binding, and unchanged commitment strength"
@@ -14098,9 +17220,9 @@ mod tests {
                 assert!(batch.scientific().unwrap().fault().is_some());
                 assert!(batch.persistence().is_some());
                 if initially_full {
-                    // Preserve the existing explicit retry contract for non-admission. Once
-                    // accepted, this exact obligation must be drained before returning Faulted.
-                    assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+                    // The owner must stay live while its driver retries this exact allocation.
+                    // The production-driver regressions exercise that retry without manual rescue.
+                    assert_eq!(core.drive_interest(), HostDriveInterest::Draining);
                     state.borrow_mut().full = false;
                     assert_eq!(
                         core.retry_retained_journal().unwrap(),
@@ -14146,6 +17268,205 @@ mod tests {
                 assert!(core.capture_host_checkpoint_v1().is_err());
                 assert_eq!(*sink_calls.lock().unwrap(), 0);
             }
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the real completed-fault matrix covers both drive paths, persistence cadences, sink ownership and commitment strengths"
+    )]
+    fn completed_fault_retains_partial_science_and_drains_every_admitted_journal() {
+        for persistence_interval in [0, 1, 7] {
+            for automatic in [false, true] {
+                for paired_sink in [false, true] {
+                    for requirement in [
+                        ShutdownCommitRequirement::CommittedVolatile,
+                        ShutdownCommitRequirement::Durable,
+                    ] {
+                        let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
+                        let ReceiptPersistenceFixture {
+                            mut core,
+                            mut port,
+                            state,
+                            sink_calls,
+                        } = receipt_persistence_fixture(
+                            paired_sink.then_some(authority.clone()),
+                            paired_sink.then_some(authority),
+                            requirement,
+                            !automatic,
+                        );
+                        let config = ScriptBotsConfig {
+                            persistence_interval,
+                            population_minimum: 2,
+                            population_spawn_interval: 0,
+                            closed: false,
+                            ..core.world.config().clone()
+                        };
+                        core.world.apply_config_update(config).unwrap();
+                        let founder = core.world.try_spawn_agent(AgentData::default()).unwrap();
+                        let founder_uid = core.world.agent_uid(founder).unwrap();
+                        core.world.brain_registry_mut().unwrap().register(
+                            "test.fault-tail",
+                            |_rng| {
+                                Err(BrainSpawnError::new(
+                                    "test.fault-tail",
+                                    std::io::Error::other("deliberate population factory failure"),
+                                ))
+                            },
+                        );
+                        let at = if automatic {
+                            core.drive(ManualInstant::from_nanos(0)).unwrap();
+                            10
+                        } else {
+                            submit(&mut port, 1, HostCommand::Step);
+                            0
+                        };
+                        let completed = core.drive(ManualInstant::from_nanos(at)).unwrap();
+                        assert_eq!(completed.scientific_steps, 1);
+                        assert_eq!(core.world_tick(), Tick(1));
+                        assert!(matches!(
+                            core.health(),
+                            HostHealth::Faulted(HostFault::Scientific { tick: Tick(1), code, .. })
+                                if code == "brain_spawn"
+                        ));
+                        let batch = Arc::clone(&state.borrow().attempts[0]);
+                        assert!(batch.scientific().unwrap().fault().is_some());
+                        assert_eq!(batch.persistence().is_some(), persistence_interval != 0);
+                        if let Some(persistence) = batch.persistence() {
+                            assert_eq!(persistence.summary.tick, Tick(1));
+                            assert!(
+                                persistence
+                                    .births
+                                    .iter()
+                                    .any(|birth| birth.agent_uid == founder_uid)
+                            );
+                            assert_ne!(
+                                persistence.replay_events,
+                                [] as [scriptbots_core::ReplayEvent; 0]
+                            );
+                        }
+                        assert_eq!(
+                            core.persistence.has_pending_batch(),
+                            paired_sink && persistence_interval != 0
+                        );
+                        // A disabled cadence or independent sink leaves no pending core
+                        // admission. Neither permits the owner to abandon its admitted audit.
+                        assert_eq!(core.drive_interest(), HostDriveInterest::Draining);
+                        assert_eq!(
+                            core.drive(ManualInstant::from_nanos(at + 1))
+                                .unwrap()
+                                .scientific_steps,
+                            0
+                        );
+                        assert_eq!(state.borrow().attempts.len(), 1);
+                        state.borrow_mut().receipts.push_back(JournalReceipt::new(
+                            batch.id(),
+                            JournalReceiptState::CommittedVolatile,
+                        ));
+                        core.drive(ManualInstant::from_nanos(at + 2)).unwrap();
+                        if requirement == ShutdownCommitRequirement::Durable {
+                            assert_eq!(core.drive_interest(), HostDriveInterest::Draining);
+                            state.borrow_mut().receipts.push_back(JournalReceipt::new(
+                                batch.id(),
+                                JournalReceiptState::Durable,
+                            ));
+                            core.drive(ManualInstant::from_nanos(at + 3)).unwrap();
+                        }
+                        assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+                        assert_eq!(core.world_tick(), Tick(1));
+                        assert!(!core.persistence.has_pending_batch());
+                        assert_eq!(
+                            core.persistence.last_admitted_tick(),
+                            (persistence_interval != 0).then_some(Tick(1))
+                        );
+                        assert_eq!(
+                            *sink_calls.lock().unwrap(),
+                            usize::from(!paired_sink && persistence_interval != 0)
+                        );
+                        if !automatic {
+                            assert_eq!(
+                                status(&mut port, 1).journal(),
+                                &if requirement == ShutdownCommitRequirement::Durable {
+                                    JournalState::Durable
+                                } else {
+                                    JournalState::CommittedVolatile
+                                }
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completed_fault_does_not_hide_closed_journal_non_admission() {
+        for automatic in [false, true] {
+            let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
+            let ReceiptPersistenceFixture {
+                mut core,
+                mut port,
+                state,
+                sink_calls,
+            } = receipt_persistence_fixture(
+                Some(authority.clone()),
+                Some(authority),
+                ShutdownCommitRequirement::Durable,
+                !automatic,
+            );
+            let config = ScriptBotsConfig {
+                population_minimum: 1,
+                population_spawn_interval: 0,
+                closed: false,
+                ..core.world.config().clone()
+            };
+            core.world.apply_config_update(config).unwrap();
+            core.world
+                .brain_registry_mut()
+                .unwrap()
+                .register("test.closed-fault", |_rng| {
+                    Err(BrainSpawnError::new(
+                        "test.closed-fault",
+                        std::io::Error::other("deliberate completed population failure"),
+                    ))
+                });
+            state.borrow_mut().closed = true;
+            let at = if automatic {
+                core.drive(ManualInstant::from_nanos(0)).unwrap();
+                10
+            } else {
+                submit(&mut port, 1, HostCommand::Step);
+                0
+            };
+            assert_eq!(
+                core.drive(ManualInstant::from_nanos(at))
+                    .unwrap()
+                    .scientific_steps,
+                1
+            );
+            let retained = core.pending_journal_batch().unwrap();
+            assert!(retained.scientific().unwrap().fault().is_some());
+            assert!(core.world.brain_fault().is_some());
+            assert!(matches!(
+                core.health(),
+                HostHealth::Faulted(HostFault::Journal { batch_id, failure })
+                    if *batch_id == retained.id() && failure.code == "journal_closed"
+            ));
+            assert_eq!(core.latest_snapshot().health, *core.health());
+            assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+            assert_eq!(core.persistence.last_admitted_tick(), None);
+            assert_eq!(*sink_calls.lock().unwrap(), 0);
+            assert_eq!(
+                core.drive(ManualInstant::from_nanos(at + 1))
+                    .unwrap()
+                    .scientific_steps,
+                0
+            );
+            assert!(Arc::ptr_eq(
+                &retained,
+                &core.pending_journal_batch().unwrap()
+            ));
         }
     }
 
@@ -16312,6 +19633,55 @@ mod tests {
         assert_eq!(fractional.automatic_steps_skipped, 0);
         assert_eq!(fractional.scientific_steps, 1);
         assert_eq!(core.world_tick(), Tick(5));
+    }
+
+    #[test]
+    fn interactive_drive_limits_only_automatic_steps_and_keeps_fractional_credit() {
+        let (mut core, mut port) = host(false);
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+
+        let late = core
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(105), 1)
+            .unwrap();
+        assert_eq!(late.automatic_steps_due, 10);
+        assert_eq!(late.automatic_steps_skipped, 9);
+        assert_eq!(late.scientific_steps, 1);
+        assert_eq!(core.world_tick(), Tick(1));
+
+        let zero = core
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(112), 0)
+            .unwrap();
+        assert_eq!(zero.automatic_steps_due, 1);
+        assert_eq!(zero.automatic_steps_skipped, 1);
+        assert_eq!(zero.scientific_steps, 0);
+        assert_eq!(core.world_tick(), Tick(1));
+
+        let fractional = core
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(120), 1)
+            .unwrap();
+        assert_eq!(fractional.automatic_steps_due, 1);
+        assert_eq!(fractional.automatic_steps_skipped, 0);
+        assert_eq!(fractional.scientific_steps, 1);
+        assert_eq!(core.world_tick(), Tick(2));
+
+        let maximum = core.max_automatic_steps_per_drive();
+        let clamped = core
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(195), usize::MAX)
+            .unwrap();
+        assert_eq!(clamped.scientific_steps, maximum);
+        let generic = core.drive(ManualInstant::from_nanos(250)).unwrap();
+        assert_eq!(generic.scientific_steps, maximum);
+        let before_step = core.world_tick();
+
+        submit(&mut port, 1, HostCommand::Step);
+        let explicit = core
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(320), 0)
+            .unwrap();
+        assert_eq!(explicit.commands_completed, 1);
+        assert_eq!(explicit.automatic_steps_due, 0);
+        assert_eq!(explicit.scientific_steps, 1);
+        assert_eq!(core.world_tick(), Tick(before_step.0 + 1));
+        assert_eq!(applied(&status(&mut port, 1)).tick, core.world_tick());
     }
 
     #[test]

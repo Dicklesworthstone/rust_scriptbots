@@ -11,9 +11,8 @@
 //! connection endpoints index the brain's flat state vector, in which slots
 //! `0..INPUT_SIZE` are the sensor inputs (named by
 //! [`crate::channels::SENSOR_LAYOUT`]) and the remaining slots are internal
-//! nodes. Output `i` is produced by node `i` of the FINAL activation layer —
-//! the same convention the legacy C++ uses when it reads `out[j]` from the
-//! brain state.
+//! nodes. The final activation layer contains that flat state. Output `i`
+//! maps to `output_slots[i]`, falling back to node `i` when no slot is supplied.
 
 use crate::channels::{BOOST_THRESHOLD, OutputChannel, SENSOR_LAYOUT};
 use crate::{BrainActivations, INPUT_SIZE};
@@ -37,7 +36,7 @@ pub const PATH_PRODUCT_CONTRIBUTION_BUDGET: usize = crate::ACTIVATION_VALUE_BUDG
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttributionMethod {
-    /// `|weight × activation|` along direct sensor→output edges.
+    /// Signed `weight × activation` summed over direct sensor→output edges.
     OneHopWeightActivation,
     /// Product of edge weights along depth-bounded sensor→output paths.
     PathProduct {
@@ -115,7 +114,7 @@ pub struct InputAttribution {
     pub sensor_name: &'static str,
     /// Signed contribution under the stated method.
     pub contribution: f32,
-    /// Edge weight along the (first) hop.
+    /// Sum of the weight products over the direct edges or paths in this contribution.
     pub weight: f32,
     /// Sensor activation at capture time.
     pub activation: f32,
@@ -270,30 +269,15 @@ pub fn explain_outputs(
     )
 }
 
-/// Attribute one output of a captured brain to its driving sensors.
-///
-/// Pure and deterministic: the result depends only on `act`, `output`, and
-/// `k`. Runs for the probed agent only, on demand.
-///
-/// # Errors
-///
-/// Returns [`AttributionError::OutputOutOfRange`] when `output` is not a valid
-/// actuator slot.
 fn collect_one_hop_attributions(
     act: &BrainActivations,
     target_node: usize,
-) -> Result<(Vec<InputAttribution>, bool, u32), u32> {
+) -> Result<(Vec<InputAttribution>, u32), u32> {
     let mut non_finite_skipped = 0_u32;
     let final_layer = act.layers.last().expect("non-empty layers checked above");
     let mut one_hop: Vec<InputAttribution> = Vec::new();
-    let mut has_internal_edges = false;
-
     for edge in &act.connections {
-        if edge.to != target_node {
-            continue;
-        }
-        has_internal_edges |= edge.from >= INPUT_SIZE;
-        if edge.from >= INPUT_SIZE {
+        if edge.to != target_node || edge.from >= INPUT_SIZE {
             continue;
         }
         if !edge.weight.is_finite() {
@@ -321,27 +305,38 @@ fn collect_one_hop_attributions(
         });
     }
 
-    let mut merged_one_hop: Vec<InputAttribution> = Vec::new();
-    for attr in one_hop {
-        if let Some(existing) = merged_one_hop
-            .iter_mut()
-            .find(|e| e.input_index == attr.input_index)
-        {
-            let contribution = existing.contribution + attr.contribution;
-            let weight = existing.weight + attr.weight;
-            if !contribution.is_finite() || !weight.is_finite() {
-                return Err(non_finite_skipped.saturating_add(1));
-            }
-            existing.contribution = contribution;
-            existing.weight = weight;
-        } else {
-            merged_one_hop.push(attr);
-        }
-    }
-
-    Ok((merged_one_hop, has_internal_edges, non_finite_skipped))
+    let merged = merge_sensor_paths(one_hop).ok_or_else(|| non_finite_skipped.saturating_add(1))?;
+    Ok((merged, non_finite_skipped))
 }
 
+fn merge_sensor_paths(paths: Vec<InputAttribution>) -> Option<Vec<InputAttribution>> {
+    let mut merged: Vec<InputAttribution> = Vec::new();
+    for path in paths {
+        if let Some(entry) = merged
+            .iter_mut()
+            .find(|e| e.input_index == path.input_index)
+        {
+            let contribution = entry.contribution + path.contribution;
+            let weight = entry.weight + path.weight;
+            if !contribution.is_finite() || !weight.is_finite() {
+                return None;
+            }
+            entry.contribution = contribution;
+            entry.weight = weight;
+        } else {
+            merged.push(path);
+        }
+    }
+    Some(merged)
+}
+
+/// Attribute one output of a captured brain to its driving sensors.
+///
+/// Pure and deterministic. Runs on demand for the probed agent.
+///
+/// # Errors
+///
+/// Returns [`AttributionError::OutputOutOfRange`] when `output` is not a valid actuator slot.
 ///
 /// # Panics
 ///
@@ -359,86 +354,77 @@ pub fn attribute_output(
         });
     }
     let channel = OutputChannel::ALL[output];
-    let unavailable = |act: &BrainActivations, reason: AttributionUnavailable| OutputExplanation {
+    let raw_value = raw_output_value(act, output);
+    let effective = effective_for(channel, raw_value);
+    let unavailable = |reason: AttributionUnavailable, non_finite_skipped| OutputExplanation {
         output_index: output,
         output_name: channel.name(),
-        raw_value: raw_output_value(act, output),
-        effective: effective_for(channel, raw_output_value(act, output)),
+        raw_value,
+        effective,
         method: AttributionMethod::Unavailable(reason),
         inputs: Vec::new(),
-        non_finite_skipped: 0,
+        non_finite_skipped,
     };
 
-    if act.layers.is_empty() {
-        return Ok(unavailable(act, AttributionUnavailable::NoActivations));
-    }
     if act.truncated {
-        return Ok(unavailable(act, AttributionUnavailable::TruncatedTopology));
+        return Ok(unavailable(AttributionUnavailable::TruncatedTopology, 0));
+    }
+    if act.layers.is_empty() {
+        return Ok(unavailable(AttributionUnavailable::NoActivations, 0));
     }
     if act.connections.is_empty() {
-        return Ok(unavailable(act, AttributionUnavailable::NoConnections));
+        return Ok(unavailable(AttributionUnavailable::NoConnections, 0));
     }
 
     let target_node = act.output_slots.get(output).copied().unwrap_or(output);
 
-    let (one_hop, has_internal_edges, mut non_finite_skipped) =
-        match collect_one_hop_attributions(act, target_node) {
-            Ok(collected) => collected,
-            Err(skipped) => {
-                let mut refused = unavailable(act, AttributionUnavailable::NumericalOverflow);
-                refused.non_finite_skipped = skipped;
-                return Ok(refused);
-            }
-        };
-
-    let (method, mut inputs) = if !one_hop.is_empty() && !has_internal_edges {
-        (AttributionMethod::OneHopWeightActivation, one_hop)
-    } else if has_internal_edges {
-        let (path_inputs, path_skipped) =
-            match path_product(act, target_node, PATH_PRODUCT_DEPTH_CAP) {
-                Ok(collected) => collected,
-                Err(PathProductFailure::NumericalOverflow(skipped)) => {
-                    let mut refused = unavailable(act, AttributionUnavailable::NumericalOverflow);
-                    refused.non_finite_skipped = non_finite_skipped.saturating_add(skipped);
-                    return Ok(refused);
-                }
-                Err(PathProductFailure::WorkLimitExceeded {
-                    edge_examinations,
-                    pending,
-                    contributions,
-                    skipped,
-                }) => {
-                    debug_assert!(edge_examinations <= PATH_PRODUCT_EDGE_EXAMINATION_BUDGET);
-                    debug_assert!(pending <= PATH_PRODUCT_FRONTIER_BUDGET);
-                    debug_assert!(contributions <= PATH_PRODUCT_CONTRIBUTION_BUDGET);
-                    let mut refused = unavailable(act, AttributionUnavailable::WorkLimitExceeded);
-                    refused.non_finite_skipped = non_finite_skipped.saturating_add(skipped);
-                    return Ok(refused);
-                }
-            };
-        non_finite_skipped += path_skipped;
-        if path_inputs.is_empty() {
-            if one_hop.is_empty() {
-                return Ok(unavailable(
-                    act,
-                    AttributionUnavailable::UnsupportedTopology,
-                ));
-            }
-            (AttributionMethod::OneHopWeightActivation, one_hop)
-        } else {
-            (
-                AttributionMethod::PathProduct {
-                    depth: PATH_PRODUCT_DEPTH_CAP,
-                },
-                path_inputs,
-            )
-        }
+    let has_internal_edges = act
+        .connections
+        .iter()
+        .any(|edge| edge.to == target_node && edge.from >= INPUT_SIZE);
+    let (method, result) = if has_internal_edges {
+        (
+            AttributionMethod::PathProduct {
+                depth: PATH_PRODUCT_DEPTH_CAP,
+            },
+            path_product(act, target_node, PATH_PRODUCT_DEPTH_CAP),
+        )
     } else {
-        return Ok(unavailable(
-            act,
-            AttributionUnavailable::UnsupportedTopology,
-        ));
+        (
+            AttributionMethod::OneHopWeightActivation,
+            collect_one_hop_attributions(act, target_node)
+                .map_err(PathProductFailure::NumericalOverflow),
+        )
     };
+    let (mut inputs, non_finite_skipped) = match result {
+        Ok(collected) => collected,
+        Err(PathProductFailure::NumericalOverflow(skipped)) => {
+            return Ok(unavailable(
+                AttributionUnavailable::NumericalOverflow,
+                skipped,
+            ));
+        }
+        Err(PathProductFailure::WorkLimitExceeded {
+            edge_examinations,
+            pending,
+            contributions,
+            skipped,
+        }) => {
+            debug_assert!(edge_examinations <= PATH_PRODUCT_EDGE_EXAMINATION_BUDGET);
+            debug_assert!(pending <= PATH_PRODUCT_FRONTIER_BUDGET);
+            debug_assert!(contributions <= PATH_PRODUCT_CONTRIBUTION_BUDGET);
+            return Ok(unavailable(
+                AttributionUnavailable::WorkLimitExceeded,
+                skipped,
+            ));
+        }
+    };
+    if inputs.is_empty() {
+        return Ok(unavailable(
+            AttributionUnavailable::UnsupportedTopology,
+            non_finite_skipped,
+        ));
+    }
 
     // Explicit total order: |contribution| descending, input_index ascending.
     // total_cmp keeps NaN out of the comparison path (NaN was filtered above).
@@ -454,8 +440,8 @@ pub fn attribute_output(
     Ok(OutputExplanation {
         output_index: output,
         output_name: channel.name(),
-        raw_value: raw_output_value(act, output),
-        effective: effective_for(channel, raw_output_value(act, output)),
+        raw_value,
+        effective,
         method,
         inputs,
         non_finite_skipped,
@@ -571,25 +557,8 @@ fn path_product(
             }
         }
     }
-    // Multiple paths can reach the same sensor; sum them so each sensor
-    // appears once with its total contribution.
-    let mut merged: Vec<InputAttribution> = Vec::new();
-    for attribution in out {
-        if let Some(existing) = merged
-            .iter_mut()
-            .find(|entry| entry.input_index == attribution.input_index)
-        {
-            let contribution = existing.contribution + attribution.contribution;
-            if !contribution.is_finite() {
-                return Err(PathProductFailure::NumericalOverflow(
-                    skipped.saturating_add(1),
-                ));
-            }
-            existing.contribution = contribution;
-        } else {
-            merged.push(attribution);
-        }
-    }
+    let merged = merge_sensor_paths(out)
+        .ok_or_else(|| PathProductFailure::NumericalOverflow(skipped.saturating_add(1)))?;
     Ok((merged, skipped))
 }
 
@@ -898,6 +867,53 @@ mod tests {
     }
 
     #[test]
+    fn mixed_paths_sum_sensor_weights_and_count_skipped_edges_once() {
+        let mut values = [0.0; INPUT_SIZE + 3];
+        values[1] = 0.5;
+        let output = INPUT_SIZE + 1;
+        let internal = INPUT_SIZE + 2;
+        let mut act = fixture(
+            vec![fixture_layer(&values)],
+            vec![
+                edge(1, output, 2.0),
+                edge(4, output, f32::NAN),
+                edge(1, internal, -3.0),
+                edge(internal, output, 0.5),
+            ],
+        );
+        act.output_slots = vec![output];
+
+        let explanation = attribute_output(&act, 0, 4).expect("attribution");
+        assert_eq!(
+            explanation.method,
+            AttributionMethod::PathProduct {
+                depth: PATH_PRODUCT_DEPTH_CAP
+            }
+        );
+        assert_eq!(explanation.inputs.len(), 1);
+        let input = &explanation.inputs[0];
+        assert_eq!(input.input_index, 1);
+        assert!((input.weight - 0.5).abs() < f32::EPSILON);
+        assert!((input.contribution - 0.25).abs() < f32::EPSILON);
+        assert_eq!(explanation.non_finite_skipped, 1);
+    }
+
+    #[test]
+    fn attribution_reports_skipped_values_when_no_sensor_survives() {
+        let act = fixture(
+            vec![fixture_layer(&[0.5; INPUT_SIZE + 1])],
+            vec![edge(1, 0, f32::NAN)],
+        );
+        let explanation = attribute_output(&act, 0, 4).expect("attribution");
+        assert_eq!(
+            explanation.method,
+            AttributionMethod::Unavailable(AttributionUnavailable::UnsupportedTopology)
+        );
+        assert_eq!(explanation.non_finite_skipped, 1);
+        assert_eq!(explanation.inputs, [] as [InputAttribution; 0]);
+    }
+
+    #[test]
     fn unsupported_topology_is_named_not_silent() {
         // Edges exist but none touch output 3: the panel must say the topology
         // is unsupported, not "nothing drives this output".
@@ -1053,18 +1069,19 @@ mod tests {
 
     #[test]
     fn truncated_topology_refuses_partial_attribution() {
-        let act = BrainActivations {
-            layers: vec![fixture_layer(&[0.5; 32])],
-            connections: vec![edge(1, 0, 1.0)],
-            output_slots: Vec::new(),
-            truncated: true,
-        };
-        let explanation = attribute_output(&act, 0, 3).expect("attribution");
-        assert_eq!(
-            explanation.method,
-            AttributionMethod::Unavailable(AttributionUnavailable::TruncatedTopology)
-        );
-        assert_eq!(explanation.inputs.len(), 0);
+        for (layers, connections) in [
+            (vec![fixture_layer(&[0.5; 32])], vec![edge(1, 0, 1.0)]),
+            (Vec::new(), Vec::new()),
+        ] {
+            let mut act = fixture(layers, connections);
+            act.truncated = true;
+            let explanation = attribute_output(&act, 0, 3).expect("attribution");
+            assert_eq!(
+                explanation.method,
+                AttributionMethod::Unavailable(AttributionUnavailable::TruncatedTopology)
+            );
+            assert_eq!(explanation.inputs, [] as [InputAttribution; 0]);
+        }
     }
 
     #[test]

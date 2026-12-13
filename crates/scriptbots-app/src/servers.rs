@@ -39,21 +39,28 @@ use crate::command::CommandSubmit;
 use crate::control::{
     AgentScoreEntry, ApiSchemaDto, ApiVersionDto, AppliedInterventionDto, ArtifactMetadataDto,
     CheckpointBranchRequest, CheckpointBranchStatusDto, CheckpointCreateRequest,
-    CheckpointMetadataDto, CheckpointRetentionDto, CommandStatusDto, ConfigSnapshot, ControlError,
-    ControlHandle, DietClassDto, EventEntry, EventKind, ExperimentBatchStatusDto,
-    ExperimentComparisonDto, ExperimentCreateRequest, ExperimentExecutionCapacityDto,
-    ExperimentRetryFailedRequest, ExperimentRunArtifactsDto, ExperimentRunRecordDto,
-    ExperimentSummaryDto, ExperimentVariantDto, HydrologySnapshot, InterveneRequestBody,
-    InterventionsPollDto, KnobEntry, KnobUpdate, MAX_CHECKPOINT_BRANCH_ID_BYTES,
-    MAX_CHECKPOINT_BRANCH_KEY_BYTES, MAX_CHECKPOINT_BRANCH_NAME_BYTES,
-    MAX_CHECKPOINT_BRANCH_REQUEST_BYTES, MAX_CHECKPOINT_BRANCH_TICKS, MAX_STEP_BATCH,
+    CheckpointMetadataDto, CheckpointRetentionDto, CommandFailureDto, CommandStatusDto,
+    ConfigSnapshot, ControlError, ControlHandle, DietClassDto, EventEntry, EventKind,
+    ExperimentBatchStatusDto, ExperimentComparisonDto, ExperimentComparisonFamilyDto,
+    ExperimentCreateRequest, ExperimentExecutionCapacityDto, ExperimentRetryFailedRequest,
+    ExperimentRunArtifactsDto, ExperimentRunRecordDto, ExperimentSummaryDto, ExperimentVariantDto,
+    HydrologySnapshot, InterveneRequestBody, InterventionsPollDto, KnobEntry, KnobUpdate,
+    MAX_CHECKPOINT_BRANCH_ID_BYTES, MAX_CHECKPOINT_BRANCH_KEY_BYTES,
+    MAX_CHECKPOINT_BRANCH_NAME_BYTES, MAX_CHECKPOINT_BRANCH_REQUEST_BYTES,
+    MAX_CHECKPOINT_BRANCH_TICKS, MAX_STEP_BATCH, MAX_STEP_BATCH_ID_BYTES, MAX_STEP_BATCH_PAGE_SIZE,
     MapApplyAgentPolicy, MapApplyRequestBody, MapGenerateRequestBody, PaginatedArtifactsResponse,
     PaginatedCheckpointBranchesResponse, PaginatedCheckpointsResponse,
-    PaginatedExperimentsResponse, Scoreboard, SelectionModeDto, SelectionSnapshotDto,
-    SelectionStateDto, SimulationStatusDto, SpeedRequest, parse_intervention_command,
+    PaginatedExperimentsResponse, RemoteOwnerStatusDto, Scoreboard, SelectionModeDto,
+    SelectionSnapshotDto, SelectionStateDto, SimulationStatusDto, SpeedRequest, StepBatchDto,
+    StepBatchEntryDto, StepBatchPhase, StepBatchSubmissionState, parse_intervention_command,
     parse_map_artifact,
 };
-use crate::narrative_search::{NarrativeAroundQuery, NarrativeSearchHitDto, NarrativeSearchQuery};
+use crate::narrative_search::{
+    NarrativeAroundQuery, NarrativeIslandCatalogDto, NarrativeIslandCatalogEntryDto,
+    NarrativeIslandCatalogQuery, NarrativePopulationDto, NarrativePopulationQuery,
+    NarrativePopulationTickDto, NarrativeRunCatalogDto, NarrativeRunCatalogEntryDto,
+    NarrativeRunCatalogQuery, NarrativeSearchHitDto, NarrativeSearchQuery,
+};
 use crate::{ScenarioIdentityV0, ScenarioInterventionV1};
 use scriptbots_core::{
     AgentDebugInfo, AgentDebugQuery, AgentDebugSort, ConfigAuditEntry, Position, SelectionUpdate,
@@ -118,6 +125,7 @@ static WS_PROJECTION_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_WS_PROJECTIONS)));
 const LAB_SESSION_HEADER: &str = "x-scriptbots-session";
 const CHECKPOINT_CANVAS_SCHEMA: &str = "scriptbots.checkpoint-canvas.v1";
+const CHECKPOINT_REPLAY_SCHEMA: &str = "scriptbots.checkpoint-replay.v1";
 const MAX_CHECKPOINT_CANVAS_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 const CHECKPOINT_CANVAS_TIMEOUT: Duration = Duration::from_secs(30);
 // Reconstruction owns a separate world and can outlive a disconnected HTTP
@@ -1581,8 +1589,11 @@ impl From<ConfigAuditEntry> for ConfigAuditEntryView {
 #[serde(deny_unknown_fields)]
 pub struct StepRequestBody {
     #[serde(default = "default_step_count")]
+    #[schema(minimum = 1, maximum = 1)]
     pub count: u64,
 }
+
+const SINGLE_STEP_REQUIRED_MESSAGE: &str = "count > 1 requires a retained step batch: reserve with /api/control/step-batches, retain its batch_id, then advance that exact identity";
 
 fn default_step_count() -> u64 {
     1
@@ -1602,7 +1613,32 @@ fn parse_step_count(bytes: &[u8]) -> Result<u64, AppError> {
     // Decode the original object so duplicate fields cannot collapse in Value.
     let body: StepRequestBody = serde_json::from_slice(bytes)
         .map_err(|error| AppError::bad_request(format!("invalid step request payload: {error}")))?;
+    if body.count > 1 {
+        return Err(AppError::bad_request(SINGLE_STEP_REQUIRED_MESSAGE));
+    }
     Ok(body.count)
+}
+
+/// Reserve a bounded, process-scoped batch before admitting any scientific step.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateStepBatchRequestBody {
+    pub count: u64,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, IntoParams, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StepBatchPageQuery {
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default = "default_step_batch_page_limit")]
+    pub limit: usize,
+}
+
+const fn default_step_batch_page_limit() -> usize {
+    MAX_STEP_BATCH_PAGE_SIZE
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -1690,6 +1726,9 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
         get_events_tail,
         get_narrative_search,
         get_narrative_around,
+        get_narrative_runs,
+        get_narrative_islands,
+        get_narrative_population,
         get_scoreboard,
         get_agents_debug,
         get_agent_inspection,
@@ -1710,7 +1749,11 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
         post_control_speed,
         post_control_shutdown,
         get_control_status,
+        post_step_batch,
+        post_step_batch_advance,
+        get_step_batch,
         get_status,
+        get_v1_owner_status,
         get_selection,
         get_interventions,
         post_map_generate,
@@ -1728,6 +1771,7 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
         get_v1_experiment_by_id,
         get_v1_experiment_run_artifacts,
         post_v1_experiment_compare,
+        post_v1_experiment_compare_family,
         post_v1_experiment_cancel,
         post_v1_experiment_resume,
         post_v1_experiment_retry_failed,
@@ -1735,6 +1779,10 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
         get_v1_checkpoints,
         get_v1_checkpoint_by_id,
         get_v1_checkpoint_canvas,
+        get_v1_checkpoint_replay,
+        get_v1_checkpoint_replay_package,
+        post_v1_replay_package,
+        get_v1_replay_source,
         post_v1_checkpoint_branches,
         get_v1_checkpoint_branches,
         get_v1_checkpoint_branch,
@@ -1759,6 +1807,12 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
             TerminalScreenshotFormat,
             EventEntry,
             NarrativeSearchHitDto,
+            NarrativeRunCatalogDto,
+            NarrativeRunCatalogEntryDto,
+            NarrativeIslandCatalogDto,
+            NarrativeIslandCatalogEntryDto,
+            NarrativePopulationDto,
+            NarrativePopulationTickDto,
             EventKind,
             DietClassDto,
             SelectionStateDto,
@@ -1773,10 +1827,18 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
             AgentDebugEntryDto,
             PositionDto,
             SelectionUpdateRequestBody,
+            CommandFailureDto,
             CommandStatusDto,
+            StepBatchDto,
+            StepBatchEntryDto,
+            StepBatchPhase,
+            StepBatchSubmissionState,
+            CreateStepBatchRequestBody,
+            StepBatchPageQuery,
             StepRequestBody,
             SpeedRequestBody,
             SimulationStatusDto,
+            RemoteOwnerStatusDto,
             MapGenerateRequestBody,
             MapApplyRequestBody,
             MapApplyAgentPolicy,
@@ -1792,11 +1854,15 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
             ExperimentBatchStatusDto,
             ExperimentComparisonRequest,
             ExperimentComparisonDto,
+            ExperimentComparisonFamilyRequest,
+            ExperimentComparisonFamilyDto,
             ExperimentExecutionCapacityDto,
             ExperimentSummaryDto,
             CheckpointCreateRequest,
             CheckpointMetadataDto,
             CheckpointCanvasResponse,
+            CheckpointReplayResponse,
+            CheckpointReplayVerification,
             CheckpointRetentionDto,
             CheckpointBranchRequest,
             CheckpointBranchStatusDto,
@@ -1908,7 +1974,8 @@ impl From<ControlError> for AppError {
                 Self::service_unavailable(ControlError::ExperimentShuttingDown.to_string())
             }
             ControlError::ExperimentWorkerFailed(message) => Self::internal(message),
-            capacity @ ControlError::ExperimentCapacity(_) => {
+            capacity @ (ControlError::ExperimentCapacity(_)
+            | ControlError::StepBatchCapacity(_)) => {
                 Self::service_unavailable(capacity.to_string())
             }
             busy @ ControlError::ExperimentComparisonBusy => {
@@ -1948,6 +2015,17 @@ impl From<ControlError> for AppError {
                 crate::narrative_search::NarrativeSearchError::Storage(err) => {
                     Self::internal(err.to_string())
                 }
+                error
+                @ crate::narrative_search::NarrativeSearchError::CatalogResponseTooLarge {
+                    ..
+                } => Self::service_unavailable(error.to_string()),
+                crate::narrative_search::NarrativeSearchError::CatalogEncoding(message)
+                | crate::narrative_search::NarrativeSearchError::InvalidIslandCatalogResponse(
+                    message,
+                )
+                | crate::narrative_search::NarrativeSearchError::InvalidPopulationResponse(
+                    message,
+                ) => Self::internal(message),
                 other => Self::bad_request(other.to_string()),
             },
         }
@@ -2533,7 +2611,8 @@ async fn stream_ticks_ws(ws: WebSocketUpgrade, State(state): State<ApiState>) ->
 struct WsControlRequest {
     #[serde(default = "ws_control_protocol_version")]
     protocol_version: u16,
-    /// Also the canonical host idempotency key for a mutating command.
+    /// Also the canonical host idempotency key for a single mutating command.
+    /// Batch requests use this only for correlation and carry their own retry identity.
     #[serde(default)]
     request_id: Option<String>,
     command: String,
@@ -2541,6 +2620,22 @@ struct WsControlRequest {
     speed: Option<f32>,
     #[serde(default)]
     command_id: Option<String>,
+    #[serde(default)]
+    count: Option<u64>,
+    #[serde(default)]
+    batch_id: Option<String>,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    expected_config_revision: Option<String>,
+    #[serde(default)]
+    rules: Option<scriptbots_core::ControlSettings>,
 }
 
 const fn ws_control_protocol_version() -> u16 {
@@ -2559,6 +2654,7 @@ struct WsControlReply {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WsControlOutcome {
     Receipt { receipt: CommandStatusDto },
+    StepBatch { batch: StepBatchDto },
     Error { status: u16, message: String },
 }
 
@@ -2592,8 +2688,21 @@ fn parse_ws_control_message(text: &str) -> Result<WsControlRequest, AppError> {
             command: text.to_ascii_lowercase(),
             speed: None,
             command_id: None,
+            count: None,
+            batch_id: None,
+            offset: None,
+            limit: None,
+            idempotency_key: None,
+            session_id: None,
+            expected_config_revision: None,
+            rules: None,
         }
     } else {
+        if !text.starts_with('{') {
+            return Err(AppError::bad_request(
+                "WebSocket control requests must be JSON objects or a plain pause, resume or step",
+            ));
+        }
         serde_json::from_str::<WsControlRequest>(text).map_err(|error| {
             AppError::bad_request(format!("invalid WebSocket control request: {error}"))
         })?
@@ -2612,26 +2721,158 @@ fn parse_ws_control_message(text: &str) -> Result<WsControlRequest, AppError> {
             ));
         }
     }
+    if text.starts_with('{') {
+        // Recovery and pause-rule changes have exact shapes. Check presence as
+        // well as decoded Options so unrelated null fields cannot bypass them.
+        let fields: serde_json::Map<String, Value> =
+            serde_json::from_str(text).map_err(|error| {
+                AppError::bad_request(format!("invalid WebSocket control request: {error}"))
+            })?;
+        let valid_fields = if request.command == "status_by_key" {
+            fields.len() == 5
+                && [
+                    "protocol_version",
+                    "request_id",
+                    "command",
+                    "idempotency_key",
+                    "session_id",
+                ]
+                .iter()
+                .all(|field| fields.contains_key(*field))
+        } else if request.command == "pause_rules" {
+            let required = [
+                "protocol_version",
+                "request_id",
+                "command",
+                "session_id",
+                "expected_config_revision",
+                "rules",
+            ];
+            let rule_fields = [
+                "auto_pause_on_spike_hit",
+                "auto_pause_age_above",
+                "auto_pause_population_below",
+            ];
+            fields.len() == required.len()
+                && required.iter().all(|field| fields.contains_key(*field))
+                && fields.get("request_id").and_then(Value::as_str) == request.request_id.as_deref()
+                && fields
+                    .get("rules")
+                    .and_then(Value::as_object)
+                    .is_some_and(|rules| {
+                        rules.len() == rule_fields.len()
+                            && rule_fields.iter().all(|field| rules.contains_key(*field))
+                    })
+        } else {
+            !["session_id", "expected_config_revision", "rules"]
+                .iter()
+                .any(|field| fields.contains_key(*field))
+        };
+        if !valid_fields {
+            return Err(AppError::bad_request(
+                "status_by_key requires only its exact recovery fields; pause_rules requires protocol_version, request_id, command, session_id, expected_config_revision and all three rules; other controls cannot carry pause-rule or session fields",
+            ));
+        }
+    }
+    let no_batch_fields = request.count.is_none()
+        && request.batch_id.is_none()
+        && request.offset.is_none()
+        && request.limit.is_none()
+        && request.idempotency_key.is_none();
+    let no_single_fields = request.speed.is_none() && request.command_id.is_none();
+    let valid_batch_id = request
+        .batch_id
+        .as_ref()
+        .is_some_and(|id| !id.is_empty() && id.len() <= MAX_STEP_BATCH_ID_BYTES);
     let valid_shape = match request.command.as_str() {
-        "pause" | "resume" | "step" => request.speed.is_none() && request.command_id.is_none(),
+        "pause" | "resume" | "step" => no_single_fields && no_batch_fields,
+        "pause_rules" => {
+            no_single_fields
+                && no_batch_fields
+                && request.request_id.is_some()
+                && request.rules.is_some()
+                && [
+                    request.session_id.as_deref(),
+                    request.expected_config_revision.as_deref(),
+                ]
+                .iter()
+                .all(|value| {
+                    value.is_some_and(|value| {
+                        value
+                            .parse::<u64>()
+                            .is_ok_and(|number| number.to_string() == value)
+                    })
+                })
+        }
         "speed" => {
-            request
-                .speed
-                .is_some_and(|speed| speed.is_finite() && speed >= 0.0)
+            no_batch_fields
+                && request
+                    .speed
+                    .is_some_and(|speed| speed.is_finite() && speed >= 0.0)
                 && request.command_id.is_none()
         }
         "status" => {
-            request.speed.is_none()
+            no_batch_fields
+                && request.speed.is_none()
                 && request
                     .command_id
                     .as_ref()
                     .is_some_and(|id| !id.is_empty() && id.len() <= 128)
         }
+        "status_by_key" => {
+            no_single_fields
+                && request.count.is_none()
+                && request.batch_id.is_none()
+                && request.offset.is_none()
+                && request.limit.is_none()
+                && request
+                    .request_id
+                    .as_ref()
+                    .zip(request.idempotency_key.as_ref())
+                    .is_some_and(|(request_id, key)| {
+                        request_id != key && !key.is_empty() && key.len() <= 1024
+                    })
+                && request.session_id.as_ref().is_some_and(|session| {
+                    session
+                        .parse::<u64>()
+                        .is_ok_and(|value| value.to_string() == session.as_str())
+                })
+        }
+        "step_batch_create" => {
+            no_single_fields
+                && request
+                    .count
+                    .is_some_and(|count| (1..=MAX_STEP_BATCH).contains(&count))
+                && request.batch_id.is_none()
+                && request.offset.is_none()
+                && request.limit.is_none()
+                && request
+                    .idempotency_key
+                    .as_ref()
+                    .is_none_or(|key| !key.is_empty() && key.len() <= 1024)
+        }
+        "step_batch_advance" => {
+            no_single_fields
+                && valid_batch_id
+                && request.count.is_none()
+                && request.offset.is_none()
+                && request.limit.is_none()
+                && request.idempotency_key.is_none()
+        }
+        "step_batch_status" => {
+            no_single_fields
+                && valid_batch_id
+                && request.count.is_none()
+                && request.idempotency_key.is_none()
+                && request
+                    .limit
+                    .is_none_or(|limit| (1..=MAX_STEP_BATCH_PAGE_SIZE).contains(&limit))
+        }
         _ => false,
     };
     if !valid_shape {
         return Err(AppError::bad_request(
-            "expected pause, resume, step, speed with a finite nonnegative speed, or status with command_id; unrelated command fields are refused",
+            "invalid control command fields; step batches use step_batch_create with count, or step_batch_advance/step_batch_status with only the retained batch_id and optional status pagination",
         ));
     }
     Ok(request)
@@ -2650,24 +2891,82 @@ async fn apply_ws_control_message(handle: ControlHandle, text: String) -> WsCont
             "resume" => ControlCommand::Resume,
             "step" => ControlCommand::Step,
             "speed" => ControlCommand::SetSpeed(request.speed.expect("validated speed")),
+            "pause_rules" => {
+                return handle
+                    .set_pause_rules(
+                        request.rules.expect("validated pause rules"),
+                        request.session_id.as_deref().expect("validated owner session"),
+                        request
+                            .expected_config_revision
+                            .as_deref()
+                            .expect("validated config revision"),
+                        request.request_id.as_deref().expect("validated original key"),
+                    )
+                    .map(|receipt| WsControlOutcome::Receipt { receipt });
+            }
             "status" => {
                 let command_id = request.command_id.as_deref().expect("validated command id");
-                return handle.command_status(command_id)?.ok_or_else(|| {
-                    ControlError::NotFound(format!("command '{command_id}' is not retained"))
-                });
+                return handle
+                    .command_status(command_id)?
+                    .ok_or_else(|| {
+                        ControlError::NotFound(format!("command '{command_id}' is not retained"))
+                    })
+                    .map(|receipt| WsControlOutcome::Receipt { receipt });
+            }
+            "status_by_key" => {
+                let key = request
+                    .idempotency_key
+                    .as_deref()
+                    .expect("validated original command key");
+                return handle
+                    .command_status_by_key(
+                        key,
+                        request.session_id.as_deref().expect("validated owner session"),
+                    )?
+                    .ok_or_else(|| {
+                        ControlError::NotFound(
+                            "command receipt is not retained; absence does not authorize resubmission"
+                                .to_owned(),
+                        )
+                    })
+                    .map(|receipt| WsControlOutcome::Receipt { receipt });
+            }
+            "step_batch_create" => {
+                return handle
+                    .create_step_batch(
+                        request.count.expect("validated batch count"),
+                        request.idempotency_key.as_deref(),
+                    )
+                    .map(|batch| WsControlOutcome::StepBatch { batch });
+            }
+            "step_batch_advance" => {
+                return handle
+                    .advance_step_batch(request.batch_id.as_deref().expect("validated batch id"))
+                    .map(|batch| WsControlOutcome::StepBatch { batch });
+            }
+            "step_batch_status" => {
+                return handle
+                    .step_batch_status(
+                        request.batch_id.as_deref().expect("validated batch id"),
+                        request.offset.unwrap_or(0),
+                        request.limit.unwrap_or(MAX_STEP_BATCH_PAGE_SIZE),
+                    )
+                    .map(|batch| WsControlOutcome::StepBatch { batch });
             }
             _ => unreachable!("validated WebSocket command"),
         };
-        // The host owns retry identity and conflicting-payload refusal. A reconnect
-        // must not create a second Step after the first receipt was lost.
-        handle.submit_command(command, request.request_id.as_deref())
+        // Mutations retain the original client key. Recovery uses the read-only
+        // status paths above: missing owner history must not execute another Step.
+        handle
+            .submit_command(command, request.request_id.as_deref())
+            .map(|receipt| WsControlOutcome::Receipt { receipt })
     })
     .await;
     match outcome {
-        Ok(receipt) => WsControlReply {
+        Ok(outcome) => WsControlReply {
             protocol_version: WS_CONTROL_PROTOCOL_VERSION,
             request_id,
-            outcome: WsControlOutcome::Receipt { receipt },
+            outcome,
         },
         Err(error) => WsControlReply::error(request_id, error),
     }
@@ -3396,6 +3695,75 @@ async fn get_events_tail(
     Ok(Json(events))
 }
 
+#[utoipa::path(
+    get,
+    path = "/api/narrative/runs",
+    tag = "control",
+    params(NarrativeRunCatalogQuery),
+    responses(
+        (status = 200, body = NarrativeRunCatalogDto),
+        (status = 400, body = ErrorResponse),
+        (status = 409, body = ErrorResponse),
+        (status = 503, body = ErrorResponse)
+    )
+)]
+async fn get_narrative_runs(
+    State(state): State<ApiState>,
+    axum::extract::Query(query): axum::extract::Query<NarrativeRunCatalogQuery>,
+) -> Result<Json<NarrativeRunCatalogDto>, AppError> {
+    let page = run_control(ControlWorkLane::Work, move || {
+        state.handle.narrative_runs(query)
+    })
+    .await?;
+    Ok(Json(page))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/narrative/islands",
+    tag = "control",
+    params(NarrativeIslandCatalogQuery),
+    responses(
+        (status = 200, body = NarrativeIslandCatalogDto),
+        (status = 400, body = ErrorResponse),
+        (status = 409, body = ErrorResponse),
+        (status = 503, body = ErrorResponse)
+    )
+)]
+async fn get_narrative_islands(
+    State(state): State<ApiState>,
+    axum::extract::Query(query): axum::extract::Query<NarrativeIslandCatalogQuery>,
+) -> Result<Json<NarrativeIslandCatalogDto>, AppError> {
+    let page = run_control(ControlWorkLane::Work, move || {
+        state.handle.narrative_islands(query)
+    })
+    .await?;
+    Ok(Json(page))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/narrative/population",
+    tag = "control",
+    params(NarrativePopulationQuery),
+    responses(
+        (status = 200, body = NarrativePopulationDto),
+        (status = 400, body = ErrorResponse),
+        (status = 409, body = ErrorResponse),
+        (status = 503, body = ErrorResponse)
+    )
+)]
+async fn get_narrative_population(
+    State(state): State<ApiState>,
+    axum::extract::Query(query): axum::extract::Query<NarrativePopulationQuery>,
+) -> Result<Json<NarrativePopulationDto>, AppError> {
+    let page = run_control(ControlWorkLane::Work, move || {
+        state.handle.narrative_population(query)
+    })
+    .await?;
+    Ok(Json(page))
+}
+
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct NarrativeSearchQueryParams {
     /// Full-text search query (e.g. population, extinction, drought)
@@ -3411,6 +3779,8 @@ pub struct NarrativeSearchQueryParams {
     pub limit: Option<usize>,
     /// Stored run ID (32 lowercase hex characters); required for a multi-run database.
     pub run_id: Option<String>,
+    /// Restrict persisted results to one island; live memory has no island identity.
+    pub island_id: Option<u32>,
 }
 
 #[utoipa::path(
@@ -3435,6 +3805,7 @@ async fn get_narrative_search(
         to_tick: params.to,
         limit: params.limit,
         run_id: params.run_id,
+        island_id: params.island_id,
     };
     let hits = run_control(ControlWorkLane::Work, move || {
         state.handle.narrative_search(query)
@@ -3449,6 +3820,8 @@ pub struct NarrativeAroundQueryParams {
     pub window: Option<u64>,
     /// Stored run ID (32 lowercase hex characters); required for a multi-run database.
     pub run_id: Option<String>,
+    /// Restrict persisted results to one island; live memory has no island identity.
+    pub island_id: Option<u32>,
 }
 
 #[utoipa::path(
@@ -3474,6 +3847,7 @@ async fn get_narrative_around(
         tick,
         window: params.window,
         run_id: params.run_id,
+        island_id: params.island_id,
     };
     let hits = run_control(ControlWorkLane::Work, move || {
         state.handle.narrative_around(query)
@@ -4046,6 +4420,111 @@ async fn get_control_status(
 
 #[utoipa::path(
     post,
+    path = "/api/control/step-batches",
+    tag = "control",
+    request_body = CreateStepBatchRequestBody,
+    responses(
+        (status = 200, description = "Retained reservation; no scientific step is submitted", body = StepBatchDto),
+        (status = 400, body = ErrorResponse),
+        (status = 409, body = ErrorResponse),
+        (status = 503, body = ErrorResponse)
+    )
+)]
+async fn post_step_batch(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<Json<StepBatchDto>, AppError> {
+    require_lab_session(&headers, state.handle.session_id())?;
+    require_json_content_type(&headers, &bytes)?;
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(AppError::bad_request(
+            "step batch reservation requires a JSON object",
+        ));
+    }
+    let request: CreateStepBatchRequestBody = serde_json::from_slice(&bytes).map_err(|error| {
+        AppError::bad_request(format!("invalid step batch reservation: {error}"))
+    })?;
+    let batch = run_control(ControlWorkLane::Command, move || {
+        state
+            .handle
+            .create_step_batch(request.count, request.idempotency_key.as_deref())
+    })
+    .await?;
+    Ok(Json(batch))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/control/step-batches/{batch_id}/advance",
+    tag = "control",
+    params(("batch_id" = String, Path, description = "Exact retained batch identity")),
+    request_body(content = Option<String>, content_type = "text/plain", description = "Leave empty. Only whitespace is accepted."),
+    responses(
+        (status = 200, description = "Bounded progress and the last attempted constituent; resume only this identity", body = StepBatchDto),
+        (status = 400, body = ErrorResponse),
+        (status = 404, body = ErrorResponse),
+        (status = 503, body = ErrorResponse)
+    )
+)]
+async fn post_step_batch_advance(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    axum::extract::Path(batch_id): axum::extract::Path<String>,
+    bytes: axum::body::Bytes,
+) -> Result<Json<StepBatchDto>, AppError> {
+    require_lab_session(&headers, state.handle.session_id())?;
+    if !bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(AppError::bad_request(
+            "batch advance accepts an empty body and only the retained batch identity",
+        ));
+    }
+    let batch = run_control(ControlWorkLane::Command, move || {
+        state.handle.advance_step_batch(&batch_id)
+    })
+    .await?;
+    Ok(Json(batch))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/control/step-batches/{batch_id}",
+    tag = "control",
+    params(
+        ("batch_id" = String, Path, description = "Exact retained batch identity"),
+        StepBatchPageQuery
+    ),
+    responses(
+        (status = 200, description = "Bounded retained receipts; reading never submits a step", body = StepBatchDto),
+        (status = 400, body = ErrorResponse),
+        (status = 404, body = ErrorResponse),
+        (status = 503, body = ErrorResponse)
+    )
+)]
+async fn get_step_batch(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    axum::extract::Path(batch_id): axum::extract::Path<String>,
+    page: Result<
+        axum::extract::Query<StepBatchPageQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Result<Json<StepBatchDto>, AppError> {
+    require_lab_session(&headers, state.handle.session_id())?;
+    let axum::extract::Query(page) = page.map_err(|error| {
+        AppError::bad_request(format!("invalid step batch pagination: {error}"))
+    })?;
+    let batch = run_control(ControlWorkLane::Command, move || {
+        state
+            .handle
+            .step_batch_status(&batch_id, page.offset, page.limit)
+    })
+    .await?;
+    Ok(Json(batch))
+}
+
+#[utoipa::path(
+    post,
     path = "/api/pause",
     tag = "control",
     responses((status = 200, body = CommandStatusDto))
@@ -4322,10 +4801,8 @@ async fn post_step(
 ) -> Result<Json<CommandStatusDto>, AppError> {
     require_json_content_type(&headers, &bytes)?;
     let count = parse_step_count(&bytes)?;
-    // `step_count` submits `count` commands and returns the LAST receipt. The
-    // reported id therefore identifies the final step, not the batch; a caller
-    // polling it learns about that one command. Saying so beats implying the
-    // receipt covers all of them.
+    // A single step keeps its command receipt. Multi-step callers must reserve
+    // a batch and advance its exact identity so partial progress remains visible.
     let key = idempotency_key(&headers);
     let status = run_control(ControlWorkLane::Command, move || {
         state.handle.step_count(count, key.as_deref())
@@ -4362,6 +4839,30 @@ async fn post_speed(
 )]
 async fn get_status(State(state): State<ApiState>) -> Result<Json<SimulationStatusDto>, AppError> {
     let status = run_control(ControlWorkLane::Command, move || state.handle.status()).await?;
+    Ok(Json(status))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/owner/status",
+    tag = "control",
+    params(
+        ("X-ScriptBots-Session" = Option<String>, Header, description = "Exact canonical decimal host session negotiated by the browser stream")
+    ),
+    responses(
+        (status = 200, description = "Read-only canonical owner health with exact decimal identities and bounded diagnostics", body = RemoteOwnerStatusDto),
+        (status = 400, description = "Malformed expected owner identity"),
+        (status = 409, description = "Expected owner session differs from this host"),
+        (status = 503, description = "Owner observation temporarily unavailable")
+    )
+)]
+async fn get_v1_owner_status(
+    State(state): State<ApiState>,
+) -> Result<Json<RemoteOwnerStatusDto>, AppError> {
+    let status = run_control(ControlWorkLane::Command, move || {
+        state.handle.remote_owner_status()
+    })
+    .await?;
     Ok(Json(status))
 }
 
@@ -4534,6 +5035,32 @@ struct McpExperimentComparisonRequest {
     metric: String,
 }
 
+/// Compare a bounded rectangular family with one joint multiplicity correction.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct ExperimentComparisonFamilyRequest {
+    /// Exact variant ID used as the control arm for every comparison.
+    baseline_variant: String,
+    /// One to seven distinct non-baseline variants, in the report's arm order.
+    challenger_variants: Vec<String>,
+    /// Distinct canonical endpoints, in the report's metric order.
+    metrics: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpExperimentComparisonFamilyRequest {
+    experiment_id: String,
+    baseline_variant: String,
+    challenger_variants: Vec<String>,
+    metrics: Vec<String>,
+}
+
+// Pair and family requests share ingress capacity. The canonical control service
+// separately holds its analysis lease across every transport and saved-run read.
+static EXPERIMENT_COMPARISON_REQUEST_SLOT: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(1);
+
 #[utoipa::path(
     post,
     path = "/api/v1/experiments/{experiment_id}/compare",
@@ -4560,8 +5087,7 @@ async fn post_v1_experiment_compare(
     // occupied. The shared control service separately bounds actual analysis
     // across HTTP and terminal callers. Hold this permit in the worker so a
     // dropped HTTP response cannot release admission while work still runs.
-    static REQUEST_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let permit = REQUEST_SLOT.try_acquire().map_err(|_| {
+    let permit = EXPERIMENT_COMPARISON_REQUEST_SLOT.try_acquire().map_err(|_| {
         AppError::service_unavailable(
             "an experiment comparison request is already waiting or running; retry after it finishes",
         )
@@ -4577,6 +5103,52 @@ async fn post_v1_experiment_compare(
     })
     .await?;
     Ok(Json(comparison))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/experiments/{experiment_id}/compare-family",
+    tag = "experiments",
+    params(("experiment_id" = String, Path, description = "Unique experiment identifier")),
+    request_body = ExperimentComparisonFamilyRequest,
+    responses(
+        (status = 200, description = "Complete verified challenger-by-metric family with joint correction and exact source provenance; single-seed results are descriptive only", body = ExperimentComparisonFamilyDto),
+        (status = 400, description = "Invalid or duplicate variants/metrics, empty selection, or more than seven challengers"),
+        (status = 404, description = "Experiment or selected variant not found"),
+        (status = 409, description = "Incomplete cohort or unavailable endpoint metric"),
+        (status = 413, description = "Request exceeds 4 KiB or response exceeds 256 KiB"),
+        (status = 422, description = "Malformed request fields"),
+        (status = 500, description = "Saved status or artifact evidence failed verification"),
+        (status = 503, description = "Comparison capacity is already in use")
+    )
+)]
+async fn post_v1_experiment_compare_family(
+    State(state): State<ApiState>,
+    axum::extract::Path(experiment_id): axum::extract::Path<String>,
+    Json(body): Json<ExperimentComparisonFamilyRequest>,
+) -> Result<Json<ExperimentComparisonFamilyDto>, AppError> {
+    let permit = EXPERIMENT_COMPARISON_REQUEST_SLOT.try_acquire().map_err(|_| {
+        AppError::service_unavailable(
+            "an experiment comparison request is already waiting or running; retry after it finishes",
+        )
+    })?;
+    let family = run_control(ControlWorkLane::Work, move || {
+        let _permit = permit;
+        let challengers = body
+            .challenger_variants
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let metrics = body.metrics.iter().map(String::as_str).collect::<Vec<_>>();
+        state.handle.compare_experiment_family(
+            &experiment_id,
+            &body.baseline_variant,
+            &challengers,
+            &metrics,
+        )
+    })
+    .await?;
+    Ok(Json(family))
 }
 
 #[utoipa::path(
@@ -4742,17 +5314,73 @@ struct CheckpointCanvasQuery {
 
 impl CheckpointCanvasQuery {
     fn session(&self) -> Result<scriptbots_runtime::HostSessionId, AppError> {
-        self.session_id
-            .parse::<u64>()
-            .ok()
-            .filter(|value| value.to_string() == self.session_id)
+        checkpoint_query_decimal(&self.session_id, "checkpoint canvas session_id")
             .map(scriptbots_runtime::HostSessionId::new)
-            .ok_or_else(|| {
-                AppError::bad_request(
-                    "checkpoint canvas session_id must be a canonical u64 decimal string",
-                )
-            })
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointReplayQuery {
+    session_id: String,
+    target_tick: String,
+}
+
+impl CheckpointReplayQuery {
+    fn target_for(
+        &self,
+        handle: &ControlHandle,
+    ) -> Result<(scriptbots_runtime::HostSessionId, u64), AppError> {
+        let session = scriptbots_runtime::HostSessionId::new(checkpoint_query_decimal(
+            &self.session_id,
+            "checkpoint replay session_id",
+        )?);
+        let tick = checkpoint_query_decimal(&self.target_tick, "checkpoint replay target_tick")?;
+        if handle.session_id() != session {
+            return Err(AppError::conflict(
+                "checkpoint replay host session changed; reconnect before reviewing history",
+            ));
+        }
+        Ok((session, tick))
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/replay/source",
+    tag = "checkpoints",
+    params(
+        ("session_id" = String, Query, description = "Exact decimal session of the connected owner"),
+        ("target_tick" = String, Query, description = "Exact decimal historical tick"),
+        ("X-ScriptBots-Session" = Option<String>, Header, description = "Session negotiated by the remote stream")
+    ),
+    responses(
+        (status = 200, description = "Nearest acknowledged checkpoint at or before the target; replay still verifies the artifact and interval", body = CheckpointMetadataDto),
+        (status = 400, description = "Invalid session or target tick"),
+        (status = 404, description = "No acknowledged source at or before that tick"),
+        (status = 409, description = "The owner session changed")
+    )
+)]
+async fn get_v1_replay_source(
+    State(state): State<ApiState>,
+    axum::extract::Query(query): axum::extract::Query<CheckpointReplayQuery>,
+) -> Result<Json<CheckpointMetadataDto>, AppError> {
+    let (_, target_tick) = query.target_for(&state.handle)?;
+    let source = run_control(ControlWorkLane::Work, move || {
+        state.handle.event_replay_source(target_tick)
+    })
+    .await?;
+    Ok(Json(source))
+}
+
+fn checkpoint_query_decimal(value: &str, field: &str) -> Result<u64, AppError> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|parsed| parsed.to_string() == value)
+        .ok_or_else(|| {
+            AppError::bad_request(format!("{field} must be a canonical u64 decimal string"))
+        })
 }
 
 /// A verified saved scientific cut, distinct from a live owner publication.
@@ -4764,6 +5392,31 @@ struct CheckpointCanvasResponse {
     schema: String,
     source_session_id: String,
     checkpoint: CheckpointMetadataDto,
+    frame_base64: String,
+}
+
+/// Evidence for the returned target, without claiming an unobserved target digest.
+#[derive(Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum CheckpointReplayVerification {
+    SavedCut,
+    CapturedInterval {
+        #[serde(rename = "verifiedThroughTick")]
+        verified_through_tick: String,
+        #[serde(rename = "capturedCurrentDigest")]
+        captured_current_digest: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CheckpointReplayResponse {
+    schema: String,
+    source_session_id: String,
+    checkpoint: CheckpointMetadataDto,
+    target_tick: String,
+    max_verification_ticks: String,
+    verification: CheckpointReplayVerification,
     frame_base64: String,
 }
 
@@ -4785,8 +5438,6 @@ fn checkpoint_canvas_response(
     checkpoint_id: &str,
     expected_session: scriptbots_runtime::HostSessionId,
 ) -> Result<CheckpointCanvasResponse, AppError> {
-    use scriptbots_runtime::remote::{RemoteEnvironmentSnapshot, RemoteFramePayload};
-
     if handle.session_id() != expected_session {
         return Err(AppError::conflict(
             "checkpoint canvas host session changed; reconnect before reviewing saved worlds",
@@ -4803,16 +5454,7 @@ fn checkpoint_canvas_response(
             "checkpoint canvas does not match its requested owner and saved scientific cut",
         ));
     }
-    let environment =
-        RemoteEnvironmentSnapshot::capture(&snapshot).map_err(checkpoint_canvas_protocol_error)?;
-    let frame = RemoteFrame {
-        identity: snapshot.as_ref().into(),
-        playback: snapshot.playback,
-        coalesced_publications: 0,
-        environment: Some(Arc::new(environment)),
-        payload: RemoteFramePayload::Canvas(snapshot.world.clone()),
-    };
-    let bytes = encode_remote_frame(&frame).map_err(checkpoint_canvas_protocol_error)?;
+    let frame_base64 = encode_checkpoint_canvas(&snapshot)?;
     if handle.session_id() != expected_session {
         return Err(AppError::conflict(
             "checkpoint canvas host session changed during reconstruction",
@@ -4822,8 +5464,165 @@ fn checkpoint_canvas_response(
         schema: CHECKPOINT_CANVAS_SCHEMA.to_owned(),
         source_session_id: expected_session.get().to_string(),
         checkpoint,
-        frame_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        frame_base64,
     })
+}
+
+fn encode_checkpoint_canvas(snapshot: &RenderSnapshot) -> Result<String, AppError> {
+    use scriptbots_runtime::remote::{RemoteEnvironmentSnapshot, RemoteFramePayload};
+
+    let environment =
+        RemoteEnvironmentSnapshot::capture(snapshot).map_err(checkpoint_canvas_protocol_error)?;
+    let frame = RemoteFrame {
+        identity: snapshot.into(),
+        playback: snapshot.playback,
+        coalesced_publications: 0,
+        environment: Some(Arc::new(environment)),
+        payload: RemoteFramePayload::Canvas(snapshot.world.clone()),
+    };
+    let bytes = encode_remote_frame(&frame).map_err(checkpoint_canvas_protocol_error)?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn checkpoint_replay_response(
+    handle: &ControlHandle,
+    checkpoint_id: &str,
+    expected_session: scriptbots_runtime::HostSessionId,
+    target_tick: u64,
+) -> Result<CheckpointReplayResponse, AppError> {
+    use scriptbots_runtime::lab_workflows::LabReplayVerification;
+
+    let (checkpoint, review) = handle
+        .replay_canvas_from_checkpoint_bounded(expected_session, checkpoint_id, target_tick)
+        .map_err(AppError::from)?;
+    if review.snapshot.session_id != expected_session
+        || review.snapshot.world.tick != target_tick
+        || review.checkpoint_id != checkpoint_id
+        || review.base_tick != checkpoint.tick
+    {
+        return Err(AppError::conflict(
+            "checkpoint replay differs from its selected source or requested target",
+        ));
+    }
+    let verification = match review.verification {
+        LabReplayVerification::SavedCut => CheckpointReplayVerification::SavedCut,
+        LabReplayVerification::CapturedInterval {
+            verified_through_tick,
+            captured_current_digest,
+        } => CheckpointReplayVerification::CapturedInterval {
+            verified_through_tick: verified_through_tick.to_string(),
+            captured_current_digest,
+        },
+    };
+    let response = replay_observation(checkpoint, &review.snapshot, verification)?;
+    if handle.session_id() != expected_session {
+        return Err(AppError::conflict(
+            "checkpoint replay host session changed during reconstruction",
+        ));
+    }
+    Ok(response)
+}
+
+fn replay_observation(
+    checkpoint: CheckpointMetadataDto,
+    snapshot: &RenderSnapshot,
+    verification: CheckpointReplayVerification,
+) -> Result<CheckpointReplayResponse, AppError> {
+    Ok(CheckpointReplayResponse {
+        schema: CHECKPOINT_REPLAY_SCHEMA.to_owned(),
+        source_session_id: snapshot.session_id.get().to_string(),
+        checkpoint,
+        target_tick: snapshot.world.tick.to_string(),
+        max_verification_ticks: crate::control::MAX_EVENT_REVIEW_TICKS.to_string(),
+        verification,
+        frame_base64: encode_checkpoint_canvas(snapshot)?,
+    })
+}
+
+/// Re-execute a portable interval without a host and encode the selected tick
+/// in the same bounded observation format that the browser Lab already opens.
+pub fn portable_replay_observation(package: &[u8], target_tick: u64) -> anyhow::Result<Vec<u8>> {
+    let review = crate::control::seek_portable_replay(package, target_tick)?;
+    let observation = portable_observation(review, Some(target_tick))
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    checkpoint_json_bytes(&observation).map_err(|error| anyhow::anyhow!(error.message))
+}
+
+fn portable_observation(
+    review: crate::control::PortableReplayReview,
+    target_tick: Option<u64>,
+) -> Result<CheckpointReplayResponse, AppError> {
+    let tick = target_tick.unwrap_or(review.checkpoint.tick);
+    if review.snapshot.session_id != review.session_id || review.snapshot.world.tick != tick {
+        return Err(AppError::conflict(
+            "reconstructed snapshot differs from the portable replay source or target",
+        ));
+    }
+    let verification = if tick == review.checkpoint.tick {
+        CheckpointReplayVerification::SavedCut
+    } else {
+        CheckpointReplayVerification::CapturedInterval {
+            verified_through_tick: review.verified_through_tick.to_string(),
+            captured_current_digest: review.captured_current_digest,
+        }
+    };
+    replay_observation(review.checkpoint, &review.snapshot, verification)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortableReplayQuery {
+    target_tick: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DetachedReplayResponse {
+    schema: &'static str,
+    package_sha256: String,
+    verified_through_tick: String,
+    captured_current_digest: String,
+    observation: CheckpointReplayResponse,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/replay/package",
+    tag = "checkpoints",
+    params(("target_tick" = Option<String>, Query, description = "Canonical decimal target, defaulting to the saved cut")),
+    request_body(content = String, content_type = "application/json", description = "Original portable replay package, at most 32 MiB"),
+    responses(
+        (status = 200, description = "Detached world observation, package checksum and verified interval endpoint"),
+        (status = 400, description = "Invalid recording or target"),
+        (status = 413, description = "Upload or reconstructed frame exceeds its bound"),
+        (status = 503, description = "Reconstruction slot busy or deadline exceeded")
+    )
+)]
+async fn post_v1_replay_package(
+    axum::extract::Query(query): axum::extract::Query<PortableReplayQuery>,
+    request: Request,
+) -> Result<Response, AppError> {
+    let tick = query.target_tick.as_deref()
+        .map(|value| checkpoint_query_decimal(value, "portable replay target_tick"))
+        .transpose()?;
+    // Reserve capacity before buffering the upload. Slow senders and cancelled
+    // callers share the existing reconstruction lane with catalog-backed reads.
+    let permit = checkpoint_reconstruction_slot()?;
+    let bytes = tokio::time::timeout(
+        CHECKPOINT_CANVAS_TIMEOUT,
+        axum::body::to_bytes(request.into_body(), crate::control::MAX_PORTABLE_REPLAY_BYTES),
+    ).await.map_err(|_| AppError::service_unavailable("portable replay upload timed out"))?
+        .map_err(|_| AppError::payload_too_large("could not read portable replay within the 32 MiB bound"))?;
+    reconstruct_with_slot(permit, move || {
+        let review = crate::control::PortableReplayReview::from_package(&bytes, tick)?;
+        checkpoint_json_bytes(&DetachedReplayResponse {
+            schema: "scriptbots.detached-replay.v1",
+            package_sha256: crate::control::compute_sha256(&bytes),
+            verified_through_tick: review.verified_through_tick.to_string(),
+            captured_current_digest: review.captured_current_digest.clone(),
+            observation: portable_observation(review, tick)?,
+        })
+    }).await
 }
 
 #[utoipa::path(
@@ -4856,24 +5655,130 @@ async fn get_v1_checkpoint_canvas(
             "checkpoint canvas host session changed; reconnect before reviewing saved worlds",
         ));
     }
-    // Reject overload before queueing a blocking task. A cancelled request must
-    // not release capacity while its non-cancellable reconstruction still runs.
-    let permit = CHECKPOINT_CANVAS_SLOTS.try_acquire().map_err(|_| {
-        AppError::service_unavailable(
-            "a checkpoint canvas is still being reconstructed; retry when it completes",
-        )
-    })?;
-    let mut reconstruction = AbortOnDrop(tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let response = checkpoint_canvas_response(&state.handle, &checkpoint_id, expected_session)?;
-        let bytes = serde_json::to_vec(&response)
-            .map_err(|error| AppError::internal(format!("checkpoint canvas encoding: {error}")))?;
-        if bytes.len() > MAX_CHECKPOINT_CANVAS_RESPONSE_BYTES {
-            return Err(AppError::payload_too_large(
-                "checkpoint canvas response exceeds its 12 MiB transport bound",
+    reconstruct_checkpoint_canvas(move || {
+        checkpoint_canvas_response(&state.handle, &checkpoint_id, expected_session)
+    })
+    .await
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/checkpoints/{checkpoint_id}/replay",
+    tag = "checkpoints",
+    params(
+        ("checkpoint_id" = String, Path, description = "Explicitly selected saved checkpoint; a newer source is never substituted"),
+        ("session_id" = String, Query, description = "Required canonical decimal session of the connected owner"),
+        ("target_tick" = String, Query, description = "Required canonical decimal u64 target at or after the saved cut"),
+        ("X-ScriptBots-Session" = Option<String>, Header, description = "Exact host session negotiated by the remote stream")
+    ),
+    responses(
+        (status = 200, description = "Historical canvas with source metadata and saved-cut or captured-current interval verification; the live owner is unchanged", body = CheckpointReplayResponse),
+        (status = 400, description = "Invalid target, unavailable input history, corrupt source or verification interval too long"),
+        (status = 404, description = "Checkpoint unavailable"),
+        (status = 409, description = "Owner or saved-source identity changed"),
+        (status = 413, description = "Source, reconstructed world or response exceeds its admission bound"),
+        (status = 500, description = "Historical science could not be projected or encoded"),
+        (status = 503, description = "Shared reconstruction capacity or deadline unavailable")
+    )
+)]
+async fn get_v1_checkpoint_replay(
+    State(state): State<ApiState>,
+    axum::extract::Path(checkpoint_id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CheckpointReplayQuery>,
+) -> Result<Response, AppError> {
+    let (expected_session, target_tick) = query.target_for(&state.handle)?;
+    reconstruct_checkpoint_canvas(move || {
+        checkpoint_replay_response(&state.handle, &checkpoint_id, expected_session, target_tick)
+    })
+    .await
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/checkpoints/{checkpoint_id}/replay-package",
+    tag = "checkpoints",
+    params(
+        ("checkpoint_id" = String, Path, description = "Saved source checkpoint"),
+        ("session_id" = String, Query, description = "Canonical decimal owner session"),
+        ("X-ScriptBots-Session" = Option<String>, Header, description = "Negotiated owner session")
+    ),
+    responses(
+        (status = 200, description = "Verified portable scientific checkpoint, recorded inputs and endpoint digest as JSON"),
+        (status = 400, description = "The interval cannot be reconstructed from retained inputs"),
+        (status = 404, description = "Saved checkpoint unavailable"),
+        (status = 409, description = "Owner or source identity changed"),
+        (status = 413, description = "Portable replay exceeds its resource bounds"),
+        (status = 503, description = "Reconstruction capacity or deadline unavailable")
+    )
+)]
+async fn get_v1_checkpoint_replay_package(
+    State(state): State<ApiState>,
+    axum::extract::Path(checkpoint_id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CheckpointCanvasQuery>,
+) -> Result<Response, AppError> {
+    let expected_session = query.session()?;
+    if state.handle.session_id() != expected_session {
+        return Err(AppError::conflict("replay package source session changed"));
+    }
+    reconstruct_checkpoint_bytes(move || {
+        let bytes = state
+            .handle
+            .export_portable_replay(expected_session, &checkpoint_id)?;
+        if state.handle.session_id() != expected_session {
+            return Err(AppError::conflict(
+                "replay package source session changed during export",
             ));
         }
         Ok(bytes)
+    })
+    .await
+}
+
+/// Saved-cut and interval reads share one worker/byte/deadline budget. A caller
+/// disappearing cannot admit another reconstruction while this one still runs.
+async fn reconstruct_checkpoint_canvas<T>(
+    reconstruct: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<Response, AppError>
+where
+    T: Serialize + Send + 'static,
+{
+    reconstruct_checkpoint_bytes(move || checkpoint_json_bytes(&reconstruct()?)).await
+}
+
+fn checkpoint_json_bytes(response: &impl Serialize) -> Result<Vec<u8>, AppError> {
+    let bytes = serde_json::to_vec(response)
+        .map_err(|error| AppError::internal(format!("checkpoint canvas encoding: {error}")))?;
+    if bytes.len() > MAX_CHECKPOINT_CANVAS_RESPONSE_BYTES {
+        return Err(AppError::payload_too_large(
+            "checkpoint canvas response exceeds its 12 MiB transport bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+async fn reconstruct_checkpoint_bytes(
+    reconstruct: impl FnOnce() -> Result<Vec<u8>, AppError> + Send + 'static,
+) -> Result<Response, AppError> {
+    // Reject overload before queueing a blocking task. A cancelled request must
+    // not release capacity while its non-cancellable reconstruction still runs.
+    reconstruct_with_slot(checkpoint_reconstruction_slot()?, reconstruct).await
+}
+
+fn checkpoint_reconstruction_slot() -> Result<tokio::sync::SemaphorePermit<'static>, AppError> {
+    CHECKPOINT_CANVAS_SLOTS.try_acquire().map_err(|_| {
+        AppError::service_unavailable(
+            "a checkpoint canvas is still being reconstructed; retry when it completes",
+        )
+    })
+}
+
+async fn reconstruct_with_slot(
+    permit: tokio::sync::SemaphorePermit<'static>,
+    reconstruct: impl FnOnce() -> Result<Vec<u8>, AppError> + Send + 'static,
+) -> Result<Response, AppError> {
+    let mut reconstruction = AbortOnDrop(tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        reconstruct()
     }));
     let bytes = tokio::time::timeout(CHECKPOINT_CANVAS_TIMEOUT, &mut reconstruction.0)
         .await
@@ -5133,6 +6038,16 @@ fn prepare_rest_server(
     // Every browser Lab operation shares the owner-session fence before its
     // handler can admit work, cancel a worker, read artifacts or run analysis.
     let lab_router = Router::new()
+        .route(
+            "/api/control/step-batches",
+            post(post_step_batch).layer(DefaultBodyLimit::max(MAX_WS_CONTROL_MESSAGE_BYTES)),
+        )
+        .route("/api/control/step-batches/{batch_id}", get(get_step_batch))
+        .route(
+            "/api/control/step-batches/{batch_id}/advance",
+            post(post_step_batch_advance)
+                .layer(DefaultBodyLimit::max(MAX_WS_CONTROL_MESSAGE_BYTES)),
+        )
         // Experiments lifecycle
         .route(
             "/api/v1/experiments",
@@ -5145,6 +6060,10 @@ fn prepare_rest_server(
         .route(
             "/api/v1/experiments/{experiment_id}/compare",
             post(post_v1_experiment_compare).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/v1/experiments/{experiment_id}/compare-family",
+            post(post_v1_experiment_compare_family).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/api/v1/experiments/{experiment_id}/runs/{run_id}/artifacts",
@@ -5175,6 +6094,16 @@ fn prepare_rest_server(
             get(get_v1_checkpoint_canvas),
         )
         .route(
+            "/api/v1/checkpoints/{checkpoint_id}/replay",
+            get(get_v1_checkpoint_replay),
+        )
+        .route(
+            "/api/v1/checkpoints/{checkpoint_id}/replay-package",
+            get(get_v1_checkpoint_replay_package),
+        )
+        .route("/api/v1/replay/source", get(get_v1_replay_source))
+        .route("/api/v1/replay/package", post(post_v1_replay_package))
+        .route(
             "/api/v1/checkpoints/branches",
             post(post_v1_checkpoint_branches)
                 .get(get_v1_checkpoint_branches)
@@ -5192,6 +6121,12 @@ fn prepare_rest_server(
             "/api/v1/checkpoints/branches/{branch_id}/cancel",
             post(post_v1_checkpoint_branch_cancel),
         )
+        .route("/api/narrative/runs", get(get_narrative_runs))
+        .route("/api/narrative/islands", get(get_narrative_islands))
+        .route("/api/narrative/population", get(get_narrative_population))
+        .route("/api/narrative/search", get(get_narrative_search))
+        .route("/api/narrative/around/{tick}", get(get_narrative_around))
+        .route("/api/v1/owner/status", get(get_v1_owner_status))
         .route("/api/v1/artifacts", get(get_v1_artifacts))
         .route(
             "/api/v1/artifacts/{artifact_id}",
@@ -5221,8 +6156,6 @@ fn prepare_rest_server(
         .route("/api/hydrology", get(get_hydrology_snapshot))
         // Event tail and scoreboard
         .route("/api/events/tail", get(get_events_tail))
-        .route("/api/narrative/search", get(get_narrative_search))
-        .route("/api/narrative/around/{tick}", get(get_narrative_around))
         .route("/api/scoreboard", get(get_scoreboard))
         .route("/api/agents/debug", get(get_agents_debug))
         .route("/api/agents/inspect", get(get_agent_inspection))
@@ -5387,6 +6320,132 @@ async fn prepare_mcp_server(
 fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> ServerBuilder {
     let mut builder = builder.middleware(StepArgumentsMiddleware);
 
+    let identity = json!({"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"});
+    let digest = json!({"type": "string", "pattern": "^[0-9a-f]{64}$"});
+    for (name, description, schema, kind) in [
+        (
+            "replay_capabilities",
+            "Read the live owner session, current completed tick and maximum source-to-current replay interval. Use checkpoint_list to find the exact saved checkpoint and replay_review to reconstruct it.",
+            json!({"type":"object","additionalProperties":false}),
+            ControlToolKind::ReplayCapabilities,
+        ),
+        (
+            "replay_review",
+            "Reconstruct an exact tick from an explicitly named checkpoint and verify the selected source. If present=true, queue the reconstructed world for the native Bevy view and poll get_native_view using presentation_request_id. Use set_native_view with page=world to return live. No replay advances or replaces the live owner.",
+            json!({"type":"object","properties": {
+                "checkpoint_id":{"type":"string","minLength":1,"maxLength":MAX_CHECKPOINT_BRANCH_ID_BYTES},
+                "session_id":identity, "target_tick":identity, "present":{"type":"boolean","default":false}
+            },"required":["checkpoint_id","session_id","target_tick"],"additionalProperties":false}),
+            ControlToolKind::ReplayReview,
+        ),
+        (
+            "artifact_export_destination",
+            "Read the application-configured local export directory and owner session. Discover an artifact and its exact checksums with artifact_get or artifact_list before calling artifact_export.",
+            json!({"type":"object","additionalProperties":false}),
+            ControlToolKind::ArtifactExportDestination,
+        ),
+        (
+            "artifact_export",
+            "Export a retained artifact into a unique capsule beneath the application-configured directory. Echo the discovered directory, session and both catalog checksums. Returns verified file and manifest paths. The request_id is exclusive and a repeat never overwrites a capsule.",
+            json!({"type":"object","properties": {
+                "artifact_id":{"type":"string","minLength":1,"maxLength":MAX_CHECKPOINT_BRANCH_ID_BYTES},
+                "session_id":identity,"checksum_blake3":digest,"checksum_sha256":digest,
+                "export_directory":{"type":"string","minLength":1,"maxLength":4096},
+                "request_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"}
+            },"required":["artifact_id","session_id","checksum_blake3","checksum_sha256","export_directory","request_id"],"additionalProperties":false}),
+            ControlToolKind::ArtifactExport,
+        ),
+        (
+            "get_observatory",
+            "Read the live ecosystem from one publication. Cohorts measure eight living traits by diet, generation and age, with distributions, measured counts, cohort-versus-rest rank and overlap, and stable creature representatives. Analysis includes condition, reserve, spatial and recent-shift comparisons. Atlas provides current habitat profiles. Watch includes retained generation trends, parent and founder lines, anomaly references and current contributors. Never advances the simulation.",
+            json!({"type":"object", "properties":{"window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW,"default":480}},"additionalProperties":false}),
+            ControlToolKind::GetObservatory,
+        ),
+        (
+            "get_native_view",
+            "Read the observed Bevy page, camera, Observatory range, display, fast-forward, audio, replay and latest applied or rejected request. Returns available=false in server-only mode or before a native view starts.",
+            json!({"type":"object","additionalProperties":false}),
+            ControlToolKind::GetNativeView,
+        ),
+        (
+            "set_native_view",
+            "Navigate the Bevy window or set its camera, overlays, display, fast-forward or audio. Set fast_forward=true to use the live dock's Fast-forward action, or false for Show field. Poll get_native_view for the returned request_id in applied_request or rejected_request. Choose page=world to leave a modal or saved view. Camera framing and smoothing can finish after application.",
+            json!({"type":"object","properties":{
+                "page":{"enum":["world","observatory","lab","checkpoints","timeline"]},
+                "history_window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW},
+                "observatory_mode":{"enum":["cohorts","analysis","lineages","history","evidence"]},
+                "observatory_signal":{"enum":["health","energy"]},
+                "cohort_selection":{"type":"object","additionalProperties":false,
+                    "required":["partition","group","trait_key"],"properties":{
+                        "partition":{"enum":["diet","generation","age"]},
+                        "group":{"type":"integer","minimum":0,"maximum":4},
+                        "trait_key":{"enum":["health","reserve","speed","spike","plant_bias","age","joint_stress","boost"]},
+                        "bin":{"type":"integer","minimum":0,"maximum":11}
+                    }},
+                "preset":{"enum":["overhead","isometric","low"]},
+                "yaw":{"type":"number"},"pitch":{"type":"number","minimum":-1.55,"maximum":-0.05},
+                "distance":{"type":"number","minimum":40,"maximum":6000},
+                "focus":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+                "follow":{"enum":["off","selected","oldest"]},"frame":{"enum":["world","selection"]},
+                "diagnostics":{"type":"boolean"},"settings":{"type":"boolean"},
+                "fast_forward":{"type":"boolean"},
+                "display":{"type":"object","minProperties":1,"additionalProperties":false,"properties":{
+                    "quality":{"enum":["potato","low","medium","high","ultra"]},
+                    "palette":{"enum":["natural","deuteranopia","protanopia","tritanopia","high_contrast"]},
+                    "tonemap":{"enum":["aces","agx","tony"]},
+                    "exposure":{"type":"number","minimum":-5,"maximum":5},
+                    "auto_exposure":{"type":"boolean"},"dashboard":{"type":"boolean"}
+                }},
+                "sound":{"type":"object","minProperties":1,"additionalProperties":false,"properties":{
+                    "enabled":{"type":"boolean"},"master":{"type":"integer","minimum":0,"maximum":10},
+                    "drone":{"type":"integer","minimum":0,"maximum":2},"births":{"type":"integer","minimum":0,"maximum":2},
+                    "deaths":{"type":"integer","minimum":0,"maximum":2},"combat":{"type":"integer","minimum":0,"maximum":2},
+                    "mute_on_background":{"type":"boolean"}
+                }}
+            },"minProperties":1,"additionalProperties":false}),
+            ControlToolKind::SetNativeView,
+        ),
+        (
+            "list_creatures",
+            "List a bounded page of living creatures with stable UIDs, positions, health and energy. For another page, use next_offset and the returned revision, or pause first if the revision keeps changing. Pass uid, session_id and epoch to inspect_creature. Use agent_id for update_selection.",
+            json!({"type":"object", "properties":{"limit":{"type":"integer","minimum":1,"maximum":100,"default":32},"offset":{"type":"integer","minimum":0},"revision":identity},"additionalProperties":false}),
+            ControlToolKind::ListCreatures,
+        ),
+        (
+            "inspect_creature",
+            "Read a living creature from the scientific owner. Use uid, session_id and epoch from list_creatures. Choose state (default), brain, or genome. Genome offsets select bounded canonical pages. Refresh creature identities after a session or epoch change.",
+            json!({"type":"object", "properties":{"uid":identity,"session_id":identity,"epoch":identity,"view":{"enum":["state","brain","genome"]},"locus_offset":{"type":"integer","minimum":0,"maximum":65536},"delta_offset":{"type":"integer","minimum":0,"maximum":65536}},"required":["uid","session_id","epoch"],"additionalProperties":false}),
+            ControlToolKind::InspectCreature,
+        ),
+        (
+            "get_selection",
+            "Read the current applied world selection. Returns the raw agent IDs and observed publication revision.",
+            json!({"type":"object","additionalProperties":false}),
+            ControlToolKind::GetSelection,
+        ),
+        (
+            "update_selection",
+            "Replace, add to, or clear world selection. Use raw agent_id values from list_creatures, not stable UIDs. The receipt reports admission; poll get_command_status or read get_selection for the applied state.",
+            json!({"type":"object","properties":{"mode":{"enum":["replace","add","clear"]},"agent_ids":{"type":"array","maxItems":256,"items":identity},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}},"required":["mode"],"additionalProperties":false}),
+            ControlToolKind::UpdateSelection,
+        ),
+        (
+            "creature_action",
+            "Admit one creature operation on the owner. Spawn takes a diet value from 0 to 1; crossover and adjust_mutation take stable UIDs from list_creatures. Reuse the same idempotency key and payload after an uncertain response. Poll get_command_status for application.",
+            json!({"type":"object","properties":{
+                "action":{"oneOf":[
+                    {"type":"object","properties":{"kind":{"const":"spawn"},"herbivore_tendency":{"type":"number","minimum":0,"maximum":1}},"required":["kind","herbivore_tendency"],"additionalProperties":false},
+                    {"type":"object","properties":{"kind":{"const":"crossover"},"parent_a":identity,"parent_b":identity},"required":["kind","parent_a","parent_b"],"additionalProperties":false},
+                    {"type":"object","properties":{"kind":{"const":"adjust_mutation"},"uid":identity,"delta_primary":{"type":"number"},"delta_secondary":{"type":"number"}},"required":["kind","uid","delta_primary","delta_secondary"],"additionalProperties":false}
+                ]},
+                "idempotency_key":{"type":"string","minLength":1,"maxLength":128}
+            },"required":["action"],"additionalProperties":false}),
+            ControlToolKind::CreatureAction,
+        ),
+    ] {
+        builder = register_tool(builder, name, description, schema, kind, handle.clone());
+    }
+
     builder = register_tool(
         builder,
         "list_presets",
@@ -5500,16 +6559,66 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
     builder = register_tool(
         builder,
         "step",
-        "Step the simulation by N ticks; an idempotency key requires count=1",
+        "Submit one scientific step; use create_step_batch and advance_step_batch for retained multi-step progress",
+        json!({
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "minimum": 1, "maximum": 1},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 1024}
+            },
+            "additionalProperties": false
+        }),
+        ControlToolKind::Step,
+        handle.clone(),
+    );
+
+    builder = register_tool(
+        builder,
+        "create_step_batch",
+        "Reserve a process-scoped step batch without advancing science; resume execution only by its returned batch_id",
         json!({
             "type": "object",
             "properties": {
                 "count": {"type": "integer", "minimum": 1, "maximum": MAX_STEP_BATCH},
                 "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 1024}
             },
+            "required": ["count"],
             "additionalProperties": false
         }),
-        ControlToolKind::Step,
+        ControlToolKind::CreateStepBatch,
+        handle.clone(),
+    );
+    builder = register_tool(
+        builder,
+        "advance_step_batch",
+        "Advance the exact retained batch within a bounded work budget; unknown identities are never recreated",
+        json!({
+            "type": "object",
+            "properties": {
+                "batch_id": {"type": "string", "minLength": 1, "maxLength": MAX_STEP_BATCH_ID_BYTES}
+            },
+            "required": ["batch_id"],
+            "additionalProperties": false
+        }),
+        ControlToolKind::AdvanceStepBatch,
+        handle.clone(),
+    );
+    builder = register_tool(
+        builder,
+        "get_step_batch",
+        "Read bounded retained step receipts and partial progress without submitting any step",
+        json!({
+            "type": "object",
+            "properties": {
+                "batch_id": {"type": "string", "minLength": 1, "maxLength": MAX_STEP_BATCH_ID_BYTES},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_STEP_BATCH_PAGE_SIZE,
+                    "default": MAX_STEP_BATCH_PAGE_SIZE}
+            },
+            "required": ["batch_id"],
+            "additionalProperties": false
+        }),
+        ControlToolKind::GetStepBatch,
         handle.clone(),
     );
 
@@ -5637,8 +6746,84 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
 
     builder = register_tool(
         builder,
+        "narrative_runs",
+        "Discover validated stored run IDs for historical narrative queries; metadata alone does not establish events, completion or durability",
+        json!({
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": crate::narrative_search::MAX_NARRATIVE_RUN_CATALOG_LIMIT,
+                    "default": crate::narrative_search::DEFAULT_NARRATIVE_RUN_CATALOG_LIMIT
+                },
+                "cursor": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{16}:[0-9a-f]{32}$",
+                    "description": "Exclusive descending timestamp/run-ID key returned as next_cursor by the previous page"
+                }
+            },
+            "additionalProperties": false
+        }),
+        ControlToolKind::NarrativeRuns,
+        handle.clone(),
+    );
+
+    builder = register_tool(
+        builder,
+        "narrative_islands",
+        "Discover configured or observed islands in one recorded run, with retained row counts and tick ranges; this does not certify completion or durability",
+        json!({
+            "type": "object",
+            "properties": {
+                "run_id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$",
+                    "description": "Canonical nonzero stored run ID; required for multi-run databases"
+                },
+                "after_island_id": {
+                    "type": "integer", "minimum": 0, "maximum": u32::MAX,
+                    "description": "Exclusive ascending island ID returned as next_after_island_id"
+                },
+                "limit": {
+                    "type": "integer", "minimum": 1,
+                    "maximum": crate::narrative_search::MAX_NARRATIVE_ISLAND_CATALOG_LIMIT,
+                    "default": crate::narrative_search::DEFAULT_NARRATIVE_ISLAND_CATALOG_LIMIT
+                }
+            },
+            "additionalProperties": false
+        }),
+        ControlToolKind::NarrativeIslands,
+        handle.clone(),
+    );
+
+    builder = register_tool(
+        builder,
+        "narrative_population",
+        "Read latest or historical population, birth, death, energy and health summaries for one explicit run and island. Optional through_tick is an inclusive upper tick bound; follow next_through_tick to inspect older observations. Rows preserve actual ticks and cadence gaps; truncated means older summaries were observed. Each page reads current retained evidence without advancing science or certifying complete history or durability.",
+        json!({
+            "type": "object",
+            "properties": {
+                "run_id": { "type": "string", "pattern": "^[0-9a-f]{32}$",
+                    "description": "Required canonical nonzero stored run ID" },
+                "island_id": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                "limit": { "type": "integer", "minimum": 1,
+                    "maximum": crate::narrative_search::MAX_NARRATIVE_POPULATION_LIMIT,
+                    "default": crate::narrative_search::DEFAULT_NARRATIVE_POPULATION_LIMIT },
+                "through_tick": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$",
+                    "description": "Optional inclusive maximum recorded tick as canonical decimal u64; omit for latest, or copy next_through_tick to read the next older window" }
+            },
+            "required": ["run_id", "island_id"],
+            "additionalProperties": false
+        }),
+        ControlToolKind::NarrativePopulation,
+        handle.clone(),
+    );
+
+    builder = register_tool(
+        builder,
         "narrative_search",
-        "Search simulation narrative events using full-text BM25 index or in-memory fallback",
+        "Search simulation narrative events across a run or within one island using full-text BM25 index or in-memory fallback",
         json!({
             "type": "object",
             "properties": {
@@ -5650,6 +6835,12 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
                     "type": "string",
                     "pattern": "^[0-9a-f]{32}$",
                     "description": "Stored run ID; required for multi-run databases. Explicit selection never uses live memory."
+                },
+                "island_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": u32::MAX,
+                    "description": "Optional island ID; requires stored events. Omit to search every island in the selected run or unattributed live events."
                 },
                 "from_tick": {
                     "type": "integer",
@@ -5678,7 +6869,7 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
     builder = register_tool(
         builder,
         "narrative_around",
-        "Retrieve a chronological window of simulation narrative events around a specific tick",
+        "Retrieve a chronological window of simulation narrative events across a run or within one island around a specific tick",
         json!({
             "type": "object",
             "properties": {
@@ -5691,6 +6882,12 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
                     "type": "string",
                     "pattern": "^[0-9a-f]{32}$",
                     "description": "Stored run ID; required for multi-run databases. Explicit selection never uses live memory."
+                },
+                "island_id": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": u32::MAX,
+                    "description": "Optional island ID; requires stored events. Omit to include every island in the selected run or unattributed live events."
                 },
                 "window": {
                     "type": "integer",
@@ -5869,6 +7066,49 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
 
     builder = register_tool(
         builder,
+        "experiment_compare_family",
+        "Compare every selected completed variant and endpoint against one baseline. Revalidates each selected saved bundle once, then analyzes the entire challenger-by-metric matrix with one joint Benjamini-Hochberg family. Returns exact plan, generation, seed and inference metadata in at most 256 KiB; one seed is descriptive only. Missing metrics refuse the whole family. Does not advance science or change experiment status.",
+        json!({
+            "type": "object",
+            "properties": {
+                "experiment_id": {
+                    "type": "string", "minLength": 1,
+                    "maxLength": crate::experiment_runner::MAX_RUN_COMPONENT_BYTES
+                },
+                "baseline_variant": {
+                    "type": "string", "minLength": 1,
+                    "maxLength": crate::experiment_runner::MAX_RUN_COMPONENT_BYTES
+                },
+                "challenger_variants": {
+                    "type": "array", "minItems": 1,
+                    "maxItems": crate::control::MAX_EXPERIMENT_COMPARISON_CHALLENGERS,
+                    "uniqueItems": true,
+                    "items": {
+                        "type": "string", "minLength": 1,
+                        "maxLength": crate::experiment_runner::MAX_RUN_COMPONENT_BYTES
+                    },
+                    "description": "Distinct non-baseline variants, in report arm order"
+                },
+                "metrics": {
+                    "type": "array", "minItems": 1,
+                    "maxItems": crate::experiment_runner::EXPERIMENT_ENDPOINT_METRICS.len(),
+                    "uniqueItems": true,
+                    "items": {
+                        "type": "string",
+                        "enum": crate::experiment_runner::EXPERIMENT_ENDPOINT_METRICS
+                    },
+                    "description": "Distinct endpoint metrics, in report metric order; every requested cell must be available"
+                }
+            },
+            "required": ["experiment_id", "baseline_variant", "challenger_variants", "metrics"],
+            "additionalProperties": false
+        }),
+        ControlToolKind::ExperimentCompareFamily,
+        handle.clone(),
+    );
+
+    builder = register_tool(
+        builder,
         "experiment_cancel",
         "Cancel an active or pending experiment",
         json!({
@@ -5983,7 +7223,7 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
     builder = register_tool(
         builder,
         "checkpoint_branch_create",
-        "Run a bounded independent future from a saved checkpoint, preserving the live owner. With an intervention, compare matched control and treatment futures. Reuse the exact idempotency key and payload after an uncertain response. Admission is not completion; poll checkpoint_branch_status and download artifact_id only after completion.",
+        "Run a bounded independent future from a saved checkpoint, preserving the live owner. With an intervention, compare matched control and treatment futures; intervention_delay_ticks selects the completed boundary after the saved cut (default 0, strictly less than ticks). Reuse the exact idempotency key and payload after an uncertain response. Admission is not completion; poll checkpoint_branch_status and download artifact_id only after completion.",
         json!({
             "type": "object",
             "properties": {
@@ -6001,6 +7241,12 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
                     "type": "integer", "minimum": 1,
                     "maximum": MAX_CHECKPOINT_BRANCH_TICKS,
                     "description": "Additional scientific ticks from the saved cut"
+                },
+                "intervention_delay_ticks": {
+                    "type": "integer", "minimum": 0,
+                    "maximum": MAX_CHECKPOINT_BRANCH_TICKS - 1,
+                    "default": 0,
+                    "description": "Completed transitions from the saved cut before treatment; must be less than ticks and nonzero requires intervention. Application precedes the next transition."
                 },
                 "intervention": {
                     "description": "Optional existing StudyIntervention; ConfigPatch uses its config object as params. Service validates parameters against the actual saved world.",
@@ -6369,8 +7615,36 @@ struct McpExperimentRunArtifactsRequest {
     run_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpStepBatchIdentity {
+    batch_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpStepBatchPage {
+    batch_id: String,
+    #[serde(default)]
+    offset: u64,
+    #[serde(default = "default_step_batch_page_limit")]
+    limit: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ControlToolKind {
+    ReplayCapabilities,
+    ReplayReview,
+    ArtifactExportDestination,
+    ArtifactExport,
+    GetObservatory,
+    GetNativeView,
+    SetNativeView,
+    ListCreatures,
+    InspectCreature,
+    GetSelection,
+    UpdateSelection,
+    CreatureAction,
     ListPresets,
     ApplyPreset,
     ListKnobs,
@@ -6380,6 +7654,9 @@ enum ControlToolKind {
     Pause,
     Resume,
     Step,
+    CreateStepBatch,
+    AdvanceStepBatch,
+    GetStepBatch,
     SetSpeed,
     GetStatus,
     Shutdown,
@@ -6389,6 +7666,9 @@ enum ControlToolKind {
     Intervene,
     NarrativeSearch,
     NarrativeAround,
+    NarrativeRuns,
+    NarrativeIslands,
+    NarrativePopulation,
     GetVersion,
     GetSchema,
     ExperimentCreate,
@@ -6396,6 +7676,7 @@ enum ControlToolKind {
     ExperimentStatus,
     ExperimentRunArtifacts,
     ExperimentCompare,
+    ExperimentCompareFamily,
     ExperimentCancel,
     ExperimentResume,
     ExperimentRetryFailed,
@@ -6413,6 +7694,18 @@ enum ControlToolKind {
 impl ControlToolKind {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
+            "replay_capabilities" => Self::ReplayCapabilities,
+            "replay_review" => Self::ReplayReview,
+            "artifact_export_destination" => Self::ArtifactExportDestination,
+            "artifact_export" => Self::ArtifactExport,
+            "get_observatory" => Self::GetObservatory,
+            "get_native_view" => Self::GetNativeView,
+            "set_native_view" => Self::SetNativeView,
+            "list_creatures" => Self::ListCreatures,
+            "inspect_creature" => Self::InspectCreature,
+            "get_selection" => Self::GetSelection,
+            "update_selection" => Self::UpdateSelection,
+            "creature_action" => Self::CreatureAction,
             "list_presets" => Self::ListPresets,
             "apply_preset" => Self::ApplyPreset,
             "list_knobs" => Self::ListKnobs,
@@ -6422,6 +7715,9 @@ impl ControlToolKind {
             "pause" => Self::Pause,
             "resume" => Self::Resume,
             "step" => Self::Step,
+            "create_step_batch" => Self::CreateStepBatch,
+            "advance_step_batch" => Self::AdvanceStepBatch,
+            "get_step_batch" => Self::GetStepBatch,
             "set_speed" => Self::SetSpeed,
             "get_status" => Self::GetStatus,
             "shutdown" => Self::Shutdown,
@@ -6431,6 +7727,9 @@ impl ControlToolKind {
             "intervene" => Self::Intervene,
             "narrative_search" => Self::NarrativeSearch,
             "narrative_around" => Self::NarrativeAround,
+            "narrative_runs" => Self::NarrativeRuns,
+            "narrative_islands" => Self::NarrativeIslands,
+            "narrative_population" => Self::NarrativePopulation,
             "get_version" => Self::GetVersion,
             "get_schema" => Self::GetSchema,
             "experiment_create" => Self::ExperimentCreate,
@@ -6438,6 +7737,7 @@ impl ControlToolKind {
             "experiment_status" => Self::ExperimentStatus,
             "experiment_run_artifacts" => Self::ExperimentRunArtifacts,
             "experiment_compare" => Self::ExperimentCompare,
+            "experiment_compare_family" => Self::ExperimentCompareFamily,
             "experiment_cancel" => Self::ExperimentCancel,
             "experiment_resume" => Self::ExperimentResume,
             "experiment_retry_failed" => Self::ExperimentRetryFailed,
@@ -6462,6 +7762,9 @@ impl ControlToolKind {
             | Self::Pause
             | Self::Resume
             | Self::Step
+            | Self::CreateStepBatch
+            | Self::AdvanceStepBatch
+            | Self::GetStepBatch
             | Self::SetSpeed
             | Self::GetStatus
             | Self::Shutdown
@@ -6469,20 +7772,36 @@ impl ControlToolKind {
             | Self::Intervene
             | Self::GetVersion
             | Self::GetSchema
+            | Self::GetNativeView
+            | Self::SetNativeView
+            | Self::ReplayCapabilities
+            | Self::ArtifactExportDestination
+            | Self::GetSelection
+            | Self::UpdateSelection
+            | Self::CreatureAction
             | Self::ExperimentCancel
             | Self::CheckpointBranchCancel => ControlWorkLane::Command,
             Self::ListPresets
+            | Self::GetObservatory
+            | Self::ReplayReview
+            | Self::ArtifactExport
+            | Self::ListCreatures
+            | Self::InspectCreature
             | Self::ListKnobs
             | Self::GetConfig
             | Self::MapGenerate
             | Self::MapApply
             | Self::NarrativeSearch
             | Self::NarrativeAround
+            | Self::NarrativeRuns
+            | Self::NarrativeIslands
+            | Self::NarrativePopulation
             | Self::ExperimentCreate
             | Self::ExperimentList
             | Self::ExperimentStatus
             | Self::ExperimentRunArtifacts
             | Self::ExperimentCompare
+            | Self::ExperimentCompareFamily
             | Self::ExperimentResume
             | Self::ExperimentRetryFailed
             | Self::CheckpointCreate
@@ -6537,6 +7856,21 @@ impl ToolHandler for ControlTool {
         if matches!(
             self.kind,
             ControlToolKind::Step
+                | ControlToolKind::GetObservatory
+                | ControlToolKind::ReplayCapabilities
+                | ControlToolKind::ReplayReview
+                | ControlToolKind::ArtifactExportDestination
+                | ControlToolKind::ArtifactExport
+                | ControlToolKind::GetNativeView
+                | ControlToolKind::SetNativeView
+                | ControlToolKind::ListCreatures
+                | ControlToolKind::InspectCreature
+                | ControlToolKind::GetSelection
+                | ControlToolKind::UpdateSelection
+                | ControlToolKind::CreatureAction
+                | ControlToolKind::CreateStepBatch
+                | ControlToolKind::AdvanceStepBatch
+                | ControlToolKind::GetStepBatch
                 | ControlToolKind::ExperimentRunArtifacts
                 | ControlToolKind::ExperimentCompare
                 | ControlToolKind::ExperimentRetryFailed
@@ -6544,6 +7878,9 @@ impl ToolHandler for ControlTool {
                 | ControlToolKind::CheckpointBranchList
                 | ControlToolKind::CheckpointBranchStatus
                 | ControlToolKind::CheckpointBranchCancel
+                | ControlToolKind::NarrativeRuns
+                | ControlToolKind::NarrativeIslands
+                | ControlToolKind::NarrativePopulation
         ) && !arguments.is_object()
         {
             return Err(McpError::new(
@@ -6553,6 +7890,18 @@ impl ToolHandler for ControlTool {
         }
         let arguments = arguments.as_object().cloned().unwrap_or_default();
         match self.kind {
+            ControlToolKind::ReplayCapabilities
+            | ControlToolKind::ReplayReview
+            | ControlToolKind::ArtifactExportDestination
+            | ControlToolKind::ArtifactExport => self.lab_view_tool(Value::Object(arguments)),
+            ControlToolKind::GetObservatory
+            | ControlToolKind::GetNativeView
+            | ControlToolKind::SetNativeView
+            | ControlToolKind::ListCreatures
+            | ControlToolKind::InspectCreature
+            | ControlToolKind::GetSelection
+            | ControlToolKind::UpdateSelection
+            | ControlToolKind::CreatureAction => self.observatory_tool(Value::Object(arguments)),
             ControlToolKind::ListPresets => {
                 let presets: Vec<&'static str> =
                     PresetKind::all().iter().map(|p| p.as_str()).collect();
@@ -6660,6 +8009,12 @@ impl ToolHandler for ControlTool {
                         )
                     })?,
                 };
+                if count > 1 {
+                    return Err(McpError::new(
+                        McpErrorCode::InvalidParams,
+                        SINGLE_STEP_REQUIRED_MESSAGE,
+                    ));
+                }
                 if let Some(value) = arguments.get("idempotency_key")
                     && !value.as_str().is_some_and(|key| {
                         let key = key.trim();
@@ -6676,6 +8031,38 @@ impl ToolHandler for ControlTool {
                 let status =
                     run_control_mcp_sync(move || handle.step_count(count, key.as_deref()))?;
                 make_tool_result(status)
+            }
+            ControlToolKind::CreateStepBatch => {
+                let request: CreateStepBatchRequestBody =
+                    serde_json::from_value(Value::Object(arguments)).map_err(|error| {
+                        McpError::new(McpErrorCode::InvalidParams, error.to_string())
+                    })?;
+                let handle = self.handle.clone();
+                let batch = run_control_mcp_sync(move || {
+                    handle.create_step_batch(request.count, request.idempotency_key.as_deref())
+                })?;
+                make_tool_result(batch)
+            }
+            ControlToolKind::AdvanceStepBatch => {
+                let request: McpStepBatchIdentity =
+                    serde_json::from_value(Value::Object(arguments)).map_err(|error| {
+                        McpError::new(McpErrorCode::InvalidParams, error.to_string())
+                    })?;
+                let handle = self.handle.clone();
+                let batch =
+                    run_control_mcp_sync(move || handle.advance_step_batch(&request.batch_id))?;
+                make_tool_result(batch)
+            }
+            ControlToolKind::GetStepBatch => {
+                let request: McpStepBatchPage = serde_json::from_value(Value::Object(arguments))
+                    .map_err(|error| {
+                        McpError::new(McpErrorCode::InvalidParams, error.to_string())
+                    })?;
+                let handle = self.handle.clone();
+                let batch = run_control_mcp_sync(move || {
+                    handle.step_batch_status(&request.batch_id, request.offset, request.limit)
+                })?;
+                make_tool_result(batch)
             }
             ControlToolKind::SetSpeed => {
                 let speed = arguments
@@ -6810,6 +8197,42 @@ impl ToolHandler for ControlTool {
                 let status = run_control_mcp_sync(move || handle.intervene(cmd, id_key))?;
                 make_tool_result(status)
             }
+            ControlToolKind::NarrativeRuns => {
+                let query: NarrativeRunCatalogQuery =
+                    serde_json::from_value(Value::Object(arguments)).map_err(|error| {
+                        McpError::new(
+                            McpErrorCode::InvalidParams,
+                            format!("invalid narrative_runs parameters: {error}"),
+                        )
+                    })?;
+                let handle = self.handle.clone();
+                let page = run_control_mcp_sync(move || handle.narrative_runs(query))?;
+                make_tool_result(page)
+            }
+            ControlToolKind::NarrativePopulation => {
+                let query: NarrativePopulationQuery =
+                    serde_json::from_value(Value::Object(arguments)).map_err(|error| {
+                        McpError::new(
+                            McpErrorCode::InvalidParams,
+                            format!("invalid narrative_population parameters: {error}"),
+                        )
+                    })?;
+                let handle = self.handle.clone();
+                let page = run_control_mcp_sync(move || handle.narrative_population(query))?;
+                make_tool_result(page)
+            }
+            ControlToolKind::NarrativeIslands => {
+                let query: NarrativeIslandCatalogQuery =
+                    serde_json::from_value(Value::Object(arguments)).map_err(|error| {
+                        McpError::new(
+                            McpErrorCode::InvalidParams,
+                            format!("invalid narrative_islands parameters: {error}"),
+                        )
+                    })?;
+                let handle = self.handle.clone();
+                let page = run_control_mcp_sync(move || handle.narrative_islands(query))?;
+                make_tool_result(page)
+            }
             ControlToolKind::NarrativeSearch => {
                 let query: NarrativeSearchQuery = serde_json::from_value(Value::Object(arguments))
                     .map_err(|error| {
@@ -6915,6 +8338,35 @@ impl ToolHandler for ControlTool {
                     )
                 })?;
                 make_tool_result(comparison)
+            }
+            ControlToolKind::ExperimentCompareFamily => {
+                let request: McpExperimentComparisonFamilyRequest =
+                    serde_json::from_value(Value::Object(arguments)).map_err(|error| {
+                        McpError::new(
+                            McpErrorCode::InvalidParams,
+                            format!("invalid experiment_compare_family parameters: {error}"),
+                        )
+                    })?;
+                let handle = self.handle.clone();
+                let family = run_control_mcp_sync(move || {
+                    let challengers = request
+                        .challenger_variants
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>();
+                    let metrics = request
+                        .metrics
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>();
+                    handle.compare_experiment_family(
+                        &request.experiment_id,
+                        &request.baseline_variant,
+                        &challengers,
+                        &metrics,
+                    )
+                })?;
+                make_tool_result(family)
             }
             ControlToolKind::ExperimentCancel => {
                 let experiment_id = arguments
@@ -7074,6 +8526,494 @@ impl ToolHandler for ControlTool {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayReviewArgs {
+    checkpoint_id: String,
+    session_id: String,
+    target_tick: String,
+    #[serde(default)]
+    present: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactExportArgs {
+    artifact_id: String,
+    session_id: String,
+    checksum_blake3: String,
+    checksum_sha256: String,
+    export_directory: String,
+    request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObservatoryArgs {
+    window: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatureListArgs {
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: usize,
+    revision: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum CreatureView {
+    #[default]
+    State,
+    Brain,
+    Genome,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatureInspectionArgs {
+    uid: String,
+    session_id: String,
+    epoch: String,
+    #[serde(default)]
+    view: CreatureView,
+    #[serde(default)]
+    locus_offset: usize,
+    #[serde(default)]
+    delta_offset: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpSelectionArgs {
+    mode: SelectionModeDto,
+    #[serde(default)]
+    agent_ids: Vec<String>,
+    idempotency_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatureActionArgs {
+    action: CreatureAction,
+    idempotency_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum CreatureAction {
+    Spawn {
+        herbivore_tendency: f32,
+    },
+    Crossover {
+        parent_a: String,
+        parent_b: String,
+    },
+    AdjustMutation {
+        uid: String,
+        delta_primary: f32,
+        delta_secondary: f32,
+    },
+}
+
+fn invalid_tool_args(message: &str) -> McpError {
+    McpError::new(McpErrorCode::InvalidParams, message)
+}
+
+fn typed_tool_args<T: serde::de::DeserializeOwned>(value: Value) -> McpResult<T> {
+    serde_json::from_value(value).map_err(|error| invalid_tool_args(&error.to_string()))
+}
+
+fn decimal_identity(value: &str) -> McpResult<scriptbots_core::AgentUid> {
+    scriptbots_runtime::inspector::parse_agent_uid(value)
+        .ok_or_else(|| invalid_tool_args("expected a canonical unsigned decimal identity string"))
+}
+
+fn validate_creature_key(key: Option<&str>) -> McpResult<()> {
+    if key.is_some_and(|key| key.trim().is_empty() || key.len() > 128) {
+        return Err(invalid_tool_args(
+            "idempotency_key must contain 1–128 UTF-8 bytes",
+        ));
+    }
+    Ok(())
+}
+
+impl ControlTool {
+    fn lab_view_tool(&self, arguments: Value) -> McpResult<Vec<Content>> {
+        let handle = self.handle.clone();
+        match self.kind {
+            ControlToolKind::ReplayCapabilities => {
+                require_empty_tool_args(&arguments)?;
+                let live = handle.read_snapshot().map_err(map_control_error)?;
+                make_tool_result(json!({
+                    "session_id": live.session_id.get().to_string(),
+                    "observed_tick": live.world.tick.to_string(),
+                    "max_verification_ticks": crate::control::MAX_EVENT_REVIEW_TICKS.to_string(),
+                }))
+            }
+            ControlToolKind::ReplayReview => {
+                let args: ReplayReviewArgs = typed_tool_args(arguments)?;
+                let session = scriptbots_runtime::HostSessionId::new(
+                    decimal_identity(&args.session_id)?.get(),
+                );
+                let target = decimal_identity(&args.target_tick)?.get();
+                #[cfg(feature = "bevy_render")]
+                let display = if args.present {
+                    let view = handle
+                        .native_view()
+                        .map_err(map_control_error)?
+                        .ok_or_else(|| {
+                            McpError::new(
+                                McpErrorCode::ToolExecutionError,
+                                "start the Bevy window to present a replay",
+                            )
+                        })?;
+                    let navigation = view.replay_navigation().ok_or_else(|| {
+                        McpError::new(McpErrorCode::ToolExecutionError, "the native view is starting; retry after get_native_view reports available")
+                    })?;
+                    Some((view, navigation))
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "bevy_render"))]
+                if args.present {
+                    return Err(McpError::new(
+                        McpErrorCode::ToolExecutionError,
+                        "this build has no Bevy window for replay presentation",
+                    ));
+                }
+                let permit = CHECKPOINT_CANVAS_SLOTS.try_acquire().map_err(|_| {
+                    McpError::new(
+                        McpErrorCode::ToolExecutionError,
+                        "a checkpoint is being reconstructed; retry when it completes",
+                    )
+                })?;
+                let (checkpoint, review) = run_control_mcp_sync(move || {
+                    let _permit = permit;
+                    handle.replay_canvas_from_checkpoint_bounded(
+                        session,
+                        &args.checkpoint_id,
+                        target,
+                    )
+                })?;
+                if review.snapshot.session_id != session
+                    || review.snapshot.world.tick != target
+                    || review.checkpoint_id != checkpoint.checkpoint_id
+                    || review.base_tick != checkpoint.tick
+                {
+                    return Err(map_control_error(ControlError::Conflict(
+                        "reconstructed replay identity differs from the request".into(),
+                    )));
+                }
+                use scriptbots_runtime::lab_workflows::LabReplayVerification;
+                let verification = match &review.verification {
+                    LabReplayVerification::SavedCut => json!({"kind":"saved_cut"}),
+                    LabReplayVerification::CapturedInterval {
+                        verified_through_tick,
+                        captured_current_digest,
+                    } => json!({
+                        "kind":"captured_interval", "verified_through_tick":verified_through_tick.to_string(),
+                        "captured_current_digest":captured_current_digest,
+                    }),
+                };
+                #[cfg(feature = "bevy_render")]
+                let request_id = display
+                    .map(|(view, navigation)| {
+                        use scriptbots_runtime::lab_workflows::{
+                            LabReplayReview, LabReplaySummary,
+                        };
+                        view.submit_replay(
+                            LabReplayReview {
+                                summary: LabReplaySummary {
+                                    session_id: session,
+                                    checkpoint: crate::renderer::project_lab_checkpoint(
+                                        checkpoint.clone(),
+                                    ),
+                                    target_tick: target,
+                                    verification: review.verification,
+                                },
+                                snapshot: review.snapshot,
+                            },
+                            navigation,
+                        )
+                        .map_err(|reason| McpError::new(McpErrorCode::ToolExecutionError, reason))
+                    })
+                    .transpose()?;
+                #[cfg(not(feature = "bevy_render"))]
+                let request_id: Option<u64> = None;
+                make_tool_result(json!({
+                    "session_id":session.get().to_string(), "checkpoint":checkpoint,
+                    "target_tick":target.to_string(), "verification":verification,
+                    "presentation_request_id":request_id,
+                }))
+            }
+            ControlToolKind::ArtifactExportDestination => {
+                require_empty_tool_args(&arguments)?;
+                make_tool_result(json!({
+                    "session_id":handle.session_id().get().to_string(),
+                    "export_directory":handle.lab_export_directory().map_err(map_control_error)?,
+                }))
+            }
+            ControlToolKind::ArtifactExport => {
+                let args: ArtifactExportArgs = typed_tool_args(arguments)?;
+                if args.request_id.len() > 128
+                    || !scriptbots_runtime::lab_workflows::artifact_export_request_identity_is_valid(
+                        &args.request_id,
+                    )
+                {
+                    return Err(invalid_tool_args(
+                        "request_id must contain 1–128 ASCII letters, digits, hyphens or underscores",
+                    ));
+                }
+                let session = scriptbots_runtime::HostSessionId::new(
+                    decimal_identity(&args.session_id)?.get(),
+                );
+                let receipt = run_control_mcp_sync(move || {
+                    let directory = handle.lab_export_directory()?;
+                    if session != handle.session_id() || args.export_directory != directory {
+                        return Err(ControlError::Conflict("owner or configured export directory changed; refresh artifact_export_destination".into()));
+                    }
+                    let observed = handle.get_artifact(&args.artifact_id)?;
+                    if observed.checksum_blake3 != args.checksum_blake3
+                        || observed.checksum_sha256 != args.checksum_sha256
+                    {
+                        return Err(ControlError::Conflict(
+                            "artifact checksums changed; refresh artifact_get".into(),
+                        ));
+                    }
+                    let artifact = crate::renderer::project_lab_artifact(observed);
+                    handle.export_lab_artifact(&args.request_id, session, &artifact, directory)
+                })?;
+                make_tool_result(json!({
+                    "request_id":receipt.request_id, "session_id":receipt.session_id.get().to_string(),
+                    "artifact":receipt.artifact, "export_directory":receipt.export_directory,
+                    "output_path":receipt.output_path, "manifest_path":receipt.manifest_path,
+                }))
+            }
+            _ => Err(McpError::new(
+                McpErrorCode::InternalError,
+                "incorrect Lab tool dispatch",
+            )),
+        }
+    }
+
+    fn observatory_tool(&self, arguments: Value) -> McpResult<Vec<Content>> {
+        let handle = self.handle.clone();
+        match self.kind {
+            ControlToolKind::GetNativeView => {
+                require_empty_tool_args(&arguments)?;
+                #[cfg(feature = "bevy_render")]
+                if let Some(view) = handle.native_view().map_err(map_control_error)?
+                    && let Some(state) = view.latest()
+                {
+                    return make_tool_result(json!({"available":true,"state":state}));
+                }
+                make_tool_result(json!({"available":false}))
+            }
+            ControlToolKind::SetNativeView => {
+                #[cfg(feature = "bevy_render")]
+                if let Some(view) = handle.native_view().map_err(map_control_error)? {
+                    let update = typed_tool_args(arguments)?;
+                    let request_id = view.submit(update).map_err(|reason| {
+                        McpError::new(McpErrorCode::ToolExecutionError, reason)
+                    })?;
+                    return make_tool_result(json!({"request_id": request_id, "state":"admitted"}));
+                }
+                Err(McpError::new(
+                    McpErrorCode::ToolExecutionError,
+                    "start the Bevy window to use native view controls",
+                ))
+            }
+            ControlToolKind::GetObservatory => {
+                use scriptbots_runtime::observatory::{MAX_WINDOW, Observatory};
+                let args: ObservatoryArgs = typed_tool_args(arguments)?;
+                let window = args.window.unwrap_or(480);
+                if !(1..=MAX_WINDOW).contains(&window) {
+                    return Err(invalid_tool_args(
+                        "window must be between 1 and 2048 completed ticks",
+                    ));
+                }
+                let snapshot = handle.read_snapshot().map_err(map_control_error)?;
+                make_tool_result(Observatory::read_with_events(
+                    &snapshot,
+                    window,
+                    &handle.event_hub(),
+                ))
+            }
+            ControlToolKind::ListCreatures => {
+                let args: CreatureListArgs = typed_tool_args(arguments)?;
+                let limit = args.limit.unwrap_or(32);
+                if !(1..=100).contains(&limit) || (args.offset > 0 && args.revision.is_none()) {
+                    return Err(invalid_tool_args(
+                        "limit must be 1–100; an offset requires the previous page's revision",
+                    ));
+                }
+                let snapshot = handle.read_snapshot().map_err(map_control_error)?;
+                let revision = snapshot.revision.get();
+                if let Some(expected) = args.revision.as_deref()
+                    && decimal_identity(expected)?.get() != revision
+                {
+                    return Err(map_control_error(ControlError::Conflict(
+                        "creature list revision changed; start again, or pause and page the new revision".into(),
+                    )));
+                }
+                let agents = &snapshot.world.agents;
+                let creatures: Vec<_> = agents
+                    .iter()
+                    .skip(args.offset)
+                    .take(limit)
+                    .map(|agent| {
+                        json!({
+                            "uid":agent.uid.get().to_string(), "agent_id":agent.id.to_string(),
+                            "position":agent.position, "health":agent.health, "energy":agent.energy,
+                            "age":agent.age, "generation":agent.generation.0,
+                            "herbivore_tendency":agent.herbivore_tendency,
+                        })
+                    })
+                    .collect();
+                let next = args.offset.saturating_add(creatures.len());
+                make_tool_result(json!({
+                    "revision":revision.to_string(), "session_id":snapshot.session_id.get().to_string(),
+                    "epoch":snapshot.world.epoch.to_string(), "tick":snapshot.world.tick,
+                    "population":agents.len(), "creatures":creatures,
+                    "next_offset":(next < agents.len()).then_some(next),
+                }))
+            }
+            ControlToolKind::InspectCreature => {
+                let args: CreatureInspectionArgs = typed_tool_args(arguments)?;
+                let uid = decimal_identity(&args.uid)?;
+                let session_id = decimal_identity(&args.session_id)?.get();
+                let epoch = decimal_identity(&args.epoch)?.get();
+                if !matches!(args.view, CreatureView::Genome)
+                    && (args.locus_offset != 0 || args.delta_offset != 0)
+                {
+                    return Err(invalid_tool_args(
+                        "genome pagination applies only to view=genome",
+                    ));
+                }
+                match args.view {
+                    CreatureView::State => {
+                        let detail = run_control_mcp_sync(move || {
+                            handle.inspect_agent(uid, session_id, epoch)
+                        })?;
+                        let detail = detail.ok_or_else(|| {
+                            McpError::new(
+                                McpErrorCode::ToolExecutionError,
+                                "creature is no longer present; call list_creatures",
+                            )
+                        })?;
+                        make_tool_result(detail)
+                    }
+                    CreatureView::Brain => make_tool_result(run_control_mcp_sync(move || {
+                        handle.inspect_brain_activity(uid, session_id, epoch)
+                    })?),
+                    CreatureView::Genome => {
+                        scriptbots_runtime::inspector::validate_genome_page_offsets(
+                            args.locus_offset,
+                            args.delta_offset,
+                        )
+                        .map_err(|_| {
+                            invalid_tool_args(
+                                "genome offsets must be valid canonical locus and difference pages",
+                            )
+                        })?;
+                        make_tool_result(run_control_mcp_sync(move || {
+                            handle.inspect_genome_page(
+                                uid,
+                                session_id,
+                                epoch,
+                                args.locus_offset,
+                                args.delta_offset,
+                            )
+                        })?)
+                    }
+                }
+            }
+            ControlToolKind::GetSelection => {
+                require_empty_tool_args(&arguments)?;
+                let selected = handle.current_selection().map_err(map_control_error)?;
+                make_tool_result(json!({
+                    "revision":selected.revision.to_string(), "selected_count":selected.selected_count,
+                    "selected_agent_ids":selected.selected_agent_ids.iter().map(u64::to_string).collect::<Vec<_>>(),
+                    "last_applied_command":selected.last_applied_command,
+                }))
+            }
+            ControlToolKind::UpdateSelection => {
+                let args: McpSelectionArgs = typed_tool_args(arguments)?;
+                validate_creature_key(args.idempotency_key.as_deref())?;
+                let clears = matches!(args.mode, SelectionModeDto::Clear);
+                if args.agent_ids.len() > 256 || clears != args.agent_ids.is_empty() {
+                    return Err(invalid_tool_args(
+                        "clear takes no agent_ids; replace and add require 1–256 raw agent_ids",
+                    ));
+                }
+                let agent_ids = args
+                    .agent_ids
+                    .iter()
+                    .map(|id| decimal_identity(id).map(scriptbots_core::AgentUid::get))
+                    .collect::<McpResult<_>>()?;
+                let update = SelectionUpdateRequestBody {
+                    mode: args.mode,
+                    agent_ids,
+                    state: None,
+                }
+                .into();
+                make_tool_result(run_control_mcp_sync(move || {
+                    handle.update_selection(update, args.idempotency_key.as_deref())
+                })?)
+            }
+            ControlToolKind::CreatureAction => {
+                use scriptbots_core::ControlCommand;
+                let args: CreatureActionArgs = typed_tool_args(arguments)?;
+                validate_creature_key(args.idempotency_key.as_deref())?;
+                let command = match args.action {
+                    CreatureAction::Spawn { herbivore_tendency } => {
+                        if !(0.0..=1.0).contains(&herbivore_tendency) {
+                            return Err(invalid_tool_args(
+                                "herbivore_tendency must be between 0 and 1",
+                            ));
+                        }
+                        ControlCommand::SpawnAgent { herbivore_tendency }
+                    }
+                    CreatureAction::Crossover { parent_a, parent_b } => {
+                        ControlCommand::SpawnCrossover {
+                            parent_a: decimal_identity(&parent_a)?,
+                            parent_b: decimal_identity(&parent_b)?,
+                        }
+                    }
+                    CreatureAction::AdjustMutation {
+                        uid,
+                        delta_primary,
+                        delta_secondary,
+                    } => ControlCommand::AdjustAgentMutationRates {
+                        agent_uid: decimal_identity(&uid)?,
+                        delta_primary,
+                        delta_secondary,
+                    },
+                };
+                make_tool_result(run_control_mcp_sync(move || {
+                    handle.submit_control_command_with_key(command, args.idempotency_key.as_deref())
+                })?)
+            }
+            _ => Err(McpError::new(
+                McpErrorCode::InternalError,
+                "incorrect tool dispatch",
+            )),
+        }
+    }
+}
+
+fn require_empty_tool_args(arguments: &Value) -> McpResult<()> {
+    if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Err(invalid_tool_args(
+            "this tool accepts an empty argument object",
+        ));
+    }
+    Ok(())
+}
+
 fn make_tool_result<T>(value: T) -> McpResult<Vec<Content>>
 where
     T: Serialize,
@@ -7150,7 +9090,7 @@ fn map_control_error(err: ControlError) -> McpError {
         ControlError::ExperimentWorkerFailed(message) => {
             McpError::new(McpErrorCode::ToolExecutionError, message)
         }
-        capacity @ ControlError::ExperimentCapacity(_) => {
+        capacity @ (ControlError::ExperimentCapacity(_) | ControlError::StepBatchCapacity(_)) => {
             // Capacity is a retryable tool execution failure. FastMCP returns
             // its actionable text with isError=true, while InternalError would
             // become a masked protocol failure.
@@ -7203,6 +9143,16 @@ fn map_control_error(err: ControlError) -> McpError {
             )) => McpError::invalid_params(format!("run {run_id} does not exist")),
             crate::narrative_search::NarrativeSearchError::Storage(err) => {
                 McpError::new(McpErrorCode::InternalError, err.to_string())
+            }
+            error @ crate::narrative_search::NarrativeSearchError::CatalogResponseTooLarge {
+                ..
+            } => McpError::new(McpErrorCode::ToolExecutionError, error.to_string()),
+            crate::narrative_search::NarrativeSearchError::CatalogEncoding(message)
+            | crate::narrative_search::NarrativeSearchError::InvalidIslandCatalogResponse(
+                message,
+            )
+            | crate::narrative_search::NarrativeSearchError::InvalidPopulationResponse(message) => {
+                McpError::new(McpErrorCode::InternalError, message)
             }
             other => McpError::new(McpErrorCode::InvalidParams, other.to_string()),
         },
@@ -8101,6 +10051,298 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial(checkpoint_canvas)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "real selected-source replay crosses HTTP, binary decoding and independent live-state oracles"
+    )]
+    async fn checkpoint_replay_http_preserves_selected_source_target_and_live_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(42),
+            world_width: 80,
+            world_height: 80,
+            food_cell_size: 10,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            persistence_interval: 0,
+            closed: true,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        let brains = crate::install_brains(&mut world, crate::BrainPreset::Mlp).unwrap();
+        for _ in 0..2 {
+            let id = world
+                .try_spawn_agent(scriptbots_core::AgentData::default())
+                .unwrap();
+            assert!(world.bind_agent_brain(id, brains.population()[0]).unwrap());
+        }
+        let host = crate::control::tests::TestHost::spawn(world);
+        let handle = host
+            .handle()
+            .with_artifacts_dir(directory.path().join("artifacts"))
+            .unwrap();
+        host.wait_applied(&handle.step().unwrap());
+        let saved = handle
+            .create_checkpoint(CheckpointCreateRequest {
+                description: Some("explicit older replay source".into()),
+                idempotency_key: Some("replay-source".into()),
+            })
+            .unwrap();
+        host.wait_applied(&handle.step().unwrap());
+        let newer = handle
+            .create_checkpoint(CheckpointCreateRequest {
+                description: None,
+                idempotency_key: Some("newer-replay-source".into()),
+            })
+            .unwrap();
+        host.wait_applied(&handle.step().unwrap());
+        let target = host.port.snapshot_hub().latest();
+        host.wait_applied(&handle.step().unwrap());
+        let live = host.port.snapshot_hub().latest();
+        let live_digest = host.port.scientific_digest_v1().unwrap();
+        assert!(saved.tick < newer.tick && newer.tick < target.world.tick);
+        assert!(target.world.tick < live.world.tick);
+        let state = ApiState {
+            handle: handle.clone(),
+            scenario: None,
+            presented_frame: empty_presented_frame(),
+        };
+        let query = |tick: u64| {
+            axum::extract::Query(CheckpointReplayQuery {
+                session_id: handle.session_id().get().to_string(),
+                target_tick: tick.to_string(),
+            })
+        };
+        for (tick, expected) in [(saved.tick, &saved), (target.world.tick, &newer)] {
+            let Json(source) = get_v1_replay_source(State(state.clone()), query(tick))
+                .await
+                .expect("resolve the nearest owner-acknowledged cut");
+            assert_eq!(&source, expected);
+        }
+        let missing = get_v1_replay_source(State(state.clone()), query(saved.tick - 1))
+            .await
+            .unwrap_err();
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+        let response = get_v1_checkpoint_replay(
+            State(state.clone()),
+            axum::extract::Path(saved.checkpoint_id.clone()),
+            query(target.world.tick),
+        )
+        .await
+        .expect("selected older source replays the complete verified interval");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "no-store"
+        );
+        let body = axum::body::to_bytes(response.into_body(), MAX_CHECKPOINT_CANVAS_RESPONSE_BYTES)
+            .await
+            .unwrap();
+        let response: CheckpointReplayResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response.schema, CHECKPOINT_REPLAY_SCHEMA);
+        assert_eq!(response.checkpoint, saved);
+        assert_eq!(response.target_tick, target.world.tick.to_string());
+        assert_eq!(
+            response.source_session_id,
+            handle.session_id().get().to_string()
+        );
+        assert_eq!(
+            response.max_verification_ticks,
+            crate::control::MAX_EVENT_REVIEW_TICKS.to_string()
+        );
+        assert_eq!(
+            response.verification,
+            CheckpointReplayVerification::CapturedInterval {
+                verified_through_tick: live_digest.tick.0.to_string(),
+                captured_current_digest: live_digest.overall.clone(),
+            }
+        );
+        let package = get_v1_checkpoint_replay_package(
+            State(state.clone()),
+            axum::extract::Path(saved.checkpoint_id.clone()),
+            axum::extract::Query(CheckpointCanvasQuery {
+                session_id: handle.session_id().get().to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        let package = axum::body::to_bytes(
+            package.into_body(),
+            crate::control::MAX_PORTABLE_REPLAY_BYTES,
+        )
+        .await
+        .unwrap();
+        let offline: CheckpointReplayResponse = serde_json::from_slice(
+            &portable_replay_observation(&package, target.world.tick).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(offline.checkpoint, saved);
+        assert_eq!(offline.target_tick, response.target_tick);
+        assert_eq!(offline.source_session_id, response.source_session_id);
+        assert_eq!(offline.verification, response.verification);
+        // This handler receives no live host handle. A different helper can review
+        // these bytes even after the original owner and catalog have disappeared.
+        for requested in [None, Some(target.world.tick)] {
+            let result = post_v1_replay_package(
+                axum::extract::Query(PortableReplayQuery {
+                    target_tick: requested.map(|tick| tick.to_string()),
+                }),
+                Request::new(axum::body::Body::from(package.clone())),
+            )
+            .await
+            .unwrap();
+            let body = axum::body::to_bytes(result.into_body(), MAX_CHECKPOINT_CANVAS_RESPONSE_BYTES)
+                .await
+                .unwrap();
+            let detached: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(detached["packageSha256"], crate::control::compute_sha256(&package));
+            assert_eq!(detached["capturedCurrentDigest"], live_digest.overall);
+            assert_eq!(detached["verifiedThroughTick"], live_digest.tick.0.to_string());
+            let observation: CheckpointReplayResponse =
+                serde_json::from_value(detached["observation"].clone()).unwrap();
+            assert_eq!(observation.target_tick, requested.unwrap_or(saved.tick).to_string());
+            assert_eq!(observation.checkpoint, saved);
+            assert_eq!(observation.source_session_id, offline.source_session_id);
+            if requested.is_some() {
+                assert_eq!(observation.frame_base64, offline.frame_base64);
+            }
+        }
+        let invalid = post_v1_replay_package(
+            axum::extract::Query(PortableReplayQuery { target_tick: Some("01".into()) }),
+            Request::new(axum::body::Body::from(package.clone())),
+        ).await.unwrap_err();
+        assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(offline.frame_base64)
+            .unwrap();
+        let decoded = scriptbots_runtime::remote::decode_remote_frame(&decoded).unwrap();
+        assert_eq!(decoded.identity.tick, target.world.tick);
+        assert_eq!(
+            decoded.environment.unwrap().cells,
+            scriptbots_runtime::remote::RemoteEnvironmentSnapshot::capture(&target)
+                .unwrap()
+                .cells
+        );
+        assert!(portable_replay_observation(&package, live.world.tick + 1).is_err());
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&response.frame_base64)
+            .unwrap();
+        let frame = scriptbots_runtime::remote::decode_remote_frame(&bytes).unwrap();
+        assert_eq!(
+            frame.identity.session_id,
+            u128::from(handle.session_id().get())
+        );
+        assert_eq!(frame.identity.tick, target.world.tick);
+        assert!(frame.playback.paused);
+        assert_eq!(frame.coalesced_publications, 0);
+        let expected_environment =
+            scriptbots_runtime::remote::RemoteEnvironmentSnapshot::capture(&target).unwrap();
+        assert_eq!(
+            frame.environment.as_ref().unwrap().cells,
+            expected_environment.cells
+        );
+        let scriptbots_runtime::remote::RemoteFramePayload::Canvas(canvas) = frame.payload else {
+            panic!("historical replay must return an actual canvas");
+        };
+        let logical = |mut value: Value| {
+            for agent in value["agents"].as_array_mut().unwrap() {
+                agent.as_object_mut().unwrap().remove("id").unwrap();
+            }
+            value["summary"]
+                .as_object_mut()
+                .unwrap()
+                .remove("deaths")
+                .unwrap();
+            value
+        };
+        assert_eq!(
+            logical(serde_json::to_value(&canvas).unwrap()),
+            logical(serde_json::to_value(&target.world).unwrap())
+        );
+
+        let response = get_v1_checkpoint_replay(
+            State(state.clone()),
+            axum::extract::Path(saved.checkpoint_id.clone()),
+            query(saved.tick),
+        )
+        .await
+        .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), MAX_CHECKPOINT_CANVAS_RESPONSE_BYTES)
+            .await
+            .unwrap();
+        let response: CheckpointReplayResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            response.verification,
+            CheckpointReplayVerification::SavedCut
+        );
+        assert_eq!(response.checkpoint, saved);
+        assert_eq!(response.target_tick, saved.tick.to_string());
+        for tick in [saved.tick - 1, live.world.tick + 1] {
+            let error = get_v1_checkpoint_replay(
+                State(state.clone()),
+                axum::extract::Path(saved.checkpoint_id.clone()),
+                query(tick),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), live_digest);
+        assert!(Arc::ptr_eq(&host.port.snapshot_hub().latest(), &live));
+    }
+
+    #[tokio::test]
+    #[serial(checkpoint_canvas)]
+    async fn checkpoint_replay_refuses_invalid_queries_and_shares_saved_cut_capacity() {
+        let host = test_host();
+        let handle = host.handle();
+        let before = host.port.scientific_digest_v1().unwrap();
+        let state = ApiState {
+            handle: handle.clone(),
+            scenario: None,
+            presented_frame: empty_presented_frame(),
+        };
+        let session = handle.session_id().get().to_string();
+        let permit = CHECKPOINT_CANVAS_SLOTS.acquire().await.unwrap();
+        for (source, target, expected) in [
+            ("01".to_owned(), "0", StatusCode::BAD_REQUEST),
+            (session.clone(), "01", StatusCode::BAD_REQUEST),
+            (session.clone(), "-1", StatusCode::BAD_REQUEST),
+            (
+                session.clone(),
+                "18446744073709551616",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                handle.session_id().get().wrapping_add(1).to_string(),
+                "0",
+                StatusCode::CONFLICT,
+            ),
+            (session, "0", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let error = get_v1_checkpoint_replay(
+                State(state.clone()),
+                axum::extract::Path("missing-checkpoint".into()),
+                axum::extract::Query(CheckpointReplayQuery {
+                    session_id: source,
+                    target_tick: target.to_owned(),
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.status, expected);
+        }
+        drop(permit);
+        assert_eq!(
+            checkpoint_query_decimal(&u64::MAX.to_string(), "target").unwrap(),
+            u64::MAX
+        );
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
+        assert_eq!(handle.list_checkpoints(None, None).unwrap().total, 0);
+    }
+
     #[test]
     fn lab_session_header_requires_one_exact_canonical_owner_identity() {
         let session = scriptbots_runtime::HostSessionId::new(u64::MAX);
@@ -8179,6 +10421,7 @@ mod tests {
             .build()
             .unwrap();
         for (method, path) in [
+            (reqwest::Method::GET, "/api/v1/owner/status"),
             (reqwest::Method::POST, "/api/v1/experiments"),
             (reqwest::Method::GET, "/api/v1/experiments"),
             (reqwest::Method::GET, "/api/v1/experiments/missing"),
@@ -8196,7 +10439,15 @@ mod tests {
                 reqwest::Method::GET,
                 "/api/v1/checkpoints/missing/canvas?session_id=0",
             ),
+            (
+                reqwest::Method::GET,
+                "/api/v1/checkpoints/missing/replay?session_id=0&target_tick=0",
+            ),
             (reqwest::Method::POST, "/api/v1/checkpoints/branches"),
+            (
+                reqwest::Method::GET,
+                "/api/v1/replay/source?session_id=0&target_tick=0",
+            ),
             (reqwest::Method::GET, "/api/v1/checkpoints/branches"),
             (reqwest::Method::GET, "/api/v1/checkpoints/branches/missing"),
             (
@@ -8207,6 +10458,10 @@ mod tests {
                 reqwest::Method::GET,
                 "/api/v1/checkpoints/branches/missing/artifacts",
             ),
+            (reqwest::Method::GET, "/api/narrative/runs"),
+            (reqwest::Method::GET, "/api/narrative/islands"),
+            (reqwest::Method::GET, "/api/narrative/search?q=population"),
+            (reqwest::Method::GET, "/api/narrative/around/42?window=0"),
             (reqwest::Method::GET, "/api/v1/artifacts"),
             (reqwest::Method::GET, "/api/v1/artifacts/missing"),
             (reqwest::Method::GET, "/api/v1/artifacts/missing/download"),
@@ -8268,7 +10523,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rejected_preflight.status().as_u16(), 403);
-        for path in ["/api/v1/checkpoints", "/api/v1/experiments"] {
+        for path in [
+            "/api/v1/checkpoints",
+            "/api/v1/experiments",
+            "/api/v1/owner/status",
+        ] {
             for expected_session in [None, Some(session.as_str())] {
                 let mut request = client.get(format!("http://{address}{path}"));
                 if let Some(value) = expected_session {
@@ -8280,6 +10539,45 @@ mod tests {
                     "{path}"
                 );
             }
+        }
+        let owner_url = format!("http://{address}/api/v1/owner/status");
+        let original_publication = handle.read_snapshot().unwrap();
+        let observed: Value = client
+            .get(&owner_url)
+            .header(LAB_SESSION_HEADER, &session)
+            .header("Origin", browser_origin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            observed,
+            serde_json::to_value(handle.remote_owner_status().unwrap()).unwrap()
+        );
+        assert_eq!(observed["identity"]["sessionId"], session);
+        assert_eq!(observed["playback"]["speedMultiplier"], 1.0);
+        assert!(Arc::ptr_eq(
+            &original_publication,
+            &handle.read_snapshot().unwrap()
+        ));
+        for (header, value, expected) in [
+            (LAB_SESSION_HEADER, "01", 400),
+            ("Origin", "https://untrusted.example", 403),
+            ("Host", "untrusted.example", 403),
+        ] {
+            assert_eq!(
+                client
+                    .get(&owner_url)
+                    .header(header, value)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16(),
+                expected
+            );
         }
         let experiment_url = format!("http://{address}/api/v1/experiments");
         let experiment = json!({
@@ -9644,6 +11942,10 @@ mod tests {
         for (field, invalid) in [
             ("ticks", json!(0)),
             ("ticks", json!(MAX_CHECKPOINT_BRANCH_TICKS + 1)),
+            ("intervention_delay_ticks", json!(1)),
+            ("intervention_delay_ticks", json!(2)),
+            ("intervention_delay_ticks", json!(-1)),
+            ("intervention_delay_ticks", json!(0.5)),
             ("branch_name", json!("../escape")),
             ("idempotency_key", json!(" ")),
             (
@@ -9740,6 +12042,10 @@ mod tests {
         };
         let input = json!({
             "checkpoint_id": saved.checkpoint_id, "branch_name": "transport-future", "ticks": 2,
+            "intervention": {"type": "Drought", "params": {
+                "duration_ticks": 2, "growth_scale": 0.0
+            }},
+            "intervention_delay_ticks": 1,
             "idempotency_key": "transport-branch-retry"
         });
         let mut headers = HeaderMap::new();
@@ -9805,6 +12111,14 @@ mod tests {
             MAX_CHECKPOINT_BRANCH_KEY_BYTES
         );
         assert_eq!(
+            schema["properties"]["intervention_delay_ticks"]["maximum"],
+            MAX_CHECKPOINT_BRANCH_TICKS - 1
+        );
+        assert_eq!(
+            schema["properties"]["intervention_delay_ticks"]["default"],
+            0
+        );
+        assert_eq!(
             schema["required"],
             json!(["checkpoint_id", "branch_name", "ticks", "idempotency_key"])
         );
@@ -9862,6 +12176,19 @@ mod tests {
             .get_artifact(completed.artifact_id.as_ref().unwrap())
             .unwrap();
         assert!(artifact.byte_size > 0);
+        let (_, bytes) = handle.read_artifact_bytes(&artifact.artifact_id).unwrap();
+        let report: crate::branch_study::BranchStudyReport =
+            serde_json::from_slice(&bytes).unwrap();
+        let treatment = report
+            .branch_reports
+            .iter()
+            .find(|branch| branch.branch_id == "treatment")
+            .unwrap();
+        assert_eq!(treatment.command_applied_tick, Some(saved.tick + 1));
+        assert_eq!(
+            treatment.first_divergence.as_ref().unwrap().tick,
+            saved.tick + 2
+        );
         let Json(inventory) = get_v1_checkpoint_branch_artifacts(
             State(state.clone()),
             axum::extract::Path(created.branch_id.clone()),
@@ -9900,10 +12227,13 @@ mod tests {
             .unwrap();
             assert_eq!(status, completed);
         }
+        let mut changed_delay = input.clone();
+        changed_delay["intervention_delay_ticks"] = json!(0);
         let mut changed = input;
         changed["ticks"] = json!(3);
         for (name, arguments, schema_error) in [
             ("checkpoint_branch_create", changed, false),
+            ("checkpoint_branch_create", changed_delay, false),
             ("checkpoint_branch_create", json!([]), true),
             (
                 "checkpoint_branch_status",
@@ -9952,6 +12282,7 @@ mod tests {
                 branch_name: "transport-second".to_owned(),
                 ticks: 1,
                 intervention: None,
+                intervention_delay_ticks: 0,
                 idempotency_key: "transport-second-retry".to_owned(),
             })
             .unwrap();
@@ -10725,6 +13056,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn narrative_runs_mcp_rejects_malformed_arguments_before_storage_access() {
+        let (handle, _host) = handle();
+        let tool = ControlTool {
+            handle,
+            kind: ControlToolKind::NarrativeRuns,
+            name: "narrative_runs".into(),
+            description: "Discover stored runs".into(),
+            schema: json!({"type": "object"}),
+        };
+        let runtime = mcp_context_test_runtime();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        let ctx = fastmcp_rust::McpContext::new(cx, 1);
+        for arguments in [
+            json!(null),
+            json!([]),
+            json!(false),
+            json!({"limit": 0}),
+            json!({"limit": 33}),
+            json!({"limit": "16"}),
+            json!({"cursor": "invalid"}),
+            json!({"offset": 0}),
+        ] {
+            let error = tool.call(&ctx, arguments.clone()).unwrap_err();
+            assert_eq!(
+                error.code,
+                McpErrorCode::InvalidParams,
+                "{arguments}: {error}"
+            );
+            assert!(
+                !error.message.contains("storage unavailable"),
+                "{arguments}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn narrative_islands_mcp_rejects_malformed_scope_before_storage_access() {
+        let (handle, _host) = handle();
+        let tool = ControlTool {
+            handle,
+            kind: ControlToolKind::NarrativeIslands,
+            name: "narrative_islands".into(),
+            description: "Discover stored islands".into(),
+            schema: json!({"type": "object"}),
+        };
+        let runtime = mcp_context_test_runtime();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        let ctx = fastmcp_rust::McpContext::new(cx, 1);
+        for arguments in [
+            json!(null),
+            json!([]),
+            json!(false),
+            json!({"limit": 0}),
+            json!({"limit": 65}),
+            json!({"limit": "16"}),
+            json!({"after_island_id": -1}),
+            json!({"after_island_id": 4_294_967_296_u64}),
+            json!({"run_id": "00000000000000000000000000000000"}),
+            json!({"run_id": "wrong"}),
+            json!({"offset": 0}),
+        ] {
+            let error = tool.call(&ctx, arguments.clone()).unwrap_err();
+            assert_eq!(
+                error.code,
+                McpErrorCode::InvalidParams,
+                "{arguments}: {error}"
+            );
+            assert!(
+                !error.message.contains("storage unavailable"),
+                "{arguments}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn experiment_run_artifacts_mcp_rejects_malformed_arguments_before_catalog_access() {
         let root = tempfile::tempdir().unwrap();
         let (handle, _host) = handle();
@@ -10829,6 +13235,49 @@ mod tests {
         .unwrap();
         assert_eq!(rest, observed);
 
+        let family_arguments = json!({
+            "experiment_id": "mcp-comparison", "baseline_variant": "baseline",
+            "challenger_variants": ["challenger"], "metrics": ["total_food", "alive_agents"]
+        });
+        let family_response = map_policy_mcp_request(
+            &mcp,
+            json!({"jsonrpc":"2.0", "id":4, "method":"tools/call",
+                "params":{"name":"experiment_compare_family", "arguments":family_arguments}}),
+        )
+        .await;
+        assert!(family_response.get("error").is_none(), "{family_response}");
+        assert_ne!(
+            family_response["result"]["isError"], true,
+            "{family_response}"
+        );
+        let family: ExperimentComparisonFamilyDto = serde_json::from_str(
+            family_response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(family.comparisons.len(), 2);
+        assert_eq!(family.comparisons[0], observed);
+        assert_eq!(family.metrics, ["total_food", "alive_agents"]);
+        assert_eq!(family.inference, None);
+        assert_eq!(family.matched_seeds, [7]);
+        let Json(rest_family) = post_v1_experiment_compare_family(
+            State(ApiState {
+                handle: handle.clone(),
+                scenario: None,
+                presented_frame: empty_presented_frame(),
+            }),
+            axum::extract::Path("mcp-comparison".to_owned()),
+            Json(ExperimentComparisonFamilyRequest {
+                baseline_variant: "baseline".into(),
+                challenger_variants: vec!["challenger".into()],
+                metrics: vec!["total_food".into(), "alive_agents".into()],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rest_family, family);
+
         // A second request must inspect the retained bytes again, rather than
         // returning an earlier successful analysis from the catalog cache.
         let bundle = Path::new(completed.runs[0].bundle_path.as_ref().unwrap());
@@ -10844,9 +13293,92 @@ mod tests {
             i32::from(McpErrorCode::InternalError),
             "{refused}"
         );
+        let family_refused = map_policy_mcp_request(
+            &mcp,
+            json!({"jsonrpc":"2.0", "id":5, "method":"tools/call",
+                "params":{"name":"experiment_compare_family", "arguments":family_arguments}}),
+        )
+        .await;
+        assert_eq!(
+            family_refused["error"]["code"],
+            i32::from(McpErrorCode::InternalError),
+            "{family_refused}"
+        );
         assert_eq!(std::fs::read(&status_path).unwrap(), saved_status);
         assert_eq!(host.port.scientific_digest_v1().unwrap(), live_digest);
         let after = handle.read_snapshot().unwrap();
+        assert_eq!(after.world, live.world);
+        assert_eq!(after.revisions, live.revisions);
+        assert_eq!(after.last_applied_command, live.last_applied_command);
+    }
+
+    #[tokio::test]
+    async fn mcp_experiment_family_rejects_invalid_selection_before_catalog_access() {
+        let root = tempfile::tempdir().unwrap();
+        let (handle, host) = handle();
+        let handle = handle
+            .with_artifacts_dir(root.path().to_path_buf())
+            .unwrap();
+        let live = handle.read_snapshot().unwrap();
+        let tool = ControlTool {
+            handle: handle.clone(),
+            kind: ControlToolKind::ExperimentCompareFamily,
+            name: "experiment_compare_family".into(),
+            description: "Compare completed experiment cohorts".into(),
+            schema: json!({"type":"object"}),
+        };
+        let runtime = mcp_context_test_runtime();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        let ctx = fastmcp_rust::McpContext::new(cx, 1);
+        let valid = json!({
+            "experiment_id":"missing", "baseline_variant":"baseline",
+            "challenger_variants":["challenger"], "metrics":["alive_agents"]
+        });
+        let mut cases = vec![json!(null), json!([]), json!(false)];
+        for field in [
+            "experiment_id",
+            "baseline_variant",
+            "challenger_variants",
+            "metrics",
+        ] {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            cases.push(missing);
+            let mut wrong_type = valid.clone();
+            wrong_type[field] = json!(7);
+            cases.push(wrong_type);
+        }
+        for (field, value) in [
+            ("experiment_id", json!("../outside")),
+            ("baseline_variant", json!("")),
+            ("challenger_variants", json!([])),
+            ("challenger_variants", json!(["baseline"])),
+            ("challenger_variants", json!(["challenger", "challenger"])),
+            ("challenger_variants", json!(["../outside"])),
+            (
+                "challenger_variants",
+                json!(["a", "b", "c", "d", "e", "f", "g", "h"]),
+            ),
+            ("metrics", json!([])),
+            ("metrics", json!(["fitness"])),
+            ("metrics", json!(["alive_agents", "alive_agents"])),
+            ("unexpected", json!(true)),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = value;
+            cases.push(invalid);
+        }
+        for arguments in cases {
+            let error = tool.call(&ctx, arguments.clone()).unwrap_err();
+            assert_eq!(
+                error.code,
+                McpErrorCode::InvalidParams,
+                "{arguments}: {error}"
+            );
+            assert!(!error.message.contains("not found"), "{error}");
+        }
+        assert!(!root.path().join("experiments").exists());
+        let after = host.handle().read_snapshot().unwrap();
         assert_eq!(after.world, live.world);
         assert_eq!(after.revisions, live.revisions);
         assert_eq!(after.last_applied_command, live.last_applied_command);
@@ -11997,6 +14529,623 @@ mod tests {
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
     }
 
+    #[test]
+    fn command_failure_fields_are_discoverable_in_openapi() {
+        let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI document");
+        let schemas = &document["components"]["schemas"];
+        let receipt = &schemas["CommandStatusDto"]["properties"];
+        for field in [
+            "application_failure",
+            "journal_failure",
+            "applied_tick",
+            "config_revision",
+        ] {
+            assert!(!receipt[field].is_null(), "missing receipt field {field}");
+        }
+        let failure = &schemas["CommandFailureDto"]["properties"];
+        assert_eq!(failure["code"]["type"], "string");
+        assert_eq!(failure["message"]["type"], "string");
+        assert_eq!(failure["diagnostic_truncated"]["type"], "boolean");
+    }
+
+    #[test]
+    fn two_maximum_command_failures_fit_the_browser_control_frame() {
+        // JSON escapes each of these one-byte controls to six bytes. Include
+        // both independent axes and the largest valid echoed request identity.
+        let failure = CommandFailureDto {
+            code: "\u{1}".repeat(CommandFailureDto::MAX_CODE_BYTES),
+            message: "\u{1}".repeat(CommandFailureDto::MAX_MESSAGE_BYTES),
+            diagnostic_truncated: true,
+        };
+        let receipt = CommandStatusDto {
+            command_id: scriptbots_runtime::CommandId::new(u128::MAX).to_string(),
+            admission_sequence: Some(u64::MAX),
+            application_state: "failed".into(),
+            rejection_reason: None,
+            application_failure: Some(failure.clone()),
+            journal_state: "failed".into(),
+            settled: true,
+            journal_failure: Some(failure),
+            applied_tick: None,
+            control_revision: u64::MAX,
+            scientific_revision: u64::MAX,
+            config_revision: u64::MAX,
+        };
+        let reply = WsControlReply {
+            protocol_version: WS_CONTROL_PROTOCOL_VERSION,
+            request_id: Some("\u{1}".repeat(1024)),
+            outcome: WsControlOutcome::Receipt {
+                receipt: receipt.clone(),
+            },
+        };
+        let bytes = serde_json::to_vec(&reply).expect("bounded receipt envelope");
+        assert!(
+            bytes.len() <= MAX_WS_CONTROL_MESSAGE_BYTES,
+            "{} bytes exceeds the browser control-frame bound",
+            bytes.len(),
+        );
+        let batch = StepBatchDto {
+            batch_id: "b".repeat(MAX_STEP_BATCH_ID_BYTES),
+            session_id: u64::MAX.to_string(),
+            requested_count: MAX_STEP_BATCH,
+            attempted_count: MAX_STEP_BATCH,
+            admitted_count: MAX_STEP_BATCH,
+            applied_count: MAX_STEP_BATCH - 1,
+            settled_count: MAX_STEP_BATCH,
+            phase: StepBatchPhase::Stopped,
+            advancing: false,
+            blocking_index: Some(MAX_STEP_BATCH - 1),
+            offset: MAX_STEP_BATCH - 1,
+            next_offset: None,
+            entries: vec![StepBatchEntryDto {
+                index: MAX_STEP_BATCH - 1,
+                command_id: receipt.command_id.clone(),
+                submission_state: StepBatchSubmissionState::Observed,
+                receipt: Some(receipt),
+                observation_error: None,
+            }],
+        };
+        let bytes = serde_json::to_vec(&batch).expect("bounded batch body");
+        assert!(bytes.len() <= crate::control::MAX_STEP_BATCH_PAGE_BYTES);
+        let reply = WsControlReply {
+            protocol_version: WS_CONTROL_PROTOCOL_VERSION,
+            request_id: Some("\u{1}".repeat(1024)),
+            outcome: WsControlOutcome::StepBatch { batch },
+        };
+        let bytes = serde_json::to_vec(&reply).expect("bounded batch envelope");
+        assert!(bytes.len() <= MAX_WS_CONTROL_MESSAGE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn command_failures_and_applied_metadata_survive_rest_mcp_and_websocket() {
+        let host = crate::control::tests::TestHost::spawn(
+            WorldState::new(ScriptBotsConfig {
+                world_width: 64,
+                world_height: 64,
+                food_cell_size: 16,
+                rng_seed: Some(42),
+                persistence_interval: 0,
+                closed: true,
+                ..ScriptBotsConfig::default()
+            })
+            .expect("small paused world"),
+        );
+        let handle = host.handle();
+        let failed = handle
+            .submit_command(
+                scriptbots_core::ControlCommand::SpawnCrossover {
+                    parent_a: scriptbots_core::AgentUid(900),
+                    parent_b: scriptbots_core::AgentUid(901),
+                },
+                None,
+            )
+            .expect("admit command with absent parents");
+        let failed = host.wait_finished(&failed.command_id);
+        assert_eq!(failed.application_state, "failed");
+        assert!(failed.application_failure.is_some());
+        assert!(failed.applied_tick.is_none());
+        let applied = host.wait_applied(&handle.step().expect("admit real step"));
+        assert_eq!(applied.applied_tick, Some(1));
+        let state = ApiState {
+            handle: handle.clone(),
+            scenario: None,
+            presented_frame: empty_presented_frame(),
+        };
+        let mcp = mcp_http_test_state(handle.clone(), ServerBuilder::new("receipt-fields", "0"));
+        let initialized = map_policy_mcp_request(
+            &mcp,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05", "capabilities": {},
+                    "clientInfo": {"name": "receipt-fields", "version": "0"},
+                },
+            }),
+        )
+        .await;
+        assert!(initialized.get("error").is_none(), "{initialized}");
+        for (index, command_id) in [failed.command_id, applied.command_id]
+            .into_iter()
+            .enumerate()
+        {
+            // Non-applied revisions describe the current owner observation;
+            // sample after both commands so the three read surfaces agree.
+            let expected = handle
+                .command_status(&command_id)
+                .expect("owner lookup")
+                .expect("retained receipt");
+            let Json(rest) = get_control_status(
+                State(state.clone()),
+                axum::extract::Path(command_id.clone()),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("REST owner status: {}", error.message));
+            assert_eq!(rest, expected);
+            let result = map_policy_mcp_request(
+                &mcp,
+                json!({
+                    "jsonrpc": "2.0", "id": index + 2, "method": "tools/call",
+                    "params": {
+                        "name": "get_command_status",
+                        "arguments": {"command_id": command_id},
+                    },
+                }),
+            )
+            .await;
+            assert!(result.get("error").is_none(), "{result}");
+            let via_mcp: CommandStatusDto = serde_json::from_str(
+                result["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("MCP receipt JSON"),
+            )
+            .expect("complete MCP receipt");
+            assert_eq!(via_mcp, expected);
+            let websocket = websocket_receipt(
+                apply_ws_control_message(
+                    handle.clone(),
+                    json!({
+                        "command": "status", "request_id": "receipt-fields",
+                        "command_id": command_id,
+                    })
+                    .to_string(),
+                )
+                .await,
+            );
+            assert_eq!(websocket, expected);
+        }
+    }
+
+    fn websocket_step_batch(reply: WsControlReply) -> StepBatchDto {
+        assert_eq!(reply.protocol_version, WS_CONTROL_PROTOCOL_VERSION);
+        match reply.outcome {
+            WsControlOutcome::StepBatch { batch } => batch,
+            outcome => panic!("expected retained step batch, got {outcome:?}"),
+        }
+    }
+
+    fn mcp_step_batch(reply: &Value) -> StepBatchDto {
+        assert!(reply.get("error").is_none(), "{reply}");
+        serde_json::from_str(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("MCP batch JSON"),
+        )
+        .expect("complete retained batch")
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real owner proves reservation, cross-transport continuation and retained paging"
+    )]
+    async fn step_batches_preserve_all_receipts_across_rest_mcp_and_websocket() {
+        let owner = crate::control::tests::TestHost::spawn(
+            WorldState::new(ScriptBotsConfig {
+                world_width: 64,
+                world_height: 64,
+                food_cell_size: 16,
+                rng_seed: Some(42),
+                persistence_interval: 0,
+                closed: true,
+                ..ScriptBotsConfig::default()
+            })
+            .expect("small paused batch world"),
+        );
+        let handle = owner.handle();
+        let state = ApiState {
+            handle: handle.clone(),
+            scenario: None,
+            presented_frame: empty_presented_frame(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("Content-Type", "application/json".parse().unwrap());
+        headers.insert(
+            LAB_SESSION_HEADER,
+            handle.session_id().get().to_string().parse().unwrap(),
+        );
+        let body = json!({"count": 3, "idempotency_key": "all-batch-transports"});
+        let Json(reserved) = post_step_batch(
+            State(state.clone()),
+            headers.clone(),
+            axum::body::Bytes::from(serde_json::to_vec(&body).unwrap()),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("batch reservation: {}", error.message));
+        assert_eq!(reserved.phase, StepBatchPhase::Reserved);
+        assert_eq!(reserved.attempted_count, 0);
+        assert_eq!(reserved.admitted_count, 0);
+        assert_eq!(handle.status().unwrap().tick, 0);
+        let batch_id = reserved.batch_id.clone();
+
+        let mcp = mcp_http_test_state(handle.clone(), ServerBuilder::new("step-batches", "0"));
+        let initialized = map_policy_mcp_request(
+            &mcp,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                    "clientInfo": {"name": "step-batches", "version": "0"}}
+            }),
+        )
+        .await;
+        assert!(initialized.get("error").is_none(), "{initialized}");
+        let listed = map_policy_mcp_request(
+            &mcp,
+            json!({"jsonrpc":"2.0", "id":3, "method":"tools/list", "params":{}}),
+        )
+        .await;
+        let tools = listed["result"]["tools"]
+            .as_array()
+            .expect("tool discovery");
+        for name in ["create_step_batch", "advance_step_batch", "get_step_batch"] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).expect(name);
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        }
+        let unknown = map_policy_mcp_request(
+            &mcp,
+            json!({"jsonrpc":"2.0", "id":4, "method":"tools/call",
+                "params":{"name":"advance_step_batch", "arguments":{"batch_id":"prior-process-batch"}}}),
+        )
+        .await;
+        assert_mcp_handler_refusal(
+            &unknown,
+            "step batch 'prior-process-batch' is not retained by this control service; do not recreate it as an execution retry",
+        );
+        let repeated = map_policy_mcp_request(
+            &mcp,
+            json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+                "params":{"name":"create_step_batch", "arguments":body}}),
+        )
+        .await;
+        assert_eq!(mcp_step_batch(&repeated), reserved);
+        let repeated = websocket_step_batch(
+            apply_ws_control_message(
+                handle.clone(),
+                json!({"command":"step_batch_create", "request_id":"reserve-reply",
+                    "count":3, "idempotency_key":"all-batch-transports"})
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(repeated, reserved);
+        assert_eq!(
+            handle.status().unwrap().tick,
+            0,
+            "reservation retries submit no science"
+        );
+
+        let Json(read_only) = get_step_batch(
+            State(state.clone()),
+            headers.clone(),
+            axum::extract::Path(batch_id.clone()),
+            Ok(axum::extract::Query(StepBatchPageQuery {
+                offset: 0,
+                limit: 2,
+            })),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("reserved batch read: {}", error.message));
+        assert_eq!(read_only.attempted_count, 0);
+        assert_eq!(handle.status().unwrap().tick, 0);
+
+        let mut progress = reserved;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut turn = 0_u64;
+        while progress.phase != StepBatchPhase::Complete {
+            assert!(std::time::Instant::now() < deadline, "{progress:?}");
+            progress = match turn % 3 {
+                0 => {
+                    let Json(batch) = post_step_batch_advance(
+                        State(state.clone()),
+                        headers.clone(),
+                        axum::extract::Path(batch_id.clone()),
+                        axum::body::Bytes::new(),
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("REST batch advance: {}", error.message));
+                    batch
+                }
+                1 => {
+                    let reply = map_policy_mcp_request(
+                        &mcp,
+                        json!({"jsonrpc":"2.0", "id":turn + 10, "method":"tools/call",
+                            "params":{"name":"advance_step_batch",
+                                "arguments":{"batch_id":batch_id}}}),
+                    )
+                    .await;
+                    mcp_step_batch(&reply)
+                }
+                _ => websocket_step_batch(
+                    apply_ws_control_message(
+                        handle.clone(),
+                        json!({"command":"step_batch_advance", "batch_id":batch_id,
+                            "request_id":"advance-reply"})
+                        .to_string(),
+                    )
+                    .await,
+                ),
+            };
+            assert_eq!(progress.batch_id, batch_id);
+            assert!(progress.applied_count <= progress.requested_count);
+            assert!(!matches!(
+                progress.phase,
+                StepBatchPhase::Stopped | StepBatchPhase::Indeterminate
+            ));
+            turn += 1;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(progress.applied_count, 3);
+        assert_eq!(progress.settled_count, 3);
+        assert_eq!(handle.status().unwrap().tick, 3);
+
+        let Json(first) = get_step_batch(
+            State(state.clone()),
+            headers.clone(),
+            axum::extract::Path(batch_id.clone()),
+            Ok(axum::extract::Query(StepBatchPageQuery {
+                offset: 0,
+                limit: 2,
+            })),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("first receipt page: {}", error.message));
+        assert_eq!(first.entries.len(), 2);
+        assert_eq!(first.next_offset, Some(2));
+        let tail = websocket_step_batch(
+            apply_ws_control_message(
+                handle.clone(),
+                json!({"command":"step_batch_status", "batch_id":batch_id,
+                    "offset":2, "limit":2, "request_id":"page-reply"})
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(tail.entries.len(), 1);
+        assert_eq!(tail.next_offset, None);
+        let mut ids = std::collections::BTreeSet::new();
+        for (index, entry) in first.entries.iter().chain(&tail.entries).enumerate() {
+            assert_eq!(entry.index, index as u64);
+            assert!(ids.insert(entry.command_id.clone()));
+            let receipt = entry.receipt.as_ref().expect("retained applied receipt");
+            assert_eq!(receipt.application_state, "applied");
+            assert_eq!(receipt.applied_tick, Some(index as u64 + 1));
+        }
+
+        // Retrying an already completed batch through either mutation transport
+        // preserves its original constituents and cannot add another tick.
+        let reply = map_policy_mcp_request(
+            &mcp,
+            json!({"jsonrpc":"2.0", "id":100, "method":"tools/call",
+                "params":{"name":"advance_step_batch", "arguments":{"batch_id":batch_id}}}),
+        )
+        .await;
+        assert_eq!(mcp_step_batch(&reply).phase, StepBatchPhase::Complete);
+        let repeated = websocket_step_batch(
+            apply_ws_control_message(
+                handle.clone(),
+                json!({"command":"step_batch_advance", "batch_id":batch_id,
+                    "request_id":"completed-retry"})
+                .to_string(),
+            )
+            .await,
+        );
+        assert_eq!(repeated.applied_count, 3);
+        assert_eq!(handle.status().unwrap().tick, 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "real HTTP routing proves owner fencing and invalid requests cannot advance a reserved batch"
+    )]
+    async fn step_batch_routes_fence_owners_and_refuse_invalid_execution_retries() {
+        let owner = test_host();
+        let reservation = ControlServerReservation::prepare(ControlServerConfig {
+            rest_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            mcp_transport: McpTransportConfig::Disabled,
+            ..ControlServerConfig::default()
+        })
+        .unwrap();
+        let address = reservation.rest_address().unwrap();
+        let (server, _) = reservation.launch(owner.port.clone(), false).unwrap();
+        let handle = server.control_handle().unwrap();
+        let client = reqwest::Client::new();
+        let root = format!("http://{address}/api/control/step-batches");
+        let session = handle.session_id().get();
+        let wrong_session = session.wrapping_add(1).to_string();
+        let body = json!({"count":2, "idempotency_key":"validated-batch"});
+        let refused = client
+            .post(&root)
+            .header(LAB_SESSION_HEADER, &wrong_session)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status().as_u16(), 409);
+        let reserved: StepBatchDto = client
+            .post(&root)
+            .header(LAB_SESSION_HEADER, session.to_string())
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reserved.phase, StepBatchPhase::Reserved);
+        let batch_url = format!("{root}/{}", reserved.batch_id);
+        let advance_url = format!("{batch_url}/advance");
+        for request in [client.get(&batch_url), client.post(&advance_url)] {
+            let response = request
+                .header(LAB_SESSION_HEADER, &wrong_session)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 409);
+        }
+        for body in [
+            r#"{"count":0}"#,
+            r#"{"count":100001}"#,
+            r#"{"count":2,"count":3}"#,
+            r#"{"count":2,"unexpected":true}"#,
+            r#"{"count":2,"idempotency_key":""}"#,
+            r#"[]"#,
+        ] {
+            let response = client
+                .post(&root)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 400, "{body}");
+        }
+        let conflict = client
+            .post(&root)
+            .json(&json!({"count":3, "idempotency_key":"validated-batch"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status().as_u16(), 409);
+        for query in [
+            "offset=1",
+            "limit=0",
+            "limit=17",
+            "limit=invalid",
+            "offset=0&offset=0",
+            "unexpected=true",
+        ] {
+            let response = client
+                .get(format!("{batch_url}?{query}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 400, "{query}");
+            let error: Value = response.json().await.unwrap();
+            assert!(error["message"].is_string(), "{error}");
+        }
+        for request in [
+            client.get(format!("{root}/prior-process-batch")),
+            client.post(format!("{root}/prior-process-batch/advance")),
+        ] {
+            assert_eq!(request.send().await.unwrap().status().as_u16(), 404);
+        }
+        let invalid_advance = client
+            .post(&advance_url)
+            .json(&json!({"count":2}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid_advance.status().as_u16(), 400);
+        let oversized = client
+            .post(&root)
+            .json(&json!({
+                "count":2, "idempotency_key":"x".repeat(MAX_WS_CONTROL_MESSAGE_BYTES),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized.status().as_u16(), 413);
+        for request in [
+            json!({"command":"step_batch_advance", "batch_id":reserved.batch_id, "count":2}),
+            json!({"command":"step_batch_status", "batch_id":reserved.batch_id, "limit":0}),
+            json!({"command":"step_batch_create", "count":2, "batch_id":reserved.batch_id}),
+        ] {
+            let reply = apply_ws_control_message(handle.clone(), request.to_string()).await;
+            assert!(matches!(
+                reply.outcome,
+                WsControlOutcome::Error { status: 400, .. }
+            ));
+        }
+        let unknown = apply_ws_control_message(
+            handle.clone(),
+            json!({"command":"step_batch_advance", "batch_id":"prior-process-batch"}).to_string(),
+        )
+        .await;
+        assert!(matches!(
+            unknown.outcome,
+            WsControlOutcome::Error { status: 404, .. }
+        ));
+        let observed: StepBatchDto = client
+            .get(&batch_url)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(observed, reserved);
+        assert_eq!(
+            handle.status().unwrap().tick,
+            0,
+            "no rejected request advances science"
+        );
+        server.shutdown().unwrap();
+    }
+
+    #[test]
+    fn step_batch_paths_and_progress_are_discoverable() {
+        let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI document");
+        for (path, method) in [
+            ("/api/control/step-batches", "post"),
+            ("/api/control/step-batches/{batch_id}/advance", "post"),
+            ("/api/control/step-batches/{batch_id}", "get"),
+        ] {
+            assert!(!document["paths"][path][method].is_null(), "{path}");
+        }
+        let schemas = &document["components"]["schemas"];
+        for field in [
+            "batch_id",
+            "session_id",
+            "requested_count",
+            "attempted_count",
+            "admitted_count",
+            "applied_count",
+            "settled_count",
+            "phase",
+            "entries",
+        ] {
+            assert!(
+                !schemas["StepBatchDto"]["properties"][field].is_null(),
+                "{field}"
+            );
+        }
+        for field in [
+            "command_id",
+            "submission_state",
+            "receipt",
+            "observation_error",
+        ] {
+            assert!(
+                !schemas["StepBatchEntryDto"]["properties"][field].is_null(),
+                "{field}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn single_step_retries_share_identity_across_rest_mcp_and_websocket() {
         let host = crate::control::tests::TestHost::spawn(
@@ -12126,19 +15275,22 @@ mod tests {
 
         let mut unkeyed = HeaderMap::new();
         unkeyed.insert("Content-Type", "application/json".parse().unwrap());
-        let Json(batch) = post_step(
+        let Err(refused) = post_step(
             State(state),
             unkeyed,
             axum::body::Bytes::from_static(br#"{"count":2}"#),
         )
         .await
-        .expect("existing unkeyed batch");
-        host.wait_applied(&batch);
-        assert_eq!(handle.status().unwrap().tick, 3);
+        else {
+            panic!("untracked multi-step submissions must be refused");
+        };
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(refused.message.contains("/api/control/step-batches"));
+        assert_eq!(handle.status().unwrap().tick, 1);
     }
 
     #[tokio::test]
-    async fn rest_step_requires_object_without_changing_empty_or_batch_behavior() {
+    async fn rest_step_requires_object_and_refuses_untracked_batches() {
         let (handle, host) = handle();
         let state = ApiState {
             handle: handle.clone(),
@@ -12179,15 +15331,18 @@ mod tests {
         .await
         .unwrap_or_else(|error| panic!("empty-body step refused: {}", error.message));
         host.wait_applied(&single);
-        let Json(batch) = post_step(
+        let Err(refused) = post_step(
             State(state),
             headers,
             axum::body::Bytes::from_static(br#"{"count":2}"#),
         )
         .await
-        .unwrap_or_else(|error| panic!("unkeyed batch refused: {}", error.message));
-        host.wait_applied(&batch);
-        assert_eq!(handle.status().unwrap().tick, before.world.tick + 3);
+        else {
+            panic!("a multi-step request must retain a batch identity before execution");
+        };
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(refused.message.contains("/api/control/step-batches"));
+        assert_eq!(handle.status().unwrap().tick, before.world.tick + 1);
     }
 
     #[tokio::test]
@@ -12275,10 +15430,7 @@ mod tests {
             (json!({"count":null}), None),
             (json!({"count":true}), None),
             (json!({"count":u64::MAX}), None),
-            (
-                json!({"count":2, "idempotency_key":"refused-step"}),
-                Some("idempotency keys require count=1; submit individually keyed steps for retryable batches"),
-            ),
+            (json!({"count":2, "idempotency_key":"refused-step"}), None),
             (json!({"cout":2}), None),
             (json!({"idempotency_key":7}), None),
             (
@@ -12297,6 +15449,12 @@ mod tests {
             let direct = tool
                 .call(&ctx, arguments.clone())
                 .expect_err("invalid step must be refused directly");
+            if arguments["count"] == 2 {
+                assert_eq!(
+                    direct.message,
+                    "count > 1 requires a retained step batch: reserve with /api/control/step-batches, retain its batch_id, then advance that exact identity",
+                );
+            }
             let response = map_policy_mcp_request(
                 &mcp,
                 json!({
@@ -12375,6 +15533,166 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "real REST and MCP requests distinguish live narrative provenance, explicit island refusal and malformed selectors"
+    )]
+    async fn narrative_rest_and_mcp_preserve_unknown_live_island_identity() {
+        use scriptbots_core::{AgentData, Intervention, Region, narrative::EventKind};
+
+        let mut world = WorldState::new(ScriptBotsConfig {
+            world_width: 64,
+            world_height: 64,
+            food_cell_size: 16,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            closed: true,
+            metabolism_drain: 0.0,
+            movement_drain: 0.0,
+            temperature_discomfort_rate: 0.0,
+            aging_health_decay_rate: 0.0,
+            spike_damage: 0.0,
+            spike_energy_cost: 0.0,
+            reproduction_energy_threshold: f32::MAX,
+            food_growth_rate: 0.0,
+            history_capacity: 16,
+            narrative_interval: 8,
+            persistence_interval: 0,
+            rng_seed: Some(42),
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        world
+            .try_spawn_agent(AgentData {
+                health: 2.0,
+                ..AgentData::default()
+            })
+            .unwrap();
+        for _ in 0..8 {
+            world.step().unwrap();
+        }
+        world
+            .enqueue_intervention(Intervention::Meteor {
+                region: Region::All,
+                lethality: 10.0,
+                scorch: 0.0,
+            })
+            .unwrap();
+        for _ in 0..8 {
+            world.step().unwrap();
+        }
+        let event = world
+            .narrative_events()
+            .iter()
+            .find(|event| event.kind == EventKind::Extinction)
+            .expect("actual extinction detector produced a live narrative")
+            .clone();
+        let owner = crate::control::tests::TestHost::spawn(world);
+        let reservation = ControlServerReservation::prepare(ControlServerConfig {
+            rest_address: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            mcp_transport: McpTransportConfig::Disabled,
+            ..ControlServerConfig::default()
+        })
+        .unwrap();
+        let address = reservation.rest_address().unwrap();
+        let (server, _) = reservation.launch(owner.port.clone(), false).unwrap();
+        let handle = server.control_handle().unwrap();
+        let mcp = mcp_http_test_state(handle.clone(), ServerBuilder::new("narrative-island", "0"));
+        let initialized = map_policy_mcp_request(
+            &mcp,
+            json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
+                "protocolVersion":"2024-11-05", "capabilities":{},
+                "clientInfo":{"name":"narrative-island", "version":"0"}}}),
+        )
+        .await;
+        assert!(initialized.get("error").is_none(), "{initialized}");
+
+        for (name, path, arguments) in [
+            (
+                "narrative_search",
+                "/api/narrative/search?q=population".to_owned(),
+                json!({"query":"population"}),
+            ),
+            (
+                "narrative_around",
+                format!("/api/narrative/around/{}?window=0", event.tick.0),
+                json!({"tick":event.tick.0, "window":0}),
+            ),
+        ] {
+            let response = http_get(address, &path);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            let hits: Vec<NarrativeSearchHitDto> =
+                serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert!(hits.iter().any(|hit| {
+                hit.tick == event.tick.0
+                    && hit.kind == event.kind.as_str()
+                    && hit.metric == event.metric
+                    && hit.human_text == event.human_text
+            }));
+            assert!(hits.iter().all(|hit| hit.island_id.is_none()));
+            let response = map_policy_mcp_request(
+                &mcp,
+                json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{
+                    "name":name, "arguments":arguments}}),
+            )
+            .await;
+            let mcp_hits: Vec<NarrativeSearchHitDto> = serde_json::from_str(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("MCP narrative result"),
+            )
+            .unwrap();
+            assert_eq!(mcp_hits, hits);
+
+            for island_id in [0, 7, u32::MAX] {
+                let mut selected = arguments.clone();
+                selected["island_id"] = json!(island_id);
+                let refusal = if name == "narrative_search" {
+                    handle.narrative_search(serde_json::from_value(selected.clone()).unwrap())
+                } else {
+                    handle.narrative_around(serde_json::from_value(selected.clone()).unwrap())
+                }
+                .expect_err("an explicit island must not borrow unattributed live events");
+                let ControlError::NarrativeSearch(
+                    crate::narrative_search::NarrativeSearchError::StorageUnavailable(diagnostic),
+                ) = refusal
+                else {
+                    panic!("island selection requires persistent provenance");
+                };
+                let response = http_get(address, &format!("{path}&island_id={island_id}"));
+                assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+                let body: Value =
+                    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["message"], diagnostic);
+                let response = map_policy_mcp_request(
+                    &mcp,
+                    json!({"jsonrpc":"2.0", "id":3, "method":"tools/call", "params":{
+                        "name":name, "arguments":selected}}),
+                )
+                .await;
+                assert_mcp_handler_refusal(&response, &diagnostic);
+            }
+            for invalid in [json!(-1), json!(4_294_967_296_u64), json!(1.5)] {
+                let response = http_get(address, &format!("{path}&island_id={invalid}"));
+                assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+                let mut invalid_arguments = arguments.clone();
+                invalid_arguments["island_id"] = invalid;
+                let response = map_policy_mcp_request(
+                    &mcp,
+                    json!({"jsonrpc":"2.0", "id":4, "method":"tools/call", "params":{
+                        "name":name, "arguments":invalid_arguments}}),
+                )
+                .await;
+                assert_eq!(
+                    response["error"]["code"],
+                    i32::from(McpErrorCode::InvalidParams)
+                );
+            }
+        }
+        server.shutdown().unwrap();
+    }
+
     /// The MCP roster README documents and that `ControlToolKind` dispatches.
     ///
     /// Registration is hand-written per tool, so a `ControlToolKind` variant can be
@@ -12386,6 +15704,29 @@ mod tests {
     fn mcp_tool_roster_is_complete() {
         let (control, _receiver) = handle();
         let discovery = control.schema();
+        assert!(
+            control
+                .version()
+                .capabilities
+                .iter()
+                .any(|name| name == "narrative_run_catalog")
+        );
+        assert!(
+            discovery
+                .routes
+                .iter()
+                .any(|route| route == "/api/narrative/runs")
+        );
+        for schema in [
+            "NarrativeRunCatalogDto",
+            "NarrativeRunCatalogEntryDto",
+            "NarrativeIslandCatalogDto",
+            "NarrativeIslandCatalogEntryDto",
+            "NarrativePopulationDto",
+            "NarrativePopulationTickDto",
+        ] {
+            assert!(discovery.schemas.iter().any(|name| name == schema));
+        }
         assert!(
             control
                 .version()
@@ -12409,6 +15750,18 @@ mod tests {
         let registered: BTreeSet<String> =
             server.tools().into_iter().map(|tool| tool.name).collect();
         let expected: BTreeSet<String> = [
+            "replay_capabilities",
+            "replay_review",
+            "artifact_export_destination",
+            "artifact_export",
+            "get_observatory",
+            "get_native_view",
+            "set_native_view",
+            "list_creatures",
+            "inspect_creature",
+            "get_selection",
+            "update_selection",
+            "creature_action",
             "list_presets",
             "apply_preset",
             "list_knobs",
@@ -12419,6 +15772,9 @@ mod tests {
             "pause",
             "resume",
             "step",
+            "create_step_batch",
+            "advance_step_batch",
+            "get_step_batch",
             "set_speed",
             "get_status",
             "shutdown",
@@ -12427,6 +15783,9 @@ mod tests {
             "map_apply",
             "narrative_search",
             "narrative_around",
+            "narrative_runs",
+            "narrative_islands",
+            "narrative_population",
             "get_version",
             "get_schema",
             "experiment_create",
@@ -12434,6 +15793,7 @@ mod tests {
             "experiment_status",
             "experiment_run_artifacts",
             "experiment_compare",
+            "experiment_compare_family",
             "experiment_cancel",
             "experiment_resume",
             "experiment_retry_failed",
@@ -12543,6 +15903,60 @@ mod tests {
                 crate::experiment_runner::MAX_RUN_COMPONENT_BYTES
             );
         }
+        let family_schema = &tools
+            .iter()
+            .find(|tool| tool.name == "experiment_compare_family")
+            .unwrap()
+            .input_schema;
+        assert_eq!(family_schema["additionalProperties"], false);
+        assert_eq!(
+            family_schema["required"],
+            json!([
+                "experiment_id",
+                "baseline_variant",
+                "challenger_variants",
+                "metrics"
+            ]),
+        );
+        assert_eq!(
+            family_schema["properties"]["challenger_variants"]["uniqueItems"],
+            true
+        );
+        assert_eq!(
+            family_schema["properties"]["challenger_variants"]["maxItems"],
+            crate::control::MAX_EXPERIMENT_COMPARISON_CHALLENGERS,
+        );
+        assert_eq!(family_schema["properties"]["metrics"]["uniqueItems"], true);
+        assert_eq!(
+            family_schema["properties"]["metrics"]["items"]["enum"],
+            json!(crate::experiment_runner::EXPERIMENT_ENDPOINT_METRICS),
+        );
+        let family_path = "/api/v1/experiments/{experiment_id}/compare-family";
+        assert!(discovery.routes.iter().any(|path| path == family_path));
+        assert!(
+            discovery
+                .schemas
+                .iter()
+                .any(|name| name == "ExperimentComparisonFamilyDto")
+        );
+        let family_openapi = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        assert_eq!(
+            family_openapi["paths"][family_path]["post"]["responses"]["200"]["content"]["application/json"]
+                ["schema"]["$ref"],
+            "#/components/schemas/ExperimentComparisonFamilyDto",
+        );
+        let family_request: JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"experiment_compare_family", "lane":"command", "arguments":{
+                "experiment_id":"saved", "baseline_variant":"baseline",
+                "challenger_variants":["challenger"], "metrics":["alive_agents"]
+            }}
+        }))
+        .unwrap();
+        assert_eq!(
+            mcp_request_work_lane(&family_request),
+            ControlWorkLane::Work
+        );
         let retry = &tools
             .iter()
             .find(|tool| tool.name == "experiment_retry_failed")
@@ -13244,6 +16658,9 @@ mod tests {
         assert_eq!(reply.protocol_version, WS_CONTROL_PROTOCOL_VERSION);
         match reply.outcome {
             WsControlOutcome::Receipt { receipt } => receipt,
+            WsControlOutcome::StepBatch { batch } => {
+                panic!("expected one command receipt, got batch {}", batch.batch_id)
+            }
             WsControlOutcome::Error { status, message } => {
                 panic!("expected owner receipt, got {status}: {message}")
             }
@@ -13324,6 +16741,439 @@ mod tests {
                 .speed_multiplier,
             2.0
         );
+    }
+
+    #[test]
+    fn websocket_pause_rules_require_complete_exact_source_and_rule_fields() {
+        let valid = json!({
+            "protocol_version": 1,
+            "request_id": "native-rule-edit",
+            "command": "pause_rules",
+            "session_id": u64::MAX.to_string(),
+            "expected_config_revision": "9007199254740993",
+            "rules": {
+                "auto_pause_on_spike_hit": true,
+                "auto_pause_age_above": u32::MAX,
+                "auto_pause_population_below": 0,
+            },
+        });
+        let parsed = parse_ws_control_message(&valid.to_string()).unwrap();
+        assert_eq!(parsed.session_id.as_deref(), Some("18446744073709551615"));
+        assert_eq!(
+            parsed.expected_config_revision.as_deref(),
+            Some("9007199254740993")
+        );
+        assert_eq!(
+            parsed.rules.unwrap(),
+            scriptbots_core::ControlSettings {
+                auto_pause_on_spike_hit: true,
+                auto_pause_age_above: Some(u32::MAX),
+                auto_pause_population_below: Some(0),
+            }
+        );
+        let mut disabled = valid.clone();
+        disabled["rules"] = json!({
+            "auto_pause_on_spike_hit": false,
+            "auto_pause_age_above": null,
+            "auto_pause_population_below": null,
+        });
+        assert_eq!(
+            parse_ws_control_message(&disabled.to_string())
+                .unwrap()
+                .rules
+                .unwrap(),
+            scriptbots_core::ControlSettings::default()
+        );
+
+        for field in valid.as_object().unwrap().keys() {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                parse_ws_control_message(&missing.to_string()).is_err(),
+                "missing {field}"
+            );
+        }
+        for field in valid["rules"].as_object().unwrap().keys() {
+            let mut missing = valid.clone();
+            missing["rules"].as_object_mut().unwrap().remove(field);
+            assert!(
+                parse_ws_control_message(&missing.to_string()).is_err(),
+                "missing {field}"
+            );
+        }
+        for field in [
+            "speed",
+            "command_id",
+            "count",
+            "idempotency_key",
+            "unrecognized",
+        ] {
+            let mut extra = valid.clone();
+            extra[field] = Value::Null;
+            assert!(
+                parse_ws_control_message(&extra.to_string()).is_err(),
+                "extra {field}"
+            );
+        }
+        let mut extra_rule = valid.clone();
+        extra_rule["rules"]["future_condition"] = Value::Null;
+        assert!(parse_ws_control_message(&extra_rule.to_string()).is_err());
+        for field in ["session_id", "expected_config_revision"] {
+            for invalid in [
+                json!(0),
+                json!(null),
+                json!("01"),
+                json!("+1"),
+                json!("18446744073709551616"),
+                json!(" 1"),
+                json!("1.0"),
+            ] {
+                let mut request = valid.clone();
+                request[field] = invalid;
+                assert!(
+                    parse_ws_control_message(&request.to_string()).is_err(),
+                    "{field}: {request}"
+                );
+            }
+        }
+        for field in ["auto_pause_age_above", "auto_pause_population_below"] {
+            for invalid in [
+                json!(-1),
+                json!(1.5),
+                json!(4294967296_u64),
+                json!("1"),
+                json!(false),
+            ] {
+                let mut request = valid.clone();
+                request["rules"][field] = invalid;
+                assert!(
+                    parse_ws_control_message(&request.to_string()).is_err(),
+                    "{field}: {request}"
+                );
+            }
+        }
+        for invalid in [json!(null), json!(0), json!("true")] {
+            let mut request = valid.clone();
+            request["rules"]["auto_pause_on_spike_hit"] = invalid;
+            assert!(parse_ws_control_message(&request.to_string()).is_err());
+        }
+        for invalid in [json!(""), json!(" edited-key "), json!(null)] {
+            let mut request = valid.clone();
+            request["request_id"] = invalid;
+            assert!(parse_ws_control_message(&request.to_string()).is_err());
+        }
+        for field in ["rules", "expected_config_revision"] {
+            let mut request = json!({"command": "step"});
+            request[field] = Value::Null;
+            assert!(parse_ws_control_message(&request.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn websocket_pause_rules_return_owner_receipts_and_recover_without_resubmission() {
+        let (handle, owner) = handle();
+        let before = handle.read_snapshot().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let key = "native-pause-edit-with-lost-reply";
+        let request = json!({
+            "protocol_version": 1,
+            "request_id": key,
+            "command": "pause_rules",
+            "session_id": before.session_id.get().to_string(),
+            "expected_config_revision": before.revisions.config.get().to_string(),
+            "rules": {
+                "auto_pause_on_spike_hit": true,
+                "auto_pause_age_above": 123,
+                "auto_pause_population_below": 7,
+            },
+        });
+        let admission = websocket_receipt(runtime.block_on(apply_ws_control_message(
+            handle.clone(),
+            request.to_string(),
+        )));
+        let applied = owner.wait_applied(&admission);
+        let after = handle.read_snapshot().unwrap();
+        let mut expected = before.config.as_ref().clone();
+        expected.control = scriptbots_core::ControlSettings {
+            auto_pause_on_spike_hit: true,
+            auto_pause_age_above: Some(123),
+            auto_pause_population_below: Some(7),
+        };
+        assert_eq!(after.config.as_ref(), &expected);
+        assert_eq!(after.world.tick, before.world.tick);
+        assert_eq!(after.playback, before.playback);
+
+        let recovery = json!({
+            "protocol_version": 1,
+            "request_id": "recover-native-rule-edit",
+            "command": "status_by_key",
+            "idempotency_key": key,
+            "session_id": before.session_id.get().to_string(),
+        });
+        let recovered = websocket_receipt(runtime.block_on(apply_ws_control_message(
+            handle.clone(),
+            recovery.to_string(),
+        )));
+        assert_eq!(recovered.command_id, applied.command_id);
+        assert_eq!(recovered.application_state, "applied");
+        assert_eq!(recovered.config_revision, after.revisions.config.get());
+        assert!(Arc::ptr_eq(&after, &handle.read_snapshot().unwrap()));
+        let status = serde_json::to_value(handle.remote_owner_status().unwrap()).unwrap();
+        assert_eq!(status["pauseRules"], request["rules"]);
+        assert!(status["autoPauseReason"].is_null());
+
+        let mut stale = request.clone();
+        stale["request_id"] = json!("stale-rule-edit");
+        let refusal = runtime.block_on(apply_ws_control_message(handle.clone(), stale.to_string()));
+        assert!(matches!(
+            refusal.outcome,
+            WsControlOutcome::Error { status: 409, .. }
+        ));
+        let mut foreign = request;
+        foreign["request_id"] = json!("foreign-rule-edit");
+        foreign["session_id"] = json!("18446744073709551615");
+        foreign["expected_config_revision"] = json!(after.revisions.config.get().to_string());
+        let refusal = runtime.block_on(apply_ws_control_message(
+            handle.clone(),
+            foreign.to_string(),
+        ));
+        assert!(matches!(
+            refusal.outcome,
+            WsControlOutcome::Error { status: 409, .. }
+        ));
+        assert!(Arc::ptr_eq(&after, &handle.read_snapshot().unwrap()));
+    }
+
+    #[test]
+    fn websocket_status_by_key_recovers_lost_reply_without_resubmission() {
+        let (handle, owner) = handle();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("WebSocket recovery runtime");
+        let key = "lost-first-step-reply";
+        let expected_id = handle
+            .prepare_control_command(scriptbots_core::ControlCommand::Step, Some(key))
+            .unwrap()
+            .command_id
+            .to_string();
+        let lost = runtime.block_on(apply_ws_control_message(
+            handle.clone(),
+            json!({"protocol_version": 1, "request_id": key, "command": "step"}).to_string(),
+        ));
+        drop(lost);
+        let applied = owner.wait_finished(&expected_id);
+        assert_eq!(applied.application_state, "applied");
+        assert_eq!(applied.applied_tick, Some(1));
+        let before = handle.read_snapshot().unwrap();
+        let session = handle.session_id().get().to_string();
+
+        for index in 0..3 {
+            let request_id = format!("recover-lost-step-{index}");
+            let reply = runtime.block_on(apply_ws_control_message(
+                owner.handle(),
+                json!({
+                    "protocol_version": 1,
+                    "request_id": request_id,
+                    "command": "status_by_key",
+                    "idempotency_key": key,
+                    "session_id": session
+                })
+                .to_string(),
+            ));
+            assert_eq!(reply.request_id.as_deref(), Some(request_id.as_str()));
+            assert_eq!(websocket_receipt(reply), applied);
+        }
+        for (lookup_key, lookup_session, expected_status) in [
+            ("never-admitted", session.clone(), 404),
+            (key, (handle.session_id().get() + 1).to_string(), 409),
+        ] {
+            let reply = runtime.block_on(apply_ws_control_message(
+                handle.clone(),
+                json!({
+                    "protocol_version": 1,
+                    "request_id": "refused-lookup",
+                    "command": "status_by_key",
+                    "idempotency_key": lookup_key,
+                    "session_id": lookup_session
+                })
+                .to_string(),
+            ));
+            let wire = serde_json::to_value(reply).unwrap();
+            assert_eq!(wire["request_id"], "refused-lookup");
+            assert_eq!(wire["type"], "error");
+            assert_eq!(wire["status"], expected_status);
+        }
+        let after = handle.read_snapshot().unwrap();
+        assert_eq!(after.world, before.world);
+        assert_eq!(after.revisions, before.revisions);
+        assert_eq!(after.last_applied_command, before.last_applied_command);
+        assert_eq!(after.command_queue_depth, 0);
+        let next = handle.pause(None).unwrap();
+        assert_eq!(
+            next.admission_sequence,
+            applied.admission_sequence.map(|sequence| sequence + 1)
+        );
+        owner.wait_applied(&next);
+        assert_eq!(handle.status().unwrap().tick, 1);
+    }
+
+    #[test]
+    fn websocket_status_by_key_never_reapplies_after_volatile_history_eviction() {
+        let world = WorldState::new(ScriptBotsConfig {
+            world_width: 64,
+            world_height: 64,
+            food_cell_size: 16,
+            rng_seed: Some(42),
+            persistence_interval: 0,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            closed: true,
+            ..ScriptBotsConfig::default()
+        })
+        .expect("bounded recovery world");
+        let owner = crate::control::tests::TestHost::spawn_with_command_history(world, 1);
+        let handle = owner.handle();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("bounded recovery runtime");
+        let key = "evicted-step-reply";
+        let expected_id = handle
+            .prepare_control_command(scriptbots_core::ControlCommand::Step, Some(key))
+            .unwrap()
+            .command_id
+            .to_string();
+        drop(runtime.block_on(apply_ws_control_message(
+            handle.clone(),
+            json!({"protocol_version": 1, "request_id": key, "command": "step"}).to_string(),
+        )));
+        owner.wait_finished(&expected_id);
+        let mut later = Vec::new();
+        for index in 0..3 {
+            let receipt = websocket_receipt(
+                runtime.block_on(apply_ws_control_message(
+                    handle.clone(),
+                    json!({
+                        "protocol_version": 1,
+                        "request_id": format!("later-step-{index}"),
+                        "command": "step"
+                    })
+                    .to_string(),
+                )),
+            );
+            later.push(owner.wait_applied(&receipt));
+        }
+        assert!(
+            handle.command_status(&expected_id).unwrap().is_none(),
+            "both the actual owner history and its channel mirror must evict the original"
+        );
+        let before = handle.read_snapshot().unwrap();
+        assert_eq!(before.world.tick, 4);
+        for index in 0..3 {
+            let reply = runtime.block_on(apply_ws_control_message(
+                owner.handle(),
+                json!({
+                    "protocol_version": 1,
+                    "request_id": format!("recover-evicted-step-{index}"),
+                    "command": "status_by_key",
+                    "idempotency_key": key,
+                    "session_id": handle.session_id().get().to_string()
+                })
+                .to_string(),
+            ));
+            let wire = serde_json::to_value(reply).unwrap();
+            assert_eq!(wire["type"], "error");
+            assert_eq!(wire["status"], 404);
+        }
+        let after = handle.read_snapshot().unwrap();
+        assert_eq!(after.world, before.world);
+        assert_eq!(after.revisions, before.revisions);
+        assert_eq!(after.last_applied_command, before.last_applied_command);
+        assert_eq!(after.command_queue_depth, 0);
+        let next = handle.pause(None).unwrap();
+        assert_eq!(
+            next.admission_sequence,
+            later
+                .last()
+                .unwrap()
+                .admission_sequence
+                .map(|sequence| sequence + 1),
+            "absent lookups must not consume any admission order"
+        );
+        owner.wait_applied(&next);
+        assert_eq!(handle.status().unwrap().tick, 4);
+    }
+
+    #[test]
+    fn websocket_status_by_key_requires_an_exact_session_scoped_read_shape() {
+        let valid = json!({
+            "protocol_version": 1,
+            "request_id": "read-original",
+            "command": "status_by_key",
+            "idempotency_key": "original-step",
+            "session_id": u64::MAX.to_string()
+        });
+        assert!(parse_ws_control_message(&valid.to_string()).is_ok());
+        for missing in [
+            "protocol_version",
+            "request_id",
+            "idempotency_key",
+            "session_id",
+        ] {
+            let mut request = valid.clone();
+            request.as_object_mut().unwrap().remove(missing);
+            assert!(parse_ws_control_message(&request.to_string()).is_err());
+        }
+        for (field, value) in [
+            ("command_id", json!("00000000000000000000000000000001")),
+            ("speed", json!(1.0)),
+            ("count", json!(1)),
+            ("batch_id", json!("batch")),
+            ("offset", json!(0)),
+            ("limit", json!(1)),
+        ] {
+            for value in [value, Value::Null] {
+                let mut request = valid.clone();
+                request[field] = value;
+                assert!(parse_ws_control_message(&request.to_string()).is_err());
+            }
+        }
+        for session in [
+            Value::Null,
+            json!(1),
+            json!(""),
+            json!("01"),
+            json!("+1"),
+            json!("1 "),
+            json!("1.0"),
+            json!("18446744073709551616"),
+        ] {
+            let mut request = valid.clone();
+            request["session_id"] = session;
+            assert!(parse_ws_control_message(&request.to_string()).is_err());
+        }
+        for key in [json!(""), json!("k".repeat(1025)), json!("read-original")] {
+            let mut request = valid.clone();
+            request["idempotency_key"] = key;
+            assert!(parse_ws_control_message(&request.to_string()).is_err());
+        }
+        for command in [
+            json!({"command": "step"}),
+            json!({"command": "status", "command_id": "00000000000000000000000000000001"}),
+            json!({"command": "step_batch_create", "count": 1}),
+            json!({"command": "step_batch_advance", "batch_id": "retained"}),
+            json!({"command": "step_batch_status", "batch_id": "retained"}),
+        ] {
+            for session in [json!("1"), Value::Null] {
+                let mut request = command.clone();
+                request["session_id"] = session;
+                assert!(parse_ws_control_message(&request.to_string()).is_err());
+            }
+        }
     }
 
     #[test]
@@ -14751,8 +18601,8 @@ mod tests {
         assert_eq!(handle.status().unwrap().tick, 1);
         drop(second);
 
-        // Discard the actual response before reading it, then retry only after
-        // independently observing that its scientific step really happened.
+        // Discard the actual response before reading it. Recover by the original
+        // key on a new socket without replaying a mutation or knowing its command ID.
         let lost_request =
             r#"{"protocol_version":1,"request_id":"lost-step-receipt","command":"step"}"#;
         let mut lost = connect_websocket(address);
@@ -14766,15 +18616,36 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         drop(lost);
+        let before_recovery = handle.read_snapshot().unwrap();
         let mut recovered = connect_websocket(address);
-        send_websocket_text(&mut recovered, lost_request);
+        send_websocket_text(
+            &mut recovered,
+            &json!({
+                "protocol_version": 1,
+                "request_id": "lost-receipt-lookup",
+                "command": "status_by_key",
+                "idempotency_key": "lost-step-receipt",
+                "session_id": handle.session_id().get().to_string()
+            })
+            .to_string(),
+        );
         let recovered_reply = read_websocket_reply(&mut recovered);
-        assert_eq!(recovered_reply["request_id"], "lost-step-receipt");
+        assert_eq!(recovered_reply["request_id"], "lost-receipt-lookup");
+        assert_eq!(recovered_reply["type"], "receipt", "{recovered_reply}");
         assert_eq!(recovered_reply["receipt"]["application_state"], "applied");
+        assert_eq!(recovered_reply["receipt"]["applied_tick"], 2);
+        let after_recovery = handle.read_snapshot().unwrap();
+        assert_eq!(after_recovery.world, before_recovery.world);
+        assert_eq!(after_recovery.revisions, before_recovery.revisions);
+        assert_eq!(
+            after_recovery.last_applied_command,
+            before_recovery.last_applied_command
+        );
+        assert_eq!(after_recovery.command_queue_depth, 0);
         assert_eq!(
             handle.status().unwrap().tick,
             2,
-            "lost receipt must not double-step"
+            "read-only recovery must not double-step"
         );
         drop(recovered);
         server.shutdown().expect("WebSocket server shutdown");
@@ -15162,6 +19033,83 @@ mod tests {
             .body(valid.to_string());
         let plain_response = plain_request.send().await.unwrap();
         assert_eq!(plain_response.status().as_u16(), 415);
+        let family_url = format!("http://{address}/api/v1/experiments/not-created/compare-family");
+        let family = json!({
+            "baseline_variant":"baseline", "challenger_variants":["treatment"],
+            "metrics":["alive_agents", "total_food"]
+        });
+        assert_eq!(
+            client
+                .post(&family_url)
+                .json(&family)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+        );
+        for (field, value, expected) in [
+            ("challenger_variants", json!([]), StatusCode::BAD_REQUEST),
+            (
+                "challenger_variants",
+                json!(["baseline"]),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "challenger_variants",
+                json!(["treatment", "treatment"]),
+                StatusCode::BAD_REQUEST,
+            ),
+            ("metrics", json!([]), StatusCode::BAD_REQUEST),
+            (
+                "metrics",
+                json!(["alive_agents", "alive_agents"]),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "metrics",
+                json!(["invented_fitness"]),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "metrics",
+                json!("alive_agents"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            ("after_tick", json!(1), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                "baseline_variant",
+                json!("b".repeat(4096)),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let mut body = family.clone();
+            body[field] = value;
+            assert_eq!(
+                client
+                    .post(&family_url)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                expected,
+                "{body}",
+            );
+        }
+        let wrong_session = handle.session_id().get().wrapping_add(1);
+        assert_eq!(
+            client
+                .post(&family_url)
+                .header("X-ScriptBots-Session", wrong_session.to_string())
+                .json(&family)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT,
+            "family analysis must cross the same owner-session fence as other Lab reads",
+        );
         assert_eq!(
             handle.status().unwrap().tick,
             0,

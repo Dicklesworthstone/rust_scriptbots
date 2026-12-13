@@ -27,13 +27,17 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use scriptbots_core::narrative::{EventRecord, NarrativeInputRecordV1, NarrativeReplay};
-use scriptbots_core::{AgentUid, Tick};
+use scriptbots_core::rng_domains::IslandId;
+use scriptbots_core::{AgentUid, ScriptBotsConfig, Tick};
 use scriptbots_runtime::RunId;
 use scriptbots_storage::{
-    FinishedRunView, NarrativeInputBindingV1, NarrativeInputPolicyV1, NarrativeInputStreamError,
-    PersistedAgentObservation, PersistedInteraction, PersistedInteractionCapture, PersistedMetric,
-    PersistedRunEvent, PersistenceBatchId, RunEventIdentity, RunManifestRecord, StorageError,
-    StorageReader,
+    FinishedIslandNarrativeInputs, FinishedRunView, IslandNarrativeInputBindingV1,
+    IslandNarrativeInputCursorV1, MetricEndpoint, NarrativeInputBindingV1, NarrativeInputCursorV1,
+    NarrativeInputPageV1, NarrativeInputPolicyV1, NarrativeInputStreamError,
+    PersistedAgentObservation, PersistedAncestryLedger, PersistedInteraction,
+    PersistedInteractionCapture, PersistedMetric, PersistedReplayEvent, PersistedRunEvent,
+    PersistenceBatchId, ReplayTimelineCursor, RunEventBindingV1, RunEventCursorV1,
+    RunEventIdentity, RunEventSelection, RunManifestRecord, StorageError, StorageReader,
 };
 use serde::{Deserialize, Serialize};
 
@@ -80,6 +84,9 @@ pub mod changepoint;
 /// KS) is left for the adapter decision (bd-2z0.11.3). Pure functions over a slice.
 pub mod distribution;
 
+mod receiver_response;
+mod resource_episodes;
+
 /// Run-scoped lineage fitness, uncertainty, and evolutionary explanations (bd-2z0.11.10).
 pub mod lineage;
 
@@ -93,12 +100,15 @@ pub use graphs::*;
 
 /// Statistical certification of narrative events (bd-2z0.11.6).
 pub mod narrative_validate;
+
+/// Quiet and curated scenario budgets evaluated alongside complete saved-event replay.
+pub mod narrative_budget;
 pub use narrative_validate::*;
 
 pub use lineage::{
     EvolutionaryChangeExplanation, FounderLineageRecord, GenerationMetricRow,
-    LINEAGE_FITNESS_SCHEMA_ID_V1, LineageFitness, LineageFitnessMachine, LineageLifespanSummary,
-    LineageRunReconciliation,
+    LINEAGE_FITNESS_SCHEMA_ID_V3, LINEAGE_FITNESS_SCHEMA_VERSION, LineageFitness,
+    LineageFitnessMachine, LineageLifespanSummary, LineageRunReconciliation,
 };
 
 /// Default schema version for unchanged machine-readable report payloads.
@@ -109,19 +119,39 @@ pub use lineage::{
 /// [`NARRATIVE_TIMELINE_SCHEMA_VERSION`], without relabeling unrelated reports.
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
+/// Metric distribution v2 reports descriptive KS distance for fitted candidates.
+pub const METRIC_DISTRIBUTION_SCHEMA_VERSION: u32 = 2;
+
 /// Typed narrative timeline schema; v1 exposed low-level replay records instead.
 ///
 /// V2 preserves complete narrative identities and records, identifies the selected
 /// run, and explicitly scopes kind counts to the returned page. The original
-/// replay-record shape remains available as the `replay-timeline` report at v1.
-pub const NARRATIVE_TIMELINE_SCHEMA_VERSION: u32 = 2;
+/// low-level replay stream remains available as the `replay-timeline` report.
+/// V3 records the island/tick selection and the continuation for chronological pages.
+pub const NARRATIVE_TIMELINE_SCHEMA_VERSION: u32 = 3;
 
-/// Narrative reconstruction with authenticated tick-boundary policy transitions.
+/// Low-level replay timeline with explicit island-scoped event identities.
+///
+/// V2 adds the source island to every event. Tick, sequence and agent UID can
+/// overlap across islands, so v1's unscoped rows cannot identify these events.
+/// V3 adds island and tick selection, scoped counts and forward navigation.
+pub const REPLAY_TIMELINE_SCHEMA_VERSION: u32 = 3;
+
+/// Island-scoped run summary with explicit recent-window provenance and migration counts.
+///
+/// V2 identifies the scientific population, distinguishes complete lifecycle totals from
+/// recent trajectory observations, and labels persistence watermarks as whole-run state.
+pub const RUN_SUMMARY_SCHEMA_VERSION: u32 = 2;
+
+/// Narrative reconstruction with event-time selection over complete detector inputs.
+///
+/// V3 adds an inclusive lower/exclusive upper event tick, echoes the selection,
+/// and counts all matching events before applying the output limit.
 ///
 /// V2 adds the effective policy-change count and final policy. Reconstruction
 /// uses the current detector implementation; this is not a claim of historical
 /// equivalence across different source revisions.
-pub const NARRATIVE_RECONSTRUCT_SCHEMA_VERSION: u32 = 2;
+pub const NARRATIVE_RECONSTRUCT_SCHEMA_VERSION: u32 = 3;
 
 /// Maximum metric rows sampled by `metric-summary` in one bounded SQL page.
 ///
@@ -602,9 +632,30 @@ pub enum AnalyticsError {
     /// Graph construction, algorithm, or export error (bd-2z0.11.7).
     #[error("graph error: {0}")]
     Graph(String),
+    /// A receiver's recorded hearing or steering evidence is inconsistent.
+    #[error("invalid receiver response evidence: {0}")]
+    ReceiverResponse(String),
+    /// The information estimator refused the selected receiver series.
+    #[error(transparent)]
+    Information(#[from] scriptbots_core::infotheory::InfoTheoryError),
+    /// The completed narrative budget report recorded at least one failed condition.
+    #[error("saved narrative failed the requested budget")]
+    NarrativeBudgetFailed,
     /// The canonical narrative detector refused a recorded input or policy.
     #[error("narrative reconstruction error: {0}")]
     NarrativeInput(#[from] scriptbots_core::narrative::NarrativeInputError),
+    /// Complete narrative verification refused an unsupported or incoherent source.
+    #[error("narrative verification error: {0}")]
+    NarrativeVerification(#[from] NarrativeVerificationError),
+    /// Complete archipelago verification could not reconstruct one island's evidence.
+    #[error("narrative verification failed for island {island}: {source}")]
+    IslandEvidence {
+        /// Configured island under inspection.
+        island: u32,
+        /// Typed underlying source or replay failure.
+        #[source]
+        source: Box<Self>,
+    },
 }
 
 /// Read-only context handed to every report.
@@ -1561,6 +1612,12 @@ pub struct ReportOutput {
     pub report: String,
     /// Database path the report ran against (provenance).
     pub db_path: String,
+    /// Database paths actually read by the report, protected during output publication.
+    #[serde(skip)]
+    pub input_databases: Vec<PathBuf>,
+    /// Observed cohort specification, when this report read one.
+    #[serde(skip)]
+    pub input_spec: Option<PathBuf>,
     /// Latest tick present in the database when the report ran, if any.
     pub latest_tick: Option<u64>,
     /// Number of primary rows rendered by this report.
@@ -1610,6 +1667,8 @@ impl Registry {
                 Box::new(graphs::DynastyCommunities),
                 Box::new(graphs::InteractionCentrality),
                 Box::new(narrative_validate::NarrativeValidate),
+                Box::new(receiver_response::ReceiverHearingResponse),
+                Box::new(resource_episodes::ResourceEpisodes),
             ],
         }
     }
@@ -1684,8 +1743,157 @@ fn log_report_stage(stage: &'static str, started: &Instant, rows: usize) {
 /// needs nothing beyond the native estimators.
 struct MetricSummary;
 
+/// Exact scientific population and observed row window behind a scalar report.
+#[derive(Debug, Serialize)]
+struct ScientificSource {
+    run_id: RunId,
+    island_id: u32,
+    explicit_island_selection: bool,
+    row_limit: usize,
+    row_count: usize,
+    first_tick: Option<u64>,
+    last_tick: Option<u64>,
+    truncated: bool,
+}
+
+fn report_island_selection(
+    params: &ReportParams,
+    name: &str,
+) -> Result<Option<IslandId>, AnalyticsError> {
+    params
+        .get(name)
+        .map(|raw| {
+            if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(AnalyticsError::BadParam {
+                    name: name.to_owned(),
+                    reason: "expected an unsigned decimal island ID".to_owned(),
+                });
+            }
+            raw.parse::<u32>()
+                .map(IslandId)
+                .map_err(|error| AnalyticsError::BadParam {
+                    name: name.to_owned(),
+                    reason: error.to_string(),
+                })
+        })
+        .transpose()
+}
+
+/// Recorded population and observation horizon used by every lineage report and export.
+///
+/// Agent UIDs are local to one island. This source describes a complete retained
+/// arrival/death ledger for that island, not a union of independent populations
+/// or a reconstructed migratory pedigree. The storage reader refuses migrations
+/// whose departures and cross-island parentage cannot be represented by that ledger.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LineageSourceV1 {
+    /// Versioned provenance contract.
+    pub schema: String,
+    /// Selected recorded run.
+    pub run_id: RunId,
+    /// Island whose local agent identities form this genealogy.
+    pub island_id: u32,
+    /// Whether the caller explicitly supplied an island selector.
+    pub explicit_island_selection: bool,
+    /// Digest of the retained manifest, not a claim of replay verification.
+    pub manifest_digest: String,
+    /// Last observation in the selected island's tick/lifecycle records.
+    pub latest_tick: u64,
+    /// Complete retained arrival count, including seeded and injected founders.
+    pub birth_rows: usize,
+    /// Complete retained death count.
+    pub death_rows: usize,
+    /// Identity namespace used by node keys and founder/agent UIDs.
+    pub identity_scope: String,
+}
+
+/// Load one finished island's complete ancestry and its shared report provenance.
+///
+/// Callers validate their full parameter set before invoking this helper. The
+/// finished reader holds the source lease throughout all manifest and ledger reads.
+pub fn load_lineage_input(
+    cx: &ReaderCtx,
+    params: &ReportParams,
+) -> Result<(PersistedAncestryLedger, LineageSourceV1), AnalyticsError> {
+    let island = report_island_selection(params, "island_id")?;
+    let ledger = cx.reader.load_ancestry_ledger(island)?;
+    let source = LineageSourceV1 {
+        schema: "scriptbots.lineage-source.v1".to_owned(),
+        run_id: ledger.run_id,
+        island_id: ledger.island_id.0,
+        explicit_island_selection: island.is_some(),
+        manifest_digest: cx.reader.run_manifest()?.manifest_digest()?,
+        latest_tick: ledger.latest_tick,
+        birth_rows: ledger.births.len(),
+        death_rows: ledger.deaths.len(),
+        identity_scope: "island_local_agent_uid".to_owned(),
+    };
+    Ok((ledger, source))
+}
+
+/// Explain the common lineage identity and observation scope in a human report.
+#[must_use]
+pub fn render_lineage_source_md(source: &LineageSourceV1) -> String {
+    let selection = if source.explicit_island_selection {
+        "explicitly selected"
+    } else {
+        "verified island-zero run"
+    };
+    format!(
+        "Run `{}`, island **{}** ({selection}). Complete retained ancestry: **{} arrivals**, **{} deaths**; latest observed tick **{}**.\n\n\
+         Agent and founder UIDs belong to this island. Migration involving this island, or applied migration without sufficient island attribution, is refused because this ledger cannot establish cross-island parentage or departure-adjusted survival.\n\n\
+         Recorded manifest digest: `{}`. This identifies the recorded inputs; it does not certify replay equivalence.\n\n",
+        source.run_id, source.island_id, source.birth_rows, source.death_rows,
+        source.latest_tick, source.manifest_digest,
+    )
+}
+
+fn report_metric_page(
+    cx: &ReaderCtx,
+    params: &ReportParams,
+) -> Result<(Vec<PersistedMetric>, ScientificSource), AnalyticsError> {
+    let island = report_island_selection(params, "island_id")?;
+    let page = cx
+        .reader
+        .recent_metric_page(METRIC_SUMMARY_ROW_LIMIT, island)?;
+    let source = ScientificSource {
+        run_id: page.run_id,
+        island_id: page.island_id.0,
+        explicit_island_selection: island.is_some(),
+        row_limit: page.row_limit,
+        row_count: page.readings.len(),
+        first_tick: page.readings.first().map(|row| row.tick),
+        last_tick: page.readings.last().map(|row| row.tick),
+        truncated: page.truncated,
+    };
+    Ok((page.readings, source))
+}
+
+fn render_metric_source(md: &mut String, source: &ScientificSource) {
+    let selection = if source.explicit_island_selection {
+        "explicitly selected"
+    } else {
+        "verified island-zero run"
+    };
+    let _ = writeln!(
+        md,
+        "Run `{}`, island **{}** ({selection}). {} recorded metric rows; row limit {}.\n",
+        source.run_id, source.island_id, source.row_count, source.row_limit,
+    );
+    if let (Some(first), Some(last)) = (source.first_tick, source.last_tick) {
+        let _ = writeln!(md, "Observed metric ticks: **{first}–{last}**.\n");
+    }
+    if source.truncated {
+        let _ = writeln!(
+            md,
+            "> Older metric rows were omitted; the first included tick may be partial.\n"
+        );
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct MetricSummaryMachine {
+    source: ScientificSource,
     metrics: Vec<MetricSummaryRow>,
 }
 
@@ -1714,9 +1922,10 @@ impl Report for MetricSummary {
         "Per-metric distribution summary over the newest bounded row page of a finished run"
     }
 
-    fn run(&self, cx: &ReaderCtx, _params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+    fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+        params.validate_keys(&["island_id"])?;
         let read_started = Instant::now();
-        let readings = cx.reader.recent_metrics(METRIC_SUMMARY_ROW_LIMIT)?;
+        let (readings, source) = report_metric_page(cx, params)?;
         log_report_stage("read", &read_started, readings.len());
 
         let render_started = Instant::now();
@@ -1756,12 +1965,16 @@ impl Report for MetricSummary {
             });
         }
 
-        let machine = MetricSummaryMachine { metrics: rows };
+        let machine = MetricSummaryMachine {
+            source,
+            metrics: rows,
+        };
 
         let mut md = String::new();
         let _ = writeln!(md, "# Metric summary\n");
+        render_metric_source(&mut md, &machine.source);
         if machine.metrics.is_empty() {
-            let _ = writeln!(md, "_No metrics persisted in this run._");
+            let _ = writeln!(md, "_No metrics persisted in the selected island._");
         } else {
             let _ = writeln!(
                 md,
@@ -1819,6 +2032,7 @@ struct MetricChangepoints;
 
 #[derive(Debug, Serialize)]
 struct ChangepointsMachine {
+    source: ScientificSource,
     /// Analysis window (recorded samples on each side of the selected shift).
     window: usize,
     /// Nominal Benjamini-Hochberg threshold across the selected metrics.
@@ -1866,7 +2080,14 @@ struct ChangepointCandidate {
 fn parse_changepoint_params(
     params: &ReportParams,
 ) -> Result<certify::CertificationParams, AnalyticsError> {
-    params.validate_keys(&["window", "fdr", "block_len", "resamples", "permutations"])?;
+    params.validate_keys(&[
+        "window",
+        "fdr",
+        "block_len",
+        "resamples",
+        "permutations",
+        "island_id",
+    ])?;
     let window = params.get_usize("window")?.unwrap_or(30);
     if window.checked_mul(2).is_none() {
         return Err(AnalyticsError::BadParam {
@@ -1928,6 +2149,7 @@ fn certify_metric_changepoints(
 fn render_changepoints_markdown(machine: &ChangepointsMachine) -> String {
     let mut md = String::new();
     let _ = writeln!(md, "# Metric change-points\n");
+    render_metric_source(&mut md, &machine.source);
     let _ = writeln!(
         md,
         "> **Exploratory:** each split maximizes the observed shift in the same series being tested. Nominal Benjamini-Hochberg decisions do not correct for this selection or guarantee false-discovery control.\n"
@@ -2006,8 +2228,8 @@ impl Report for MetricChangepoints {
         let cert_params = parse_changepoint_params(params)?;
         let window = cert_params.window;
         let read_started = Instant::now();
-        let readings = cx.reader.recent_metrics(METRIC_SUMMARY_ROW_LIMIT)?;
-        let truncated = readings.len() >= METRIC_SUMMARY_ROW_LIMIT;
+        let (readings, source) = report_metric_page(cx, params)?;
+        let truncated = source.truncated;
         log_report_stage("read", &read_started, readings.len());
 
         let render_started = Instant::now();
@@ -2045,6 +2267,7 @@ impl Report for MetricChangepoints {
         }
 
         let machine = ChangepointsMachine {
+            source,
             window,
             fdr: cert_params.fdr,
             inference: cert_params.method(),
@@ -2070,8 +2293,8 @@ impl Report for MetricChangepoints {
 
 /// Input contract for a predeclared matched-seed endpoint comparison.
 pub const RUN_COMPARISON_COHORT_SCHEMA_V1: &str = "scriptbots.run-comparison-cohort.v1";
-/// Report contract identifying the actual seed-level p-value procedure and evaluation count.
-pub const RUN_COMPARISON_SCHEMA_V3: &str = "scriptbots.run-comparison.v3";
+/// Report contract retaining exact run/island endpoint provenance and independent-pair status.
+pub const RUN_COMPARISON_SCHEMA_V4: &str = "scriptbots.run-comparison.v4";
 
 /// Maximum encoded cohort JSON size; enforced again while reading a growing file.
 pub const MAX_COMPARISON_COHORT_BYTES: usize = 1_048_576;
@@ -2156,6 +2379,13 @@ struct RunComparisonMachine {
 struct RunComparisonSource {
     db: String,
     run_id: RunId,
+    island_id: u32,
+    explicit_island_selection: bool,
+    /// Exact retained island-construction configuration, when that evidence exists.
+    island_config: Option<ScriptBotsConfig>,
+    island_config_digest: Option<String>,
+    /// The validated run manifest applies only to an island-zero-only source.
+    uses_run_configuration: bool,
     root_seed_hex: Option<String>,
     experiment_id: Option<String>,
     variant_id: Option<String>,
@@ -2163,15 +2393,18 @@ struct RunComparisonSource {
     scenario_version: u16,
     manifest_schema_version: u16,
     manifest_digest: String,
-    config_digest: String,
-    condition_digest: String,
+    /// These identify the run manifest; they do not describe neighboring islands.
+    run_config_digest: String,
+    run_condition_digest: String,
     source_revision: Option<String>,
     source_tree_digest: Option<String>,
     rust_toolchain: String,
     cargo_lock_digest: String,
     target_triple: String,
     reproducible: bool,
+    /// Last retained summary for the selected island, not the longest neighboring island.
     terminal_tick: u64,
+    run_terminal_tick: u64,
     requested_tick_budget: Option<u64>,
     values: BTreeMap<String, f64>,
 }
@@ -2179,6 +2412,8 @@ struct RunComparisonSource {
 #[derive(Debug, Serialize)]
 struct RunComparisonPair {
     seed_hex: Option<String>,
+    /// Different islands in one run never constitute independent seed replication.
+    shared_run: bool,
     control: RunComparisonSource,
     treatment: RunComparisonSource,
 }
@@ -2315,10 +2550,52 @@ fn comparison_condition_digest(
     ))
 }
 
+fn comparison_endpoint_values(
+    endpoint: &mut MetricEndpoint,
+    endpoint_tick: u64,
+    metrics: Option<&[String]>,
+) -> Result<(u64, BTreeMap<String, f64>), AnalyticsError> {
+    let terminal_tick = endpoint.terminal_tick.ok_or_else(|| {
+        comparison_error(format!(
+            "run {} island {} has no recorded summary tick",
+            endpoint.run_id, endpoint.island_id.0
+        ))
+    })?;
+    if endpoint_tick > terminal_tick {
+        return Err(comparison_error(format!(
+            "run {} island {} ends at tick {terminal_tick}, before declared endpoint {endpoint_tick}",
+            endpoint.run_id, endpoint.island_id.0
+        )));
+    }
+    let mut values: BTreeMap<String, f64> = std::mem::take(&mut endpoint.readings)
+        .into_iter()
+        .map(|metric| (metric.name, metric.value))
+        .collect();
+    if let Some(metrics) = metrics {
+        for name in metrics {
+            if !values.contains_key(name) {
+                return Err(comparison_error(format!(
+                    "run {} island {} has no exact value for metric {name:?} at endpoint {endpoint_tick}; recent values are not substituted",
+                    endpoint.run_id, endpoint.island_id.0
+                )));
+            }
+        }
+        values.retain(|name, _| metrics.contains(name));
+    }
+    if values.is_empty() {
+        return Err(comparison_error(format!(
+            "run {} island {} has no metrics at exact endpoint {endpoint_tick}",
+            endpoint.run_id, endpoint.island_id.0
+        )));
+    }
+    Ok((terminal_tick, values))
+}
+
 fn read_comparison_source(
     reader: &FinishedRunView<'_>,
     db: &str,
     endpoint_tick: u64,
+    island: Option<IslandId>,
     metrics: Option<&[String]>,
     require_cohort_evidence: bool,
 ) -> Result<(Option<u64>, RunComparisonSource), AnalyticsError> {
@@ -2335,46 +2612,20 @@ fn read_comparison_source(
             manifest.run_id
         )));
     }
-    let terminal_tick = reader.max_tick()?.ok_or_else(|| {
+    let run_terminal_tick = reader.max_tick()?.ok_or_else(|| {
         comparison_error(format!(
             "run {} in {db} has no durable tick",
             manifest.run_id
         ))
     })?;
-    if endpoint_tick > terminal_tick {
+    if require_cohort_evidence && manifest.requested_tick_budget != Some(run_terminal_tick) {
         return Err(comparison_error(format!(
-            "run {} ends at tick {terminal_tick}, before declared endpoint {endpoint_tick}",
-            manifest.run_id
-        )));
-    }
-    if require_cohort_evidence && manifest.requested_tick_budget != Some(terminal_tick) {
-        return Err(comparison_error(format!(
-            "run {} has not completed an attributable finite tick budget: requested {:?}, durable terminal tick {terminal_tick}",
+            "run {} has not completed an attributable finite tick budget: requested {:?}, durable terminal tick {run_terminal_tick}",
             manifest.run_id, manifest.requested_tick_budget
         )));
     }
-    let mut values: BTreeMap<String, f64> = reader
-        .metrics_at_tick(endpoint_tick, MAX_COMPARISON_ENDPOINT_ROWS)?
-        .into_iter()
-        .map(|metric| (metric.name, metric.value))
-        .collect();
-    if let Some(metrics) = metrics {
-        for name in metrics {
-            if !values.contains_key(name) {
-                return Err(comparison_error(format!(
-                    "run {} in {db} has no exact value for metric {name:?} at endpoint {endpoint_tick}; recent values are not substituted",
-                    manifest.run_id
-                )));
-            }
-        }
-        values.retain(|name, _| metrics.contains(name));
-    }
-    if values.is_empty() {
-        return Err(comparison_error(format!(
-            "run {} in {db} has no metrics at exact endpoint {endpoint_tick}",
-            manifest.run_id
-        )));
-    }
+    let mut endpoint = reader.metric_endpoint(endpoint_tick, MAX_COMPARISON_ENDPOINT_ROWS, island)?;
+    let (terminal_tick, values) = comparison_endpoint_values(&mut endpoint, endpoint_tick, metrics)?;
 
     let condition_digest =
         comparison_condition_digest(&manifest, &manifest_value, config, require_cohort_evidence)?;
@@ -2385,6 +2636,11 @@ fn read_comparison_source(
         RunComparisonSource {
             db: db.to_owned(),
             run_id: manifest.run_id,
+            island_id: endpoint.island_id.0,
+            explicit_island_selection: island.is_some(),
+            island_config: endpoint.island_config,
+            island_config_digest: endpoint.island_config_digest,
+            uses_run_configuration: endpoint.uses_run_configuration,
             root_seed_hex: seed.map(|value| format!("{value:016x}")),
             experiment_id: manifest.experiment_id,
             variant_id: manifest.variant_id,
@@ -2392,8 +2648,8 @@ fn read_comparison_source(
             scenario_version: manifest.scenario_version,
             manifest_schema_version: manifest.manifest_schema_version,
             manifest_digest,
-            config_digest: manifest.config_digest,
-            condition_digest,
+            run_config_digest: manifest.config_digest,
+            run_condition_digest: condition_digest,
             source_revision: manifest.source_revision,
             source_tree_digest: manifest.source_tree_digest,
             rust_toolchain: manifest.rust_toolchain,
@@ -2401,6 +2657,7 @@ fn read_comparison_source(
             target_triple: manifest.target_triple,
             reproducible: manifest.reproducible,
             terminal_tick,
+            run_terminal_tick,
             requested_tick_budget: manifest.requested_tick_budget,
             values,
         },
@@ -2431,6 +2688,7 @@ impl ComparisonInputReader<'_> {
                 &self.context.reader.select_finished_run(input.run_id)?,
                 db,
                 self.endpoint_tick,
+                None,
                 Some(self.metrics),
                 true,
             )?
@@ -2445,6 +2703,7 @@ impl ComparisonInputReader<'_> {
                     &reader.select_finished_run(Some(reader.run_id()))?,
                     db,
                     self.endpoint_tick,
+                    None,
                     Some(self.metrics),
                     true,
                 )
@@ -2485,13 +2744,13 @@ impl ComparisonInputReader<'_> {
             }
             if condition
                 .as_ref()
-                .is_some_and(|value| value != &source.condition_digest)
+                .is_some_and(|value| value != &source.run_condition_digest)
             {
                 return Err(comparison_error(format!(
                     "{label} arm mixes conditions: configuration excluding rng_seed, brain roster, build and execution policies must agree"
                 )));
             }
-            condition.get_or_insert_with(|| source.condition_digest.clone());
+            condition.get_or_insert_with(|| source.run_condition_digest.clone());
             includes_context |= is_context;
             runs.insert(seed, source);
         }
@@ -2619,10 +2878,17 @@ fn comparison_machine(
     cohort: Option<(String, String)>,
 ) -> Result<RunComparisonMachine, AnalyticsError> {
     let matched = pairs.iter().all(|pair| pair.seed_hex.is_some());
-    let independent_pairs = if matched { pairs.len() } else { 0 };
+    let shared_run = pairs.iter().any(|pair| pair.shared_run);
+    let independent_pairs = if matched && !shared_run {
+        pairs.len()
+    } else {
+        0
+    };
     let infer = cohort.is_some() && independent_pairs > 1;
     let metrics = compare_endpoint_metrics(&pairs, names, params, infer)?;
-    let seed_pairing = if matched {
+    let seed_pairing = if shared_run {
+        "shared_run"
+    } else if matched {
         "matched"
     } else if pairs
         .iter()
@@ -2650,7 +2916,7 @@ fn comparison_machine(
         .cloned()
         .collect();
     Ok(RunComparisonMachine {
-        schema: RUN_COMPARISON_SCHEMA_V3,
+        schema: RUN_COMPARISON_SCHEMA_V4,
         mode: if infer {
             "matched_seed_cohort"
         } else {
@@ -2658,6 +2924,8 @@ fn comparison_machine(
         },
         inference_status: if infer {
             "computed"
+        } else if shared_run {
+            "shared_run_not_independent"
         } else {
             "insufficient_independent_pairs"
         },
@@ -2721,6 +2989,7 @@ fn compare_cohort_file(
             .ok_or_else(|| comparison_error("treatment root seed is missing"))?;
         pairs.push(RunComparisonPair {
             seed_hex: Some(format!("{seed:016x}")),
+            shared_run: false,
             control,
             treatment,
         });
@@ -2732,6 +3001,46 @@ fn compare_cohort_file(
         params,
         Some((cohort_path.display().to_string(), digest)),
     )
+}
+
+fn render_run_comparison_sources(md: &mut String, pairs: &[RunComparisonPair]) {
+    let _ = writeln!(md, "\n## Source runs\n");
+    for pair in pairs {
+        let _ = writeln!(
+            md,
+            "- Seed `{}`: control `{}` island **{}** (`{}`); treatment `{}` island **{}** (`{}`).",
+            pair.seed_hex.as_deref().unwrap_or("unknown or unmatched"),
+            pair.control.run_id,
+            pair.control.island_id,
+            pair.control.db,
+            pair.treatment.run_id,
+            pair.treatment.island_id,
+            pair.treatment.db,
+        );
+        for (arm, source) in [("Control", &pair.control), ("Treatment", &pair.treatment)] {
+            let selection = if source.explicit_island_selection {
+                "explicitly selected"
+            } else {
+                "verified island-zero run"
+            };
+            let configuration = source.island_config_digest.as_ref().map_or_else(
+                || {
+                    if source.uses_run_configuration {
+                        "validated run manifest".to_owned()
+                    } else {
+                        "unavailable; no island configuration is inferred".to_owned()
+                    }
+                },
+                |digest| format!("retained island construction `{digest}`"),
+            );
+            let _ = writeln!(
+                md,
+                "  {arm} scope: {selection}; selected island terminal tick {}; whole-run \
+                 terminal tick {}. Configuration evidence: {configuration}.\n",
+                source.terminal_tick, source.run_terminal_tick,
+            );
+        }
+    }
 }
 
 fn render_run_comparison_markdown(machine: &RunComparisonMachine) -> String {
@@ -2762,6 +3071,14 @@ fn render_run_comparison_markdown(machine: &RunComparisonMachine) -> String {
              not provide independent seed replication.\n",
             machine.seed_pairing
         );
+        if machine.inference_status == "shared_run_not_independent" {
+            let _ = writeln!(
+                md,
+                "These endpoints belong to different islands of the same run. Shared \
+                 conditions and possible migration prevent treating those islands as \
+                 independent seed pairs. This comparison reports their observed difference.\n"
+            );
+        }
     }
     if !machine.control_only_metrics.is_empty() || !machine.treatment_only_metrics.is_empty() {
         let _ = writeln!(
@@ -2816,19 +3133,15 @@ fn render_run_comparison_markdown(machine: &RunComparisonMachine) -> String {
             },
         );
     }
-    let _ = writeln!(md, "\n## Source runs\n");
-    for pair in &machine.pairs {
-        let _ = writeln!(
-            md,
-            "- Seed `{}`: control `{}` (`{}`); treatment `{}` (`{}`).",
-            pair.seed_hex.as_deref().unwrap_or("unknown or unmatched"),
-            pair.control.run_id,
-            pair.control.db,
-            pair.treatment.run_id,
-            pair.treatment.db,
-        );
-    }
+    render_run_comparison_sources(&mut md, &machine.pairs);
     md
+}
+
+#[derive(Clone, Copy)]
+struct DescriptivePairSelection {
+    control_island: Option<IslandId>,
+    treatment_island: Option<IslandId>,
+    same_database: bool,
 }
 
 fn read_descriptive_pair(
@@ -2837,26 +3150,44 @@ fn read_descriptive_pair(
     treatment_reader: &FinishedRunView<'_>,
     treatment_db: &str,
     endpoint_tick: Option<u64>,
+    selection: DescriptivePairSelection,
     comparison_params: &compare::CompareParams,
 ) -> Result<RunComparisonMachine, AnalyticsError> {
     let endpoint_tick = match endpoint_tick {
         Some(tick) => tick,
-        None => match (control_reader.max_tick()?, treatment_reader.max_tick()?) {
+        None => match (
+            control_reader.max_tick_for_island(selection.control_island)?,
+            treatment_reader.max_tick_for_island(selection.treatment_island)?,
+        ) {
             (Some(control), Some(treatment)) if control == treatment => control,
             _ => {
                 return Err(comparison_error(
-                    "runs have no shared terminal tick; declare endpoint_tick explicitly or use cohort_file",
+                    "selected populations have no shared terminal tick; declare endpoint_tick explicitly",
                 ));
             }
         },
     };
-    let (control_seed, control) =
-        read_comparison_source(control_reader, control_db, endpoint_tick, None, false)?;
-    let (treatment_seed, treatment) =
-        read_comparison_source(treatment_reader, treatment_db, endpoint_tick, None, false)?;
-    if control_seed.is_some() && treatment_seed.is_some() && control.run_id == treatment.run_id {
+    let (control_seed, control) = read_comparison_source(
+        control_reader,
+        control_db,
+        endpoint_tick,
+        selection.control_island,
+        None,
+        false,
+    )?;
+    let (treatment_seed, treatment) = read_comparison_source(
+        treatment_reader,
+        treatment_db,
+        endpoint_tick,
+        selection.treatment_island,
+        None,
+        false,
+    )?;
+    let shared_run = control.run_id == treatment.run_id
+        && (selection.same_database || (control_seed.is_some() && treatment_seed.is_some()));
+    if shared_run && control.island_id == treatment.island_id {
         return Err(comparison_error(
-            "control and treatment reuse the same attributed run identity",
+            "control and treatment reuse the same attributed run and island identity",
         ));
     }
     let names: Vec<String> = control
@@ -2876,6 +3207,7 @@ fn read_descriptive_pair(
     comparison_machine(
         vec![RunComparisonPair {
             seed_hex,
+            shared_run,
             control,
             treatment,
         }],
@@ -2900,12 +3232,20 @@ fn compare_descriptive_pair(
         .transpose()
         .map_err(|error| comparison_error(format!("invalid treatment_run_id: {error}")))?;
     let endpoint_tick = params.get_u64("endpoint_tick")?;
+    let selection = DescriptivePairSelection {
+        control_island: report_island_selection(params, "control_island_id")?,
+        treatment_island: report_island_selection(params, "treatment_island_id")?,
+        same_database: std::fs::canonicalize(path)? == std::fs::canonicalize(&cx.db_path)?,
+    };
     let control = cx.reader.select_finished_run(Some(cx.reader.run_id()))?;
-    if std::fs::canonicalize(path)? == std::fs::canonicalize(&cx.db_path)? {
+    if selection.same_database {
         let treatment = cx.reader.select_finished_run(run_id)?;
-        if treatment.run_id() == control.run_id() {
+        if treatment.run_id() == control.run_id()
+            && selection.control_island.unwrap_or(IslandId(0))
+                == selection.treatment_island.unwrap_or(IslandId(0))
+        {
             return Err(comparison_error(
-                "control and treatment in the same database must select distinct run identities",
+                "control and treatment in the same database must select distinct run identities or distinct explicit islands",
             ));
         }
         return read_descriptive_pair(
@@ -2914,6 +3254,7 @@ fn compare_descriptive_pair(
             &treatment,
             path,
             endpoint_tick,
+            selection,
             comparison_params,
         );
     }
@@ -2928,6 +3269,7 @@ fn compare_descriptive_pair(
             &reader.select_finished_run(Some(reader.run_id()))?,
             path,
             endpoint_tick,
+            selection,
             comparison_params,
         )
     })();
@@ -2943,7 +3285,7 @@ impl Report for RunComparison {
     }
 
     fn description(&self) -> &'static str {
-        "Matched-seed endpoint inference (cohort_file), or descriptive two-run differences (treatment_db)"
+        "Matched-seed endpoint inference (cohort_file), or descriptive run/island differences (treatment_db, optional control_island_id/treatment_island_id)"
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
@@ -2951,6 +3293,8 @@ impl Report for RunComparison {
             "cohort_file",
             "treatment_db",
             "treatment_run_id",
+            "control_island_id",
+            "treatment_island_id",
             "endpoint_tick",
             "fdr",
         ])?;
@@ -2974,12 +3318,18 @@ impl Report for RunComparison {
         };
         let started = Instant::now();
         let machine = if let Some(path) = params.get("cohort_file") {
-            if ["treatment_db", "treatment_run_id", "endpoint_tick"]
+            if [
+                "treatment_db",
+                "treatment_run_id",
+                "endpoint_tick",
+                "control_island_id",
+                "treatment_island_id",
+            ]
                 .iter()
                 .any(|key| params.get(key).is_some())
             {
                 return Err(comparison_error(
-                    "cohort_file declares all runs and the endpoint; do not combine it with treatment_db, treatment_run_id or endpoint_tick",
+                    "cohort_file declares all runs and the endpoint; do not combine it with descriptive run, island or endpoint selectors",
                 ));
             }
             compare_cohort_file(cx, path, &comparison_params)?
@@ -2998,7 +3348,18 @@ impl Report for RunComparison {
             serde_json::to_value(&machine)?,
             md,
         )?;
-        output.schema_version = 2;
+        output.schema_version = 3;
+        output
+            .input_databases
+            .extend(machine.pairs.iter().flat_map(|pair| {
+                [
+                    PathBuf::from(&pair.control.db),
+                    PathBuf::from(&pair.treatment.db),
+                ]
+            }));
+        output.input_databases.sort();
+        output.input_databases.dedup();
+        output.input_spec = machine.cohort_file.as_ref().map(PathBuf::from);
         log_report_stage("render", &render_started, output.row_count);
         Ok(output)
     }
@@ -3007,15 +3368,13 @@ impl Report for RunComparison {
 /// `metric-distribution`: per-metric shape and normality (bd-2z0.11.6 item 2).
 ///
 /// For every metric the run recorded, reports its skewness and excess kurtosis and runs a
-/// Jarque-Bera normality test ([`distribution`]) — a native, `erf`-free assessment of "is this
-/// metric normal, and how is it shaped?". A skewed or heavy-tailed metric is exactly the case
-/// where a mean-and-SD summary (the `metric-summary` report) understates the story, so this is its
-/// companion. Full distribution FITTING (candidate lognormal/gamma) stays with the `fsci` adapter
-/// decision (bd-2z0.11.3).
+/// Jarque-Bera normality test ([`distribution`]). The best-fitting distribution is chosen by
+/// descriptive Kolmogorov-Smirnov distance among the candidate families.
 struct MetricDistribution;
 
 #[derive(Debug, Serialize)]
 struct MetricDistributionMachine {
+    source: ScientificSource,
     /// Significance level for the normality verdict.
     alpha: f64,
     /// True when the bounded metric read hit its cap.
@@ -3044,9 +3403,9 @@ struct MetricDistributionRow {
     /// Best fitting continuous candidate distribution (Normal, Lognormal, Uniform).
     #[serde(skip_serializing_if = "Option::is_none")]
     best_fit: Option<String>,
-    /// Kolmogorov-Smirnov goodness-of-fit p-value for the best-fitting distribution.
+    /// Kolmogorov-Smirnov distance to the best-fitting candidate CDF.
     #[serde(skip_serializing_if = "Option::is_none")]
-    ks_p_value: Option<f64>,
+    ks_statistic: Option<f64>,
     /// Continuous bimodality score in [0, 1] from `scriptbots-core::detect`.
     bimodality_score: f64,
     /// Whether the detector's bimodality criterion was met.
@@ -3069,9 +3428,7 @@ fn summarize_metric_distributions(
         }
         let summary =
             distribution::summarize(&values).map_err(|error| metric_stats_error(&error))?;
-        let (best_fit, ks_p_value) = summary.best_fit.as_ref().map_or((None, None), |fit| {
-            (Some(fit.distribution.clone()), Some(fit.ks_p_value))
-        });
+        let best_fit = summary.best_fit.as_ref();
         rows.push(MetricDistributionRow {
             name,
             n: summary.n,
@@ -3083,8 +3440,8 @@ fn summarize_metric_distributions(
             jb_p_value: summary.jb_p_value,
             degenerate: summary.degenerate,
             non_normal: summary.rejects_normality(alpha),
-            best_fit,
-            ks_p_value,
+            best_fit: best_fit.map(|fit| fit.distribution.clone()),
+            ks_statistic: best_fit.map(|fit| fit.ks_statistic),
             bimodality_score: summary.bimodality.score,
             is_bimodal: summary.bimodality.is_bimodal,
         });
@@ -3095,6 +3452,7 @@ fn summarize_metric_distributions(
 fn render_metric_distribution_markdown(machine: &MetricDistributionMachine) -> String {
     let mut md = String::new();
     let _ = writeln!(md, "# Metric distributions\n");
+    render_metric_source(&mut md, &machine.source);
     let _ = writeln!(
         md,
         "_alpha={}, {} of {} metrics flagged non-normal (Jarque-Bera)._\n",
@@ -3114,19 +3472,19 @@ fn render_metric_distribution_markdown(machine: &MetricDistributionMachine) -> S
 
     let _ = writeln!(
         md,
-        "| metric | n | mean | sd | skew | ex.kurt | JB | p | normal? | best fit | bimodal? |"
+        "| metric | n | mean | sd | skew | ex.kurt | JB | JB p | Normality | best fit (KS D) | bimodal? |"
     );
     let _ = writeln!(md, "|---|---|---|---|---|---|---|---|---|---|---|");
     for row in &machine.metrics {
         let verdict = if row.degenerate {
             "constant"
         } else if row.non_normal {
-            "no"
+            "rejected"
         } else {
-            "yes"
+            "no rejection"
         };
-        let fit_str = match (&row.best_fit, row.ks_p_value) {
-            (Some(dist), Some(p)) => format!("{dist} (p={p:.3})"),
+        let fit_str = match (&row.best_fit, row.ks_statistic) {
+            (Some(dist), Some(distance)) => format!("{dist} ({distance:.3})"),
             (Some(dist), None) => dist.clone(),
             _ => "-".to_string(),
         };
@@ -3151,6 +3509,10 @@ fn render_metric_distribution_markdown(machine: &MetricDistributionMachine) -> S
             bimodal_str,
         );
     }
+    let _ = writeln!(
+        md,
+        "\nKS D measures distance to a CDF fitted to the same sample. Smaller values indicate a closer fit."
+    );
     md
 }
 
@@ -3164,19 +3526,18 @@ impl Report for MetricDistribution {
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
-        let alpha = params
-            .get("alpha")
-            .map(str::parse::<f64>)
-            .transpose()
-            .map_err(|e| AnalyticsError::BadParam {
+        params.validate_keys(&["alpha", "island_id"])?;
+        let alpha = params.get_f64("alpha")?.unwrap_or(0.05);
+        if !(0.0 < alpha && alpha < 1.0) {
+            return Err(AnalyticsError::BadParam {
                 name: "alpha".to_owned(),
-                reason: e.to_string(),
-            })?
-            .unwrap_or(0.05);
+                reason: "expected a significance level strictly between 0 and 1".to_owned(),
+            });
+        }
 
         let read_started = Instant::now();
-        let readings = cx.reader.recent_metrics(METRIC_SUMMARY_ROW_LIMIT)?;
-        let truncated = readings.len() >= METRIC_SUMMARY_ROW_LIMIT;
+        let (readings, source) = report_metric_page(cx, params)?;
+        let truncated = source.truncated;
         log_report_stage("read", &read_started, readings.len());
 
         let render_started = Instant::now();
@@ -3184,6 +3545,7 @@ impl Report for MetricDistribution {
         let non_normal = rows.iter().filter(|row| row.non_normal).count();
 
         let machine = MetricDistributionMachine {
+            source,
             alpha,
             truncated,
             metrics_examined: rows.len(),
@@ -3193,13 +3555,14 @@ impl Report for MetricDistribution {
 
         let md = render_metric_distribution_markdown(&machine);
 
-        let output = base_output(
+        let mut output = base_output(
             self.name(),
             cx,
             machine.metrics.len(),
             serde_json::to_value(&machine)?,
             md,
         )?;
+        output.schema_version = METRIC_DISTRIBUTION_SCHEMA_VERSION;
         log_report_stage("render", &render_started, output.row_count);
         Ok(output)
     }
@@ -3216,6 +3579,8 @@ fn base_output(
         schema_version: REPORT_SCHEMA_VERSION,
         report: name.to_owned(),
         db_path: cx.db_path.clone(),
+        input_databases: vec![PathBuf::from(&cx.db_path)],
+        input_spec: None,
         latest_tick: cx.reader.max_tick()?,
         row_count,
         machine,
@@ -3308,14 +3673,17 @@ impl Report for PhenotypeInteractions {
     }
 }
 
-/// `run-summary`: lifecycle totals and bounded recent population trajectory statistics.
+/// `run-summary`: island lifecycle totals and bounded recent population trajectory statistics.
 struct RunSummary;
 
 #[derive(Debug, Serialize)]
 struct RunSummaryMachine {
+    source: ScientificSource,
     tick_count: u64,
     birth_records: u64,
     death_records: u64,
+    immigration_records: u64,
+    emigration_records: u64,
     population_first: Option<usize>,
     population_last: Option<usize>,
     population_min: Option<usize>,
@@ -3328,6 +3696,7 @@ struct RunSummaryMachine {
 
 #[derive(Debug, Serialize)]
 struct WatermarksMachine {
+    scope: &'static str,
     admitted: Option<u64>,
     applied: Option<u64>,
     durable: Option<u64>,
@@ -3339,14 +3708,27 @@ impl Report for RunSummary {
     }
 
     fn description(&self) -> &'static str {
-        "Lifecycle totals, recent bounded population trajectory stats, and persistence watermarks"
+        "Island lifecycle totals, recent bounded population trajectory, and whole-run persistence watermarks"
     }
 
-    fn run(&self, cx: &ReaderCtx, _params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+    fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+        params.validate_keys(&["island_id"])?;
+        let island = report_island_selection(params, "island_id")?;
         let read_started = Instant::now();
-        let ledger = cx.reader.run_ledger_summary()?;
-        // StorageReader returns the newest bounded page in chronological order.
-        let ticks = cx.reader.recent_ticks(RUN_SUMMARY_TICK_LIMIT)?;
+        let page = cx.reader.recent_tick_page(RUN_SUMMARY_TICK_LIMIT, island)?;
+        // ReaderCtx holds a finished-run lease across the page and complete ledger reads.
+        let ledger = cx.reader.island_ledger_summary(island)?;
+        let source = ScientificSource {
+            run_id: page.run_id,
+            island_id: page.island_id.0,
+            explicit_island_selection: island.is_some(),
+            row_limit: page.row_limit,
+            row_count: page.ticks.len(),
+            first_tick: page.ticks.first().map(|row| row.tick),
+            last_tick: page.ticks.last().map(|row| row.tick),
+            truncated: page.truncated,
+        };
+        let ticks = page.ticks;
         let watermarks = cx.reader.persistence_watermarks()?;
         log_report_stage("read", &read_started, ticks.len());
 
@@ -3374,9 +3756,12 @@ impl Report for RunSummary {
             population_mean += (observation - population_mean) / count;
         }
         let machine = RunSummaryMachine {
+            source,
             tick_count: ledger.tick_count,
             birth_records: ledger.birth_records,
             death_records: ledger.death_records,
+            immigration_records: ledger.immigration_records,
+            emigration_records: ledger.emigration_records,
             population_first,
             population_last,
             population_min,
@@ -3385,6 +3770,7 @@ impl Report for RunSummary {
             total_energy_first: ticks.first().map(|t| t.total_energy),
             total_energy_last: ticks.last().map(|t| t.total_energy),
             watermarks: WatermarksMachine {
+                scope: "whole_run",
                 admitted: watermarks.admitted.map(PersistenceBatchId::get),
                 applied: watermarks.applied.map(PersistenceBatchId::get),
                 durable: watermarks.durable.map(PersistenceBatchId::get),
@@ -3393,13 +3779,46 @@ impl Report for RunSummary {
 
         let mut md = String::new();
         let _ = writeln!(md, "# Run summary\n");
-        let _ = writeln!(md, "| field | value |");
-        let _ = writeln!(md, "|---|---|");
-        let _ = writeln!(md, "| ticks persisted | {} |", machine.tick_count);
+        let selection = if machine.source.explicit_island_selection {
+            "explicitly selected"
+        } else {
+            "verified island-zero run"
+        };
         let _ = writeln!(
             md,
-            "| births / deaths | {} / {} |",
+            "Run `{}`, island **{}** ({selection}).\n",
+            machine.source.run_id, machine.source.island_id,
+        );
+        let _ = writeln!(
+            md,
+            "Population statistics use the newest {} recorded summaries (limit {}); persisted cadence gaps remain gaps.\n",
+            machine.source.row_count, machine.source.row_limit,
+        );
+        if let (Some(first), Some(last)) = (machine.source.first_tick, machine.source.last_tick) {
+            let _ = writeln!(md, "Observed summary ticks: **{first}–{last}**.\n");
+        }
+        if machine.source.truncated {
+            let _ = writeln!(
+                md,
+                "> Older summary rows were omitted from population statistics.\n"
+            );
+        }
+        let _ = writeln!(
+            md,
+            "Lifecycle counts cover all retained records for this island.\n"
+        );
+        let _ = writeln!(md, "| field | value |");
+        let _ = writeln!(md, "|---|---|");
+        let _ = writeln!(md, "| recorded tick summaries | {} |", machine.tick_count);
+        let _ = writeln!(
+            md,
+            "| biological birth records / death records | {} / {} |",
             machine.birth_records, machine.death_records
+        );
+        let _ = writeln!(
+            md,
+            "| immigration records / emigration records | {} / {} |",
+            machine.immigration_records, machine.emigration_records
         );
         let _ = writeln!(
             md,
@@ -3417,17 +3836,931 @@ impl Report for RunSummary {
             "| total energy first→last | {:?}→{:?} |",
             machine.total_energy_first, machine.total_energy_last
         );
+        let _ = writeln!(
+            md,
+            "\nWhole-run persistence batch watermarks: admitted {:?}, applied {:?}, durable {:?}. These apply to the run, not only the selected island.\n",
+            machine.watermarks.admitted, machine.watermarks.applied, machine.watermarks.durable,
+        );
 
-        let output = base_output(
+        let mut output = base_output(
             self.name(),
             cx,
             ticks.len(),
             serde_json::to_value(&machine)?,
             md,
         )?;
+        output.schema_version = RUN_SUMMARY_SCHEMA_VERSION;
         log_report_stage("render", &render_started, output.row_count);
         Ok(output)
     }
+}
+
+/// Schema of the complete saved-event comparison emitted by `verify-narrative`.
+pub const NARRATIVE_VERIFICATION_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum recorded history, display ring, or pending sort entries accepted by verification.
+/// Larger policies are refused explicitly; they are never replayed with reduced retention.
+pub const NARRATIVE_VERIFICATION_CAPACITY: u64 = 65_536;
+
+/// Refusals distinct from an observed difference between two complete event streams.
+#[derive(Debug, thiserror::Error)]
+pub enum NarrativeVerificationError {
+    /// The recorded detector would exceed the verifier's memory budget.
+    #[error("narrative {resource} at tick {tick} needs {requested} entries, maximum {maximum}")]
+    Capacity {
+        /// Completed input tick at the refusal.
+        tick: u64,
+        /// Bounded collection that would exceed its budget.
+        resource: &'static str,
+        /// Requested or observed number of entries.
+        requested: u64,
+        /// Verifier's hard limit.
+        maximum: u64,
+    },
+    /// The existing complete input reader covers only the default single world.
+    #[error("complete narrative verification requires single-world inputs; found island {island}")]
+    UnsupportedIsland {
+        /// Island whose independent input stream is not available to this verifier.
+        island: u32,
+    },
+    /// The independently read inputs and events are not bound to the same finished run.
+    #[error("narrative input and event source bindings disagree")]
+    SourceBinding,
+    /// The detector emitted an event outside the window used to order its output.
+    #[error("reconstructed narrative event at tick {tick} is outside [{oldest}, {completed}]")]
+    EventOutsideHistory {
+        /// Emitted event tick.
+        tick: u64,
+        /// Oldest input retained by the detector at emission.
+        oldest: u64,
+        /// Latest completed input tick.
+        completed: u64,
+    },
+    /// Reconstruction repeated an identity or moved behind the already compared prefix.
+    #[error("reconstructed narrative identity is duplicated or out of order: {identity}")]
+    EventOrder {
+        /// First identity that violates the canonical stream.
+        identity: RunEventIdentity,
+    },
+    /// A complete input traversal did not reach its validated source boundary.
+    #[error("narrative traversal read {actual} inputs, expected {expected}")]
+    IncompleteInputs {
+        /// Number actually consumed.
+        actual: u64,
+        /// Number named by the validated finished-run binding.
+        expected: u64,
+    },
+    /// A count cannot be represented without losing evidence.
+    #[error("narrative verification counter overflow: {counter}")]
+    CounterOverflow {
+        /// Counter whose next value cannot be represented.
+        counter: &'static str,
+    },
+    /// Result fields do not describe one complete, internally consistent comparison.
+    #[error("narrative verification result has inconsistent counts, digests, or verdict")]
+    IncoherentResult,
+    /// The completed comparison found a difference; the CLI has already written its report.
+    #[error("saved narrative differs from reconstruction at canonical event {index}: {identity}")]
+    Diverged {
+        /// Zero-based position in the merged canonical identity stream.
+        index: u64,
+        /// First mismatched, missing, or unexpected identity.
+        identity: RunEventIdentity,
+    },
+}
+
+/// Classification of an observed saved-event difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NarrativeDifferenceKind {
+    /// Reconstruction emitted an event absent from saved output.
+    MissingStoredEvent,
+    /// Saved output contains an event absent from reconstruction.
+    UnexpectedStoredEvent,
+    /// Both streams name the identity but disagree on a complete record field.
+    ChangedRecord,
+}
+
+/// The first difference in canonical tick/kind/metric/island order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NarrativeDifferenceV1 {
+    /// Zero-based position in the union of the two ordered identity streams.
+    pub index: u64,
+    /// Stable identity at the divergence.
+    pub identity: RunEventIdentity,
+    /// Missing, unexpected, or changed record.
+    pub kind: NarrativeDifferenceKind,
+    /// First differing serialized field, when both records exist.
+    pub field: Option<String>,
+    /// Complete independently reconstructed record, when present.
+    pub reconstructed: Option<EventRecord>,
+    /// Complete saved record, when present.
+    pub persisted: Option<EventRecord>,
+}
+
+/// Complete comparison of persisted outputs with the current canonical detector.
+///
+/// A successful return has traversed both complete streams. `equivalent` describes
+/// observed record equality, not source-version compatibility or scenario qualification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NarrativeVerificationV1 {
+    /// Version of this result contract.
+    pub schema_version: u32,
+    /// Exact run, manifest, configuration, policy, and complete input boundary.
+    pub input_binding: NarrativeInputBindingV1,
+    /// Complete input records independently replayed.
+    pub inputs_replayed: u64,
+    /// Bounded input pages consumed.
+    pub input_pages: u64,
+    /// Bounded saved-event pages consumed, including an empty first page.
+    pub event_pages: u64,
+    /// Complete reconstructed event count, independent of display-ring capacity.
+    pub events_reconstructed: u64,
+    /// Complete saved event count, with no newest-only cap.
+    pub events_persisted: u64,
+    /// Records equal in every serialized field.
+    pub events_matched: u64,
+    /// Reconstructed identities missing from saved output.
+    pub events_missing: u64,
+    /// Saved identities absent from reconstruction.
+    pub events_unexpected: u64,
+    /// Shared identities with different complete records.
+    pub events_changed: u64,
+    /// Authenticated detector policy transitions applied during replay.
+    pub policy_changes: u64,
+    /// Largest number of events retained while establishing canonical order.
+    pub peak_pending_events: u64,
+    /// Length-framed BLAKE3 digest of every canonical input record in tick order.
+    pub input_digest: String,
+    /// Length-framed BLAKE3 digest of reconstructed identity/record pairs in canonical order.
+    pub reconstructed_digest: String,
+    /// Same digest encoding over the independent complete saved-event stream.
+    pub persisted_digest: String,
+    /// True only when both complete streams have identical records.
+    pub equivalent: bool,
+    /// First canonical difference, with both exact records available for diagnosis.
+    pub first_difference: Option<NarrativeDifferenceV1>,
+}
+
+impl NarrativeVerificationV1 {
+    /// Render the complete comparison and its first observed difference.
+    #[must_use]
+    pub fn markdown(&self) -> String {
+        let mut md = String::from("# Saved narrative verification\n\n");
+        let _ = writeln!(md, "Run: `{}`\n", self.input_binding.run_id);
+        let _ = writeln!(
+            md,
+            "**{}** Replayed all {} inputs (ticks {}–{}) and compared all {} reconstructed events with all {} saved events.\n",
+            if self.equivalent {
+                "Equivalent."
+            } else {
+                "Diverged."
+            },
+            self.inputs_replayed,
+            self.input_binding.first_tick,
+            self.input_binding.terminal_tick,
+            self.events_reconstructed,
+            self.events_persisted,
+        );
+        let _ = writeln!(
+            md,
+            "Matched: {}. Missing saved events: {}. Unexpected saved events: {}. Changed records: {}.\n\nInput pages: {}. Event pages: {}. Policy changes: {}. Peak pending sort entries: {}.\n",
+            self.events_matched,
+            self.events_missing,
+            self.events_unexpected,
+            self.events_changed,
+            self.input_pages,
+            self.event_pages,
+            self.policy_changes,
+            self.peak_pending_events,
+        );
+        if let Some(difference) = &self.first_difference {
+            let _ = writeln!(
+                md,
+                "First difference at canonical event {}: `{}`, {:?}, field `{}`. The JSON result retains both complete records.\n",
+                difference.index,
+                timeline_markdown_cell(&difference.identity.to_string()),
+                difference.kind,
+                difference.field.as_deref().unwrap_or("identity"),
+            );
+        }
+        let _ = writeln!(
+            md,
+            "Input digest: `{}`\n\nReconstructed digest: `{}`\n\nSaved digest: `{}`\n\nThis comparison uses the current detector and independently stored inputs and outputs. It does not certify a historical build, scenario budgets, or cross-platform equivalence.\n",
+            self.input_digest, self.reconstructed_digest, self.persisted_digest,
+        );
+        md
+    }
+
+    /// Require equality after a caller has retained the complete comparison result.
+    pub fn require_equivalent(&self) -> Result<(), NarrativeVerificationError> {
+        if let Some(difference) = &self.first_difference {
+            return Err(NarrativeVerificationError::Diverged {
+                index: difference.index,
+                identity: difference.identity.clone(),
+            });
+        }
+        if !self.equivalent
+            || self.inputs_replayed != self.input_binding.input_count
+            || self.events_reconstructed != self.events_matched
+            || self.events_persisted != self.events_matched
+            || self.events_missing != 0
+            || self.events_unexpected != 0
+            || self.events_changed != 0
+            || self.reconstructed_digest != self.persisted_digest
+        {
+            return Err(NarrativeVerificationError::IncoherentResult);
+        }
+        Ok(())
+    }
+}
+
+/// Complete comparison for one selected island, with its independent construction identity.
+///
+/// The inner comparison traverses every input and every saved event belonging to this island.
+/// It does not certify other islands or claim that an archipelago is one detector stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IslandNarrativeVerificationV1 {
+    /// Version of this explicitly scoped result contract.
+    pub schema_version: u32,
+    /// Selected island, construction configuration and complete input boundary.
+    pub input_binding: IslandNarrativeInputBindingV1,
+    /// Exact per-island input/output comparison.
+    pub verification: NarrativeVerificationV1,
+}
+
+impl IslandNarrativeVerificationV1 {
+    /// Render the selected island's provenance before the complete comparison.
+    #[must_use]
+    pub fn markdown(&self) -> String {
+        format!(
+            "# Island {} narrative verification\n\nIsland configuration digest: `{}`\n\n{}",
+            self.input_binding.island_id.0,
+            self.input_binding.island_config_digest,
+            self.verification.markdown(),
+        )
+    }
+
+    /// Require coherent selected-island evidence and exact event equality.
+    pub fn require_equivalent(&self) -> Result<(), NarrativeVerificationError> {
+        if self.schema_version != 1
+            || self.input_binding.stream != self.verification.input_binding
+            || self
+                .verification
+                .first_difference
+                .as_ref()
+                .is_some_and(|difference| {
+                    difference.identity.island() != self.input_binding.island_id
+                })
+        {
+            return Err(NarrativeVerificationError::IncoherentResult);
+        }
+        self.verification.require_equivalent()
+    }
+}
+
+struct NarrativeInputPages<'a> {
+    reader: &'a StorageReader,
+    island: Option<FinishedIslandNarrativeInputs<'a>>,
+    island_binding: Option<IslandNarrativeInputBindingV1>,
+    next_after: Option<NarrativeInputCursorV1>,
+    next_island_after: Option<IslandNarrativeInputCursorV1>,
+}
+
+impl<'a> NarrativeInputPages<'a> {
+    fn new(reader: &'a StorageReader, island: Option<IslandId>) -> Result<Self, AnalyticsError> {
+        Ok(Self {
+            reader,
+            island: island
+                .map(|id| reader.island_narrative_inputs(id))
+                .transpose()?,
+            island_binding: None,
+            next_after: None,
+            next_island_after: None,
+        })
+    }
+
+    fn next(&mut self) -> Result<NarrativeInputPageV1, AnalyticsError> {
+        if let Some(island) = &self.island {
+            let page = island.page_v1(
+                self.next_island_after.as_ref(),
+                NARRATIVE_RECONSTRUCT_PAGE_SIZE,
+                0,
+            )?;
+            if let Some(previous) = &self.island_binding
+                && previous != &page.binding
+            {
+                return Err(NarrativeVerificationError::SourceBinding.into());
+            }
+            self.island_binding = Some(page.binding.clone());
+            self.next_island_after = page.next_after;
+            Ok(NarrativeInputPageV1 {
+                binding: page.binding.stream,
+                inputs: page.inputs,
+                next_after: self
+                    .next_island_after
+                    .as_ref()
+                    .map(|cursor| cursor.input.clone()),
+            })
+        } else {
+            let page = self.reader.narrative_input_page_v1(
+                self.next_after.as_ref(),
+                NARRATIVE_RECONSTRUCT_PAGE_SIZE,
+                0,
+            )?;
+            self.next_after.clone_from(&page.next_after);
+            Ok(page)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NarrativeComparisonScope {
+    SingleWorld,
+    SelectedIsland(IslandId),
+    ArchipelagoMember(IslandId),
+}
+
+impl NarrativeComparisonScope {
+    const fn island(self) -> Option<IslandId> {
+        match self {
+            Self::SingleWorld => None,
+            Self::SelectedIsland(id) | Self::ArchipelagoMember(id) => Some(id),
+        }
+    }
+
+    fn event_page(
+        self,
+        reader: &StorageReader,
+        after: Option<&RunEventCursorV1>,
+    ) -> Result<scriptbots_storage::RunEventPageV1, StorageError> {
+        match self {
+            Self::ArchipelagoMember(id) => {
+                reader.island_run_event_page_v1(id, after, NARRATIVE_RECONSTRUCT_PAGE_SIZE)
+            }
+            Self::SingleWorld | Self::SelectedIsland(_) => {
+                reader.run_event_page_v1(after, NARRATIVE_RECONSTRUCT_PAGE_SIZE)
+            }
+        }
+    }
+}
+
+struct StoredNarrativeEvents<'a> {
+    reader: &'a StorageReader,
+    binding: RunEventBindingV1,
+    events: std::vec::IntoIter<PersistedRunEvent>,
+    next_after: Option<RunEventCursorV1>,
+    pages: u64,
+    scope: NarrativeComparisonScope,
+}
+
+impl<'a> StoredNarrativeEvents<'a> {
+    fn new(
+        reader: &'a StorageReader,
+        input_binding: &NarrativeInputBindingV1,
+        scope: NarrativeComparisonScope,
+    ) -> Result<Self, AnalyticsError> {
+        let page = scope.event_page(reader, None)?;
+        if page.binding.run_id != input_binding.run_id
+            || page.binding.config_digest != input_binding.config_digest
+            || page.binding.manifest_digest != input_binding.manifest_digest
+        {
+            return Err(NarrativeVerificationError::SourceBinding.into());
+        }
+        Ok(Self {
+            reader,
+            binding: page.binding,
+            events: page.events.into_iter(),
+            next_after: page.next_after,
+            pages: 1,
+            scope,
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<PersistedRunEvent>, AnalyticsError> {
+        loop {
+            if let Some(event) = self.events.next() {
+                if let Some(island) = self.scope.island() {
+                    if event.identity().island() != island {
+                        continue;
+                    }
+                } else if event.identity().island().0 != 0 {
+                    return Err(NarrativeVerificationError::UnsupportedIsland {
+                        island: event.identity().island().0,
+                    }
+                    .into());
+                }
+                return Ok(Some(event));
+            }
+            let Some(cursor) = self.next_after.take() else {
+                return Ok(None);
+            };
+            let page = self.scope.event_page(self.reader, Some(&cursor))?;
+            if page.binding != self.binding {
+                return Err(NarrativeVerificationError::SourceBinding.into());
+            }
+            increment_narrative_counter(&mut self.pages, "saved event pages")?;
+            self.events = page.events.into_iter();
+            self.next_after = page.next_after;
+        }
+    }
+}
+
+struct NarrativeComparison<'a> {
+    stored: StoredNarrativeEvents<'a>,
+    next_stored: Option<PersistedRunEvent>,
+    result: NarrativeVerificationV1,
+    index: u64,
+    last_reconstructed: Option<RunEventIdentity>,
+    reconstructed_hash: blake3::Hasher,
+    persisted_hash: blake3::Hasher,
+}
+
+impl NarrativeComparison<'_> {
+    fn take_stored(&mut self) -> Result<Option<PersistedRunEvent>, AnalyticsError> {
+        let Some(event) = self.next_stored.take() else {
+            return Ok(None);
+        };
+        increment_narrative_counter(&mut self.result.events_persisted, "saved events")?;
+        hash_narrative_value(
+            &mut self.persisted_hash,
+            &(event.identity(), event.record()),
+        )?;
+        self.next_stored = self.stored.next()?;
+        Ok(Some(event))
+    }
+
+    fn difference(
+        &mut self,
+        identity: RunEventIdentity,
+        kind: NarrativeDifferenceKind,
+        field: Option<String>,
+        reconstructed: Option<EventRecord>,
+        persisted: Option<EventRecord>,
+    ) {
+        if self.result.first_difference.is_none() {
+            self.result.first_difference = Some(NarrativeDifferenceV1 {
+                index: self.index,
+                identity,
+                kind,
+                field,
+                reconstructed,
+                persisted,
+            });
+        }
+    }
+
+    fn unexpected(&mut self, event: PersistedRunEvent) -> Result<(), AnalyticsError> {
+        increment_narrative_counter(&mut self.result.events_unexpected, "unexpected events")?;
+        let (identity, record) = event.into_parts();
+        self.difference(
+            identity,
+            NarrativeDifferenceKind::UnexpectedStoredEvent,
+            None,
+            None,
+            Some(record),
+        );
+        increment_narrative_counter(&mut self.index, "comparison position")
+    }
+
+    fn reconstructed(
+        &mut self,
+        identity: RunEventIdentity,
+        record: EventRecord,
+        budget: Option<&mut narrative_budget::BudgetTally<'_>>,
+    ) -> Result<(), AnalyticsError> {
+        if self
+            .last_reconstructed
+            .as_ref()
+            .is_some_and(|previous| previous >= &identity)
+        {
+            return Err(NarrativeVerificationError::EventOrder { identity }.into());
+        }
+        self.last_reconstructed = Some(identity.clone());
+        if let Some(tally) = budget {
+            tally.event(record.kind, record.tick.0);
+        }
+        increment_narrative_counter(
+            &mut self.result.events_reconstructed,
+            "reconstructed events",
+        )?;
+        hash_narrative_value(&mut self.reconstructed_hash, &(&identity, &record))?;
+        while self
+            .next_stored
+            .as_ref()
+            .is_some_and(|event| event.identity() < &identity)
+        {
+            if let Some(event) = self.take_stored()? {
+                self.unexpected(event)?;
+            }
+        }
+        if self
+            .next_stored
+            .as_ref()
+            .is_some_and(|event| event.identity() == &identity)
+        {
+            if let Some(event) = self.take_stored()? {
+                if let Some(field) = narrative_record_difference(&record, event.record())? {
+                    increment_narrative_counter(&mut self.result.events_changed, "changed events")?;
+                    self.difference(
+                        identity,
+                        NarrativeDifferenceKind::ChangedRecord,
+                        Some(field),
+                        Some(record),
+                        Some(event.into_parts().1),
+                    );
+                } else {
+                    increment_narrative_counter(&mut self.result.events_matched, "matched events")?;
+                }
+            }
+        } else {
+            increment_narrative_counter(&mut self.result.events_missing, "missing events")?;
+            self.difference(
+                identity,
+                NarrativeDifferenceKind::MissingStoredEvent,
+                None,
+                Some(record),
+                None,
+            );
+        }
+        increment_narrative_counter(&mut self.index, "comparison position")
+    }
+}
+
+fn increment_narrative_counter(
+    value: &mut u64,
+    counter: &'static str,
+) -> Result<(), AnalyticsError> {
+    *value = value
+        .checked_add(1)
+        .ok_or(NarrativeVerificationError::CounterOverflow { counter })?;
+    Ok(())
+}
+
+fn hash_narrative_value(
+    hash: &mut blake3::Hasher,
+    value: &impl Serialize,
+) -> Result<(), AnalyticsError> {
+    let bytes = serde_json::to_vec(value)?;
+    let length =
+        u64::try_from(bytes.len()).map_err(|_| NarrativeVerificationError::CounterOverflow {
+            counter: "encoded record bytes",
+        })?;
+    hash.update(&length.to_le_bytes());
+    hash.update(&bytes);
+    Ok(())
+}
+
+#[expect(
+    clippy::needless_collect,
+    reason = "The ordered union selects the same first differing field regardless of which record owns it."
+)]
+fn narrative_record_difference(
+    reconstructed: &EventRecord,
+    persisted: &EventRecord,
+) -> Result<Option<String>, AnalyticsError> {
+    let expected = serde_json::to_value(reconstructed)?;
+    let actual = serde_json::to_value(persisted)?;
+    // Compare serialized fields, including signed zero and optional subjects. A newly added
+    // record field participates automatically instead of silently escaping an old comparator.
+    let expected: BTreeMap<String, serde_json::Value> = serde_json::from_value(expected)?;
+    let actual: BTreeMap<String, serde_json::Value> = serde_json::from_value(actual)?;
+    for field in expected
+        .keys()
+        .chain(actual.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        if serde_json::to_vec(&expected.get(field))? != serde_json::to_vec(&actual.get(field))? {
+            return Ok(Some(field.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn verify_narrative_policy(record: NarrativeInputRecordV1) -> Result<(), AnalyticsError> {
+    for (resource, requested) in [
+        ("history capacity", record.history_capacity),
+        ("event-ring capacity", record.event_capacity),
+    ] {
+        if requested > NARRATIVE_VERIFICATION_CAPACITY {
+            return Err(NarrativeVerificationError::Capacity {
+                tick: record.input.tick.0,
+                resource,
+                requested,
+                maximum: NARRATIVE_VERIFICATION_CAPACITY,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Compare every saved event with an independent replay of every persisted detector input.
+///
+/// Uses one finished-reader lease, bounded input/event pages, the canonical detector, and
+/// an ordered merge. Detector outputs can refer to earlier ticks in their retained window,
+/// so only events older than its oldest remaining input are emitted into the merge. The
+/// final pending window is flushed at the terminal input. No output cap limits comparison.
+///
+/// # Errors
+///
+/// Refuses missing/corrupt inputs, unauthenticated policy changes, invalid event pages,
+/// non-default islands, and recorded capacities above [`NARRATIVE_VERIFICATION_CAPACITY`].
+/// Observed record differences return a complete result with `equivalent = false`.
+pub fn verify_narrative(reader: &StorageReader) -> Result<NarrativeVerificationV1, AnalyticsError> {
+    require_single_world_narrative(reader)?;
+    verify_narrative_inputs(reader, NarrativeComparisonScope::SingleWorld, None)
+        .map(|(verification, _)| verification)
+}
+
+fn require_single_world_narrative(reader: &StorageReader) -> Result<(), AnalyticsError> {
+    for island in reader.archipelago_islands()? {
+        if island.island_id != 0 {
+            return Err(NarrativeVerificationError::UnsupportedIsland {
+                island: island.island_id,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Independently reconstruct and compare every narrative event from one configured island.
+///
+/// Requires complete consecutive inputs through that island's own terminal tick, retained
+/// construction metadata, and one immutable finished-run lease. Saved events from other
+/// islands are traversed and validated but never attributed to the selected detector.
+/// The complete selected event stream is compared, independently of display output limits.
+pub fn verify_island_narrative(
+    reader: &StorageReader,
+    island: IslandId,
+) -> Result<IslandNarrativeVerificationV1, AnalyticsError> {
+    compare_island_narrative(reader, NarrativeComparisonScope::SelectedIsland(island))
+}
+
+fn compare_island_narrative(
+    reader: &StorageReader,
+    scope: NarrativeComparisonScope,
+) -> Result<IslandNarrativeVerificationV1, AnalyticsError> {
+    let (verification, binding) = verify_narrative_inputs(reader, scope, None)?;
+    let input_binding = binding.ok_or(NarrativeVerificationError::SourceBinding)?;
+    Ok(IslandNarrativeVerificationV1 {
+        schema_version: 1,
+        input_binding,
+        verification,
+    })
+}
+
+/// Independent comparisons for all configured islands, in ascending ID order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArchipelagoNarrativeVerificationV1 {
+    /// Version of the aggregate result format.
+    pub schema_version: u32,
+    /// Selected durable run.
+    pub run_id: RunId,
+    /// True when every configured island matched its saved outputs.
+    pub equivalent: bool,
+    /// Complete per-island comparisons with independent source cuts.
+    pub islands: Vec<IslandNarrativeVerificationV1>,
+}
+
+impl ArchipelagoNarrativeVerificationV1 {
+    /// Require complete record equality for every island in the returned comparison.
+    pub fn require_equivalent(&self) -> Result<(), NarrativeVerificationError> {
+        let Some(first) = self.islands.first() else {
+            return Err(NarrativeVerificationError::IncoherentResult);
+        };
+        if self.schema_version != 1
+            || self.islands.len() > scriptbots_runtime::MAX_ISLANDS
+            || self
+                .islands
+                .windows(2)
+                .any(|pair| pair[0].input_binding.island_id >= pair[1].input_binding.island_id)
+            || self.islands.iter().any(|result| {
+                let stream = &result.input_binding.stream;
+                stream.run_id != self.run_id
+                    || stream.manifest_digest != first.input_binding.stream.manifest_digest
+                    || stream.config_digest != first.input_binding.stream.config_digest
+            })
+            || self.equivalent
+                != self
+                    .islands
+                    .iter()
+                    .all(|result| result.verification.equivalent)
+        {
+            return Err(NarrativeVerificationError::IncoherentResult);
+        }
+        for result in &self.islands {
+            result.require_equivalent()?;
+        }
+        Ok(())
+    }
+
+    /// Render every island's source cut and any observed difference.
+    #[must_use]
+    pub fn markdown(&self) -> String {
+        let mut result = format!(
+            "# Archipelago narrative verification\n\nRun `{}` compared {} configured islands. Overall result: **{}**.\n",
+            self.run_id,
+            self.islands.len(),
+            if self.equivalent {
+                "equivalent"
+            } else {
+                "diverged"
+            }
+        );
+        for island in &self.islands {
+            let _ = write!(result, "\n{}", island.markdown());
+        }
+        result
+    }
+}
+
+/// Compare all configured island narratives on one immutable finished-run lease.
+///
+/// Membership is checked against inputs, tick summaries and saved events before
+/// replay. Each independent detector is released before the next island. A
+/// divergent output does not short-circuit comparison of subsequent islands.
+/// Unreadable evidence returns an error with the affected island and typed cause.
+pub fn verify_archipelago_narrative(
+    reader: &StorageReader,
+) -> Result<ArchipelagoNarrativeVerificationV1, AnalyticsError> {
+    let ids = reader.finished_narrative_island_ids()?;
+    let mut islands = Vec::with_capacity(ids.len());
+    for id in ids {
+        let comparison =
+            compare_island_narrative(reader, NarrativeComparisonScope::ArchipelagoMember(id))
+                .map_err(|source| AnalyticsError::IslandEvidence {
+                    island: id.0,
+                    source: Box::new(source),
+                })?;
+        islands.push(comparison);
+    }
+    Ok(ArchipelagoNarrativeVerificationV1 {
+        schema_version: 1,
+        run_id: reader.run_id(),
+        equivalent: islands.iter().all(|result| result.verification.equivalent),
+        islands,
+    })
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep the independent complete-stream replay and canonical merge boundary together"
+)]
+fn verify_narrative_inputs(
+    reader: &StorageReader,
+    scope: NarrativeComparisonScope,
+    mut budget: Option<&mut narrative_budget::BudgetTally<'_>>,
+) -> Result<
+    (
+        NarrativeVerificationV1,
+        Option<IslandNarrativeInputBindingV1>,
+    ),
+    AnalyticsError,
+> {
+    let island = scope.island();
+    let mut inputs = NarrativeInputPages::new(reader, island)?;
+    let mut page = inputs.next()?;
+    let binding = page.binding.clone();
+    let first = page
+        .inputs
+        .first()
+        .ok_or(StorageError::NarrativeInputStream(
+            NarrativeInputStreamError::MissingEvidence {
+                first_offending_tick: binding.first_tick,
+            },
+        ))?;
+    verify_narrative_policy(*first)?;
+    let mut replay = NarrativeReplay::new(first.replay_policy()?)?;
+    let mut policy = NarrativeInputPolicyV1::from(*first);
+    let mut stored = StoredNarrativeEvents::new(reader, &binding, scope)?;
+    let next_stored = stored.next()?;
+    let mut comparison = NarrativeComparison {
+        stored,
+        next_stored,
+        result: NarrativeVerificationV1 {
+            schema_version: NARRATIVE_VERIFICATION_SCHEMA_VERSION,
+            input_binding: binding.clone(),
+            inputs_replayed: 0,
+            input_pages: 0,
+            event_pages: 0,
+            events_reconstructed: 0,
+            events_persisted: 0,
+            events_matched: 0,
+            events_missing: 0,
+            events_unexpected: 0,
+            events_changed: 0,
+            policy_changes: 0,
+            peak_pending_events: 0,
+            input_digest: String::new(),
+            reconstructed_digest: String::new(),
+            persisted_digest: String::new(),
+            equivalent: false,
+            first_difference: None,
+        },
+        index: 0,
+        last_reconstructed: None,
+        reconstructed_hash: blake3::Hasher::new_derive_key("scriptbots.narrative.verify.v1.events"),
+        persisted_hash: blake3::Hasher::new_derive_key("scriptbots.narrative.verify.v1.events"),
+    };
+    let mut input_hash = blake3::Hasher::new_derive_key("scriptbots.narrative.verify.v1.inputs");
+    let mut pending = BTreeMap::new();
+    loop {
+        increment_narrative_counter(&mut comparison.result.input_pages, "input pages")?;
+        for record in page.inputs {
+            verify_narrative_policy(record)?;
+            replay_narrative_record(&mut replay, record)?;
+            hash_narrative_value(&mut input_hash, &record)?;
+            increment_narrative_counter(&mut comparison.result.inputs_replayed, "inputs")?;
+            let next_policy = NarrativeInputPolicyV1::from(record);
+            if next_policy != policy {
+                increment_narrative_counter(
+                    &mut comparison.result.policy_changes,
+                    "policy changes",
+                )?;
+                policy = next_policy;
+            }
+            let oldest = replay
+                .history()
+                .front()
+                .map_or(record.input.tick.0, |input| input.tick.0);
+            if let Some(tally) = budget.as_deref_mut() {
+                tally.input(record, oldest);
+            }
+            for event in replay.drain_pending_persistence() {
+                if event.tick.0 < oldest || event.tick > record.input.tick {
+                    return Err(NarrativeVerificationError::EventOutsideHistory {
+                        tick: event.tick.0,
+                        oldest,
+                        completed: record.input.tick.0,
+                    }
+                    .into());
+                }
+                let identity =
+                    RunEventIdentity::from_island_record(&event, island.unwrap_or(IslandId(0)));
+                if pending.contains_key(&identity) {
+                    return Err(NarrativeVerificationError::EventOrder { identity }.into());
+                }
+                let requested = u64::try_from(pending.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1);
+                if requested > NARRATIVE_VERIFICATION_CAPACITY {
+                    return Err(NarrativeVerificationError::Capacity {
+                        tick: record.input.tick.0,
+                        resource: "pending canonical events",
+                        requested,
+                        maximum: NARRATIVE_VERIFICATION_CAPACITY,
+                    }
+                    .into());
+                }
+                comparison.result.peak_pending_events =
+                    comparison.result.peak_pending_events.max(requested);
+                pending.insert(identity, event);
+            }
+            while pending
+                .first_key_value()
+                .is_some_and(|(identity, _)| identity.tick().0 < oldest)
+            {
+                if let Some((identity, event)) = pending.pop_first() {
+                    comparison.reconstructed(identity, event, budget.as_deref_mut())?;
+                }
+            }
+        }
+        if page.next_after.is_none() {
+            break;
+        }
+        page = inputs.next()?;
+        if page.binding != binding {
+            return Err(NarrativeVerificationError::SourceBinding.into());
+        }
+    }
+    if comparison.result.inputs_replayed != binding.input_count {
+        return Err(NarrativeVerificationError::IncompleteInputs {
+            actual: comparison.result.inputs_replayed,
+            expected: binding.input_count,
+        }
+        .into());
+    }
+    for (identity, event) in pending {
+        comparison.reconstructed(identity, event, budget.as_deref_mut())?;
+    }
+    while let Some(event) = comparison.take_stored()? {
+        comparison.unexpected(event)?;
+    }
+    comparison.result.event_pages = comparison.stored.pages;
+    comparison.result.input_digest = input_hash.finalize().to_hex().to_string();
+    comparison.result.reconstructed_digest = comparison
+        .reconstructed_hash
+        .finalize()
+        .to_hex()
+        .to_string();
+    comparison.result.persisted_digest = comparison.persisted_hash.finalize().to_hex().to_string();
+    comparison.result.equivalent = comparison.result.first_difference.is_none();
+    if comparison.result.equivalent {
+        comparison.result.require_equivalent()?;
+    }
+    Ok((comparison.result, inputs.island_binding))
 }
 
 /// `narrative-reconstruct`: independently replay the complete persisted detector input stream.
@@ -3436,6 +4769,10 @@ struct NarrativeReconstruct;
 #[derive(Debug, Serialize)]
 struct NarrativeReconstructionMachine {
     input_binding: NarrativeInputBindingV1,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    island_input_binding: Option<IslandNarrativeInputBindingV1>,
+    selection: RunEventSelection,
+    events_matching_selection: u64,
     policy_changes: u64,
     final_policy: NarrativeInputPolicyV1,
     inputs_replayed: u64,
@@ -3459,15 +4796,32 @@ impl Report for NarrativeReconstruct {
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
+        params.validate_keys(&["limit", "island_id", "from_tick", "to_tick"])?;
+        let selection = timeline_selection(params)?;
+        if let (Some(start), Some(end)) = (selection.from_tick, selection.to_tick)
+            && start >= end
+        {
+            return Err(AnalyticsError::BadParam {
+                name: "to_tick".to_owned(),
+                reason: "must be greater than from_tick".to_owned(),
+            });
+        }
         let limit = timeline_limit(params, NARRATIVE_TIMELINE_MAX_LIMIT)?;
         let read_started = Instant::now();
-        let machine = reconstruct_narrative(&cx.reader, limit)?;
+        let machine = reconstruct_narrative(&cx.reader, limit, selection)?;
         log_report_stage("reconstruct", &read_started, machine.events.len());
 
         let render_started = Instant::now();
         let mut md = String::from("# Narrative reconstruction\n\n");
         let binding = &machine.input_binding;
         let _ = writeln!(md, "Run: `{}`\n", binding.run_id);
+        if let Some(selected) = &machine.island_input_binding {
+            let _ = writeln!(
+                md,
+                "Selected island: **{}**. Effective configuration digest: `{}`. Every input and reconstructed event below belongs to this island.\n",
+                selected.island_id.0, selected.island_config_digest,
+            );
+        }
         let _ = writeln!(
             md,
             "Replayed all {} detector inputs from tick {} through {} in {} bounded pages. The initial recorded policy uses an interval of {} ticks, {} history entries, and an event ring of {}.\n",
@@ -3489,14 +4843,27 @@ impl Report for NarrativeReconstruct {
         );
         let _ = writeln!(
             md,
-            "Reconstructed {} events with the current detector implementation, independently of persisted narrative output rows. Event counts cover the complete run; historical equivalence across different source revisions is not asserted.\n",
+            "Reconstructed {} events with the current detector implementation, independently of persisted narrative output rows. Event counts cover the {}; historical equivalence across different source revisions is not asserted.\n",
             machine.events_reconstructed,
+            if machine.island_input_binding.is_some() {
+                "complete selected island"
+            } else {
+                "complete run"
+            },
         );
+        if let Some(from) = machine.selection.from_tick {
+            let _ = writeln!(md, "From event tick {from} (inclusive).\n");
+        }
+        if let Some(to) = machine.selection.to_tick {
+            let _ = writeln!(md, "Before event tick {to} (exclusive).\n");
+        }
         if machine.events_reconstructed == 0 {
             let _ = writeln!(
                 md,
                 "_The complete recorded input stream produced no narrative events._"
             );
+        } else if machine.events_matching_selection == 0 {
+            let _ = writeln!(md, "_No reconstructed events fall in this tick range._");
         } else if machine.events.is_empty() {
             let _ = writeln!(
                 md,
@@ -3520,7 +4887,8 @@ impl Report for NarrativeReconstruct {
         if let Some(count) = machine.truncated_to {
             let _ = writeln!(
                 md,
-                "\n_Showing the newest {count} events in canonical tick/kind/metric order; the output limit does not limit detector input coverage._"
+                "\n_Showing the newest {count} of {} matching events in canonical tick/kind/metric order._",
+                machine.events_matching_selection
             );
         }
         let mut output = base_output(
@@ -3539,10 +4907,12 @@ impl Report for NarrativeReconstruct {
 fn reconstruct_narrative(
     reader: &StorageReader,
     limit: usize,
+    selection: RunEventSelection,
 ) -> Result<NarrativeReconstructionMachine, AnalyticsError> {
     // This finished-reader API validates the entire input stream before returning
     // its first page. A missing stream is a scientific refusal, not a quiet run.
-    let mut page = reader.narrative_input_page_v1(None, NARRATIVE_RECONSTRUCT_PAGE_SIZE, 0)?;
+    let mut inputs = NarrativeInputPages::new(reader, selection.island_id)?;
+    let mut page = inputs.next()?;
     let binding = page.binding.clone();
     let first = page
         .inputs
@@ -3558,6 +4928,7 @@ fn reconstruct_narrative(
     let mut inputs_replayed = 0_u64;
     let mut input_pages = 0_u64;
     let mut events_reconstructed = 0_u64;
+    let mut events_matching_selection = 0_u64;
     let mut counts = BTreeMap::new();
     let mut events = BTreeMap::new();
     loop {
@@ -3575,31 +4946,49 @@ fn reconstruct_narrative(
             for event in replay.drain_pending_persistence() {
                 events_reconstructed = events_reconstructed.saturating_add(1);
                 *counts.entry(event.kind.as_str()).or_insert(0_u64) += 1;
+                // A detector pass can report an earlier transition in its history.
+                // Filter the emitted event, never the input tick that revealed it.
+                if selection.from_tick.is_some_and(|from| event.tick.0 < from)
+                    || selection.to_tick.is_some_and(|to| event.tick.0 >= to)
+                {
+                    continue;
+                }
+                events_matching_selection += 1;
                 events.insert(RunEventIdentity::from_record(&event), event);
                 if events.len() > limit {
                     events.pop_first();
                 }
             }
         }
-        let Some(cursor) = page.next_after else {
+        if page.next_after.is_none() {
             break;
-        };
-        page = reader.narrative_input_page_v1(Some(&cursor), NARRATIVE_RECONSTRUCT_PAGE_SIZE, 0)?;
+        }
+        page = inputs.next()?;
+        if page.binding != binding {
+            return Err(NarrativeVerificationError::SourceBinding.into());
+        }
     }
     Ok(NarrativeReconstructionMachine {
         input_binding: binding,
+        island_input_binding: inputs.island_binding,
+        selection,
+        events_matching_selection,
         policy_changes,
         final_policy,
         inputs_replayed,
         input_pages,
         events_reconstructed,
-        event_counts_scope: "complete_run",
+        event_counts_scope: if selection.island_id.is_some() {
+            "complete_island"
+        } else {
+            "complete_run"
+        },
         event_counts: counts
             .into_iter()
             .map(|(kind, count)| (kind.to_owned(), count))
             .collect(),
         events: events.into_values().collect(),
-        truncated_to: (events_reconstructed > u64::try_from(limit).unwrap_or(u64::MAX))
+        truncated_to: (events_matching_selection > u64::try_from(limit).unwrap_or(u64::MAX))
             .then_some(limit),
         history_inputs_evicted: replay.dropped_inputs(),
         detector_events_evicted: replay.dropped_events(),
@@ -3702,10 +5091,95 @@ struct NarrativeTimeline;
 #[derive(Debug, Serialize)]
 struct NarrativeTimelineMachine {
     run_id: String,
+    selection: RunEventSelection,
+    page_mode: &'static str,
+    next_page: Option<TimelineContinuation>,
     event_counts_scope: &'static str,
     event_counts: Vec<(String, u64)>,
     events: Vec<PersistedRunEvent>,
     truncated_to: Option<usize>,
+}
+
+/// Continue with the original selection and revalidate the exact retained row.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimelineContinuation {
+    selection: RunEventSelection,
+    after: RunEventCursorV1,
+}
+
+fn timeline_selection(params: &ReportParams) -> Result<RunEventSelection, AnalyticsError> {
+    Ok(RunEventSelection {
+        island_id: params
+            .get("island_id")
+            .map(|id| {
+                id.parse::<u32>()
+                    .map(IslandId)
+                    .map_err(|err| AnalyticsError::BadParam {
+                        name: "island_id".to_owned(),
+                        reason: err.to_string(),
+                    })
+            })
+            .transpose()?,
+        from_tick: params.get_u64("from_tick")?,
+        to_tick: params.get_u64("to_tick")?,
+    })
+}
+
+fn saved_timeline_page(
+    reader: &StorageReader,
+    params: &ReportParams,
+) -> Result<NarrativeTimelineMachine, AnalyticsError> {
+    params.validate_keys(&["limit", "from_tick", "to_tick", "island_id", "page"])?;
+    let limit = timeline_limit(params, NARRATIVE_TIMELINE_EVENT_LIMIT)?;
+    let mut selection = timeline_selection(params)?;
+    let (events, truncated_to, next_page, page_mode) = if let Some(page) = params.get("page") {
+        let after = if page == "first" {
+            None
+        } else {
+            if selection != RunEventSelection::default() {
+                return Err(AnalyticsError::BadParam {
+                    name: "page".to_owned(),
+                    reason: "a continuation already specifies its tick range and island".to_owned(),
+                });
+            }
+            let continuation: TimelineContinuation =
+                serde_json::from_str(page).map_err(|error| AnalyticsError::BadParam {
+                    name: "page".to_owned(),
+                    reason: error.to_string(),
+                })?;
+            selection = continuation.selection;
+            Some(continuation.after)
+        };
+        let page = reader.selected_run_event_page(after.as_ref(), limit, selection)?;
+        let next_page = page
+            .next_after
+            .map(|after| TimelineContinuation { selection, after });
+        (page.events, None, next_page, "forward")
+    } else {
+        let mut events = reader.recent_selected_run_events(limit + 1, selection)?;
+        let truncated_to = (events.len() > limit).then_some(limit);
+        if truncated_to.is_some() {
+            events.remove(0);
+        }
+        (events, truncated_to, None, "newest")
+    };
+    let mut counts = BTreeMap::new();
+    for event in &events {
+        *counts
+            .entry(event.record().kind.as_str().to_owned())
+            .or_insert(0_u64) += 1;
+    }
+    Ok(NarrativeTimelineMachine {
+        run_id: reader.run_id().to_string(),
+        selection,
+        page_mode,
+        next_page,
+        events,
+        truncated_to,
+        event_counts_scope: "returned_page",
+        event_counts: counts.into_iter().collect(),
+    })
 }
 
 impl Report for NarrativeTimeline {
@@ -3718,39 +5192,27 @@ impl Report for NarrativeTimeline {
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
-        let limit = timeline_limit(params, NARRATIVE_TIMELINE_EVENT_LIMIT)?;
         let read_started = Instant::now();
-        let mut events = cx.reader.recent_run_events(limit + 1)?;
-        let truncated_to = (events.len() > limit).then_some(limit);
-        if truncated_to.is_some() {
-            // The reader returns the newest window chronologically, so the
-            // extra look-ahead row is the oldest, not the newest narrative.
-            events.remove(0);
-        }
-        log_report_stage("read", &read_started, events.len());
+        let machine = saved_timeline_page(&cx.reader, params)?;
+        log_report_stage("read", &read_started, machine.events.len());
 
         let render_started = Instant::now();
-        let mut counts = BTreeMap::new();
-        for event in &events {
-            *counts.entry(event.record().kind.as_str()).or_insert(0_u64) += 1;
-        }
-        let machine = NarrativeTimelineMachine {
-            run_id: cx.reader.run_id().to_string(),
-            event_counts_scope: "returned_page",
-            event_counts: counts
-                .into_iter()
-                .map(|(kind, count)| (kind.to_owned(), count))
-                .collect(),
-            events,
-            truncated_to,
-        };
         let mut md = String::from("# Narrative timeline\n\n");
         let _ = writeln!(md, "Run: `{}`\n", machine.run_id);
+        if let Some(island) = machine.selection.island_id {
+            let _ = writeln!(md, "Selected island: **{}**.\n", island.0);
+        }
+        if let Some(from) = machine.selection.from_tick {
+            let _ = writeln!(md, "From tick {from} (inclusive).\n");
+        }
+        if let Some(to) = machine.selection.to_tick {
+            let _ = writeln!(md, "Before tick {to} (exclusive).\n");
+        }
         if machine.events.is_empty() {
             let message = if machine.truncated_to.is_some() {
                 "_Narrative events are present; limit=0 requested an empty page._"
             } else {
-                "_No narrative events persisted in this run._"
+                "_No narrative events matched this page of the selected history._"
             };
             let _ = writeln!(md, "{message}");
         } else {
@@ -3777,6 +5239,12 @@ impl Report for NarrativeTimeline {
             let _ = writeln!(
                 md,
                 "\n_Showing the newest {count} events; older events are omitted. Kind counts describe this page only._"
+            );
+        }
+        if machine.next_page.is_some() {
+            let _ = writeln!(
+                md,
+                "\n_More matching events follow. Pass the JSON report's `machine.next_page` as the next `page` parameter._"
             );
         }
         let mut output = base_output(
@@ -3807,16 +5275,82 @@ struct ReplayTimeline;
 
 #[derive(Debug, Serialize)]
 struct TimelineMachine {
+    run_id: String,
+    selection: RunEventSelection,
+    page_mode: &'static str,
+    next_page: Option<String>,
+    events_matching_selection: u64,
+    event_counts_scope: &'static str,
     event_counts: Vec<(String, u64)>,
-    events: Vec<TimelineRow>,
+    events: Vec<PersistedReplayEvent>,
     truncated_to: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
-struct TimelineRow {
-    tick: u64,
-    seq: u64,
-    event: serde_json::Value,
+fn saved_replay_page(
+    reader: &StorageReader,
+    params: &ReportParams,
+) -> Result<TimelineMachine, AnalyticsError> {
+    params.validate_keys(&["limit", "from_tick", "to_tick", "island_id", "page"])?;
+    let limit = timeline_limit(params, NARRATIVE_TIMELINE_MAX_LIMIT)?;
+    let mut selection = timeline_selection(params)?;
+    let read_started = Instant::now();
+    let (events, next_page, page_mode) = if let Some(page) = params.get("page") {
+        let cursor = if page == "first" {
+            None
+        } else {
+            if selection != RunEventSelection::default() {
+                return Err(AnalyticsError::BadParam {
+                    name: "page".to_owned(),
+                    reason: "a continuation already specifies its tick range and island".to_owned(),
+                });
+            }
+            let cursor: ReplayTimelineCursor =
+                serde_json::from_str(page).map_err(|error| AnalyticsError::BadParam {
+                    name: "page".to_owned(),
+                    reason: error.to_string(),
+                })?;
+            selection = cursor.selection;
+            Some(cursor)
+        };
+        let (events, next) = reader.replay_timeline_page(limit, selection, cursor.as_ref())?;
+        // Keep the continuation opaque through JSON readers with binary64 numbers.
+        (
+            events,
+            next.as_ref().map(serde_json::to_string).transpose()?,
+            "forward",
+        )
+    } else {
+        (
+            reader.recent_selected_replay_events(limit, selection)?,
+            None,
+            "newest",
+        )
+    };
+    let counts = reader.selected_replay_event_counts(selection)?;
+    let total = counts
+        .iter()
+        .fold(0_u64, |sum, count| sum.saturating_add(count.count));
+    log_report_stage("read", &read_started, events.len());
+
+    Ok(TimelineMachine {
+        run_id: reader.run_id().to_string(),
+        selection,
+        page_mode,
+        next_page,
+        events_matching_selection: total,
+        event_counts_scope: if selection == RunEventSelection::default() {
+            "complete_run"
+        } else {
+            "matching_selection"
+        },
+        event_counts: counts
+            .iter()
+            .map(|c| (c.event_type.clone(), c.count))
+            .collect(),
+        events,
+        truncated_to: (page_mode == "newest" && total > u64::try_from(limit).unwrap_or(u64::MAX))
+            .then_some(limit),
+    })
 }
 
 impl Report for ReplayTimeline {
@@ -3825,70 +5359,78 @@ impl Report for ReplayTimeline {
     }
 
     fn description(&self) -> &'static str {
-        "Chronological low-level replay events and whole-run replay-kind counts"
+        "Chronological low-level replay events and kind counts for a selected run, island and tick range"
     }
 
     fn run(&self, cx: &ReaderCtx, params: &ReportParams) -> Result<ReportOutput, AnalyticsError> {
-        let limit = timeline_limit(params, NARRATIVE_TIMELINE_MAX_LIMIT)?;
-        let read_started = Instant::now();
-        let counts = cx.reader.replay_event_counts()?;
-        let events = cx.reader.recent_replay_events(limit)?;
-        let total = counts
-            .iter()
-            .fold(0_u64, |sum, count| sum.saturating_add(count.count));
-        log_report_stage("read", &read_started, events.len());
-
+        let machine = saved_replay_page(&cx.reader, params)?;
         let render_started = Instant::now();
-        let machine = TimelineMachine {
-            event_counts: counts
-                .iter()
-                .map(|c| (c.event_type.clone(), c.count))
-                .collect(),
-            events: events
-                .iter()
-                .map(|e| {
-                    Ok(TimelineRow {
-                        tick: e.tick,
-                        seq: e.seq,
-                        event: serde_json::to_value(&e.event)?,
-                    })
-                })
-                .collect::<Result<Vec<_>, AnalyticsError>>()?,
-            truncated_to: (total > u64::try_from(limit).unwrap_or(u64::MAX)).then_some(limit),
-        };
-
-        let mut md = String::new();
-        let _ = writeln!(
-            md,
-            "# Replay timeline (latest bounded replay-event page, v1)\n"
-        );
+        let mut md = String::from("# Replay timeline\n\n");
+        let _ = writeln!(md, "Run: `{}`\n", machine.run_id);
+        if let Some(island) = machine.selection.island_id {
+            let _ = writeln!(md, "Selected island: {}.\n", island.0);
+        }
+        if let Some(from) = machine.selection.from_tick {
+            let _ = writeln!(md, "From tick {from} (inclusive).\n");
+        }
+        if let Some(to) = machine.selection.to_tick {
+            let _ = writeln!(md, "Before tick {to} (exclusive).\n");
+        }
         if machine.events.is_empty() {
-            let _ = writeln!(md, "_No replay events persisted in this run._");
-        } else {
-            let _ = writeln!(md, "| tick | seq | event |");
-            let _ = writeln!(md, "|---|---|---|");
-            for row in &machine.events {
-                let _ = writeln!(md, "| {} | {} | `{}` |", row.tick, row.seq, row.event);
+            if machine.events_matching_selection == 0 {
+                let _ = writeln!(md, "_No replay events match this selection._");
+            } else if machine.truncated_to == Some(0) {
+                let _ = writeln!(
+                    md,
+                    "_Matching replay events: {}. The requested output limit is zero._",
+                    machine.events_matching_selection
+                );
+            } else {
+                let _ = writeln!(md, "_End of the selected replay stream._");
             }
-            if let Some(t) = machine.truncated_to {
-                let _ = writeln!(md, "\n_…showing {t} of {total} events (bounded SQL page)._");
+        } else {
+            let _ = writeln!(md, "| tick | island | seq | event |");
+            let _ = writeln!(md, "|---|---|---|---|");
+            for row in &machine.events {
+                let _ = writeln!(
+                    md,
+                    "| {} | {} | {} | `{}` |",
+                    row.tick,
+                    row.island_id.0,
+                    row.seq,
+                    timeline_markdown_cell(&serde_json::to_string(&row.event)?)
+                );
             }
         }
+        if machine.next_page.is_some() {
+            let _ = writeln!(
+                md,
+                "\n_More matching replay events follow. Continue with the JSON next_page token._"
+            );
+        } else if let Some(t) = machine.truncated_to
+            && t > 0
+        {
+            let _ = writeln!(
+                md,
+                "\n_Showing the newest {t} of {} matching events._",
+                machine.events_matching_selection
+            );
+        }
 
-        let output = base_output(
+        let mut output = base_output(
             self.name(),
             cx,
             machine.events.len(),
             serde_json::to_value(&machine)?,
             md,
         )?;
+        output.schema_version = REPLAY_TIMELINE_SCHEMA_VERSION;
         log_report_stage("render", &render_started, output.row_count);
         Ok(output)
     }
 }
 
 fn timeline_limit(params: &ReportParams, maximum: usize) -> Result<usize, AnalyticsError> {
-    params.validate_keys(&["limit"])?;
     let limit = params
         .get_usize("limit")?
         .unwrap_or(NARRATIVE_TIMELINE_DEFAULT_LIMIT);

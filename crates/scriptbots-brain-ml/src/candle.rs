@@ -4,7 +4,7 @@
 //! using the `candle-core` tensor execution framework.
 
 use candle_core::{Device, Result as CandleResult, Tensor};
-use rand::Rng;
+use rand::{Rng, distr::uniform::Error as UniformError};
 use scriptbots_brain::{Brain, BrainCloneError, BrainKind, BrainMutationError};
 use scriptbots_core::{BrainRunner, INPUT_SIZE, OUTPUT_SIZE, RandomStream};
 use std::any::Any;
@@ -200,27 +200,27 @@ impl Brain for CandleBrain {
         rate: f32,
         scale: f32,
     ) -> Result<(), BrainMutationError> {
+        if !scale.is_finite() || scale > f32::MAX / 2.0 {
+            return Err(BrainMutationError::new(UniformError::NonFinite));
+        }
+        if scale <= 0.0 {
+            return Ok(());
+        }
         let rate_clamped = rate.clamp(0.0, 1.0);
-        let scale_clamped = scale.max(0.0);
+        let layers = [&mut self.w1, &mut self.b1, &mut self.w2, &mut self.b2];
+        // Validate every endpoint before changing weights or advancing the random stream.
+        if rate_clamped > 0.0
+            && layers
+                .iter()
+                .flat_map(|layer| layer.iter())
+                .any(|weight| !(weight.abs() + scale).is_finite())
+        {
+            return Err(BrainMutationError::new(UniformError::NonFinite));
+        }
 
-        for w in &mut self.w1 {
+        for weight in layers.into_iter().flatten() {
             if rng.random::<f32>() < rate_clamped {
-                *w += rng.random_range(-scale_clamped..scale_clamped);
-            }
-        }
-        for b in &mut self.b1 {
-            if rng.random::<f32>() < rate_clamped {
-                *b += rng.random_range(-scale_clamped..scale_clamped);
-            }
-        }
-        for w in &mut self.w2 {
-            if rng.random::<f32>() < rate_clamped {
-                *w += rng.random_range(-scale_clamped..scale_clamped);
-            }
-        }
-        for b in &mut self.b2 {
-            if rng.random::<f32>() < rate_clamped {
-                *b += rng.random_range(-scale_clamped..scale_clamped);
+                *weight += rng.random_range(-scale..scale);
             }
         }
         Ok(())
@@ -325,6 +325,51 @@ mod tests {
         let mutated_digest = brain.state_digest().expect("state digest");
 
         assert_ne!(initial_digest, mutated_digest);
+    }
+
+    #[test]
+    fn candle_mutation_with_nonpositive_strength_preserves_weights_and_rng() {
+        let mut brain = CandleBrain::new();
+        let before = brain.state_digest();
+        let mut rng = SmallRngStream::seed_from_u64(42);
+        let rng_before = rng.checkpoint();
+
+        for scale in [0.0, -1.0] {
+            brain
+                .mutate(&mut rng, 1.0, scale)
+                .expect("disabled mutation");
+        }
+
+        assert_eq!(brain.state_digest(), before);
+        assert_eq!(rng.checkpoint(), rng_before);
+    }
+
+    #[test]
+    fn candle_mutation_rejects_unrepresentable_ranges_without_side_effects() {
+        let mut brain = CandleBrain::new();
+        let before = brain.state_digest();
+        let mut rng = SmallRngStream::seed_from_u64(42);
+        let rng_before = rng.checkpoint();
+
+        for scale in [f32::NAN, f32::INFINITY, f32::MAX] {
+            assert!(brain.mutate(&mut rng, 1.0, scale).is_err(), "scale {scale}");
+        }
+
+        assert_eq!(brain.state_digest(), before);
+        assert_eq!(rng.checkpoint(), rng_before);
+    }
+
+    #[test]
+    fn candle_mutation_rejects_weight_overflow_before_touching_any_layer() {
+        let mut brain = CandleBrain::new();
+        brain.b2[OUTPUT_SIZE - 1] = f32::MAX;
+        let before = brain.state_digest();
+        let mut rng = SmallRngStream::seed_from_u64(42);
+        let rng_before = rng.checkpoint();
+
+        assert!(brain.mutate(&mut rng, 1.0, f32::MAX / 4.0).is_err());
+        assert_eq!(brain.state_digest(), before);
+        assert_eq!(rng.checkpoint(), rng_before);
     }
 
     #[test]

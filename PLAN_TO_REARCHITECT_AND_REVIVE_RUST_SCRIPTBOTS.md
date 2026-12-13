@@ -2,6 +2,1741 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**World-bound public playground controls (2026-12-03):**
+[Source-reviewed repair and regression cases — Codex; contribution to
+`bd-2z0.12.3`; DSR and packaged-browser qualification remain open]
+
+Run/Pause, Step, speed selection, Fast-forward and Reset now carry the displayed
+world identity. The worker refuses stale or missing identities with a visible
+notice before any owner mutation. This prevents a queued control from advancing
+or resetting a newly opened world while the previous frame still awaits its
+acknowledgment. Frame acknowledgment and presentation pacing remain independent.
+
+Five authored `web/playground.test.mjs` cases link the actual public Lab and both
+workers to the canonical study modules. Controlled owner/DOM fixtures cover
+immediate and delayed comparisons, malformed captures, obsolete results and
+replacement-world controls, including subsequent acknowledgment and valid input.
+These are module/protocol regressions, not native ecology or packaged-WASM proof.
+The unavailable executor prevented execution. Run them inside DSR with
+`node --experimental-vm-modules --test web/playground.test.mjs`; no test pass or
+parent-bead completion is claimed.
+
+**Public playground comparison recovery (2026-12-03):**
+[Source-reviewed repair — Codex; contribution to `bd-2z0.12.3`;
+DSR execution and packaged-browser qualification remain open]
+
+The public Lab now sends an ordered intervention schedule through its worker
+to the shared study implementation and renders that same validated schedule.
+The old action-plus-delay call was rejected before capture; the result view
+also accessed fields removed from the shared result schema. The repair restores
+the existing delayed control/treatment path without changing scientific rules.
+
+The execution environment became unavailable before DSR could run the focused
+regressions or the existing public-browser journey. This records source review,
+not a test pass, native/WASM build, live-browser result or parent-bead completion.
+
+**Recorded archipelago replay (2026-12-01):**
+[Source implemented and independently reviewed — Codex; contributions to
+`bd-16g.5` and `bd-2z0.11.9`; native qualification remains open]
+
+`replay-archipelago` reconstructs the original seeded production owners, exact island
+configurations, founder recipe and migration policy. It re-executes the complete
+recorded horizon and compares every retained summary field, canonical typed replay
+event, per-island per-tick digest anchor and ordered applied migration, including
+terminal-barrier transfers. The comparison binds one selected finished run and its
+manifest identity. Missing or incoherent evidence refuses verification; a scientific
+difference emits bounded earliest-divergence evidence and an unsuccessful CLI exit.
+Before-migration science and after-migration transfers retain their distinct phases.
+Thread-count changes are allowed while source/compiler/target identity remains bound.
+
+Storage supplies a bounded, run-scoped migration cursor with strict typed decoding,
+UTF-8 rule-byte limits, complete barrier ordering and caller transaction preservation.
+Replay summaries are read in bounded windows. Work and retained-evidence limits do
+not claim a bound on engine memory, transient simulation allocations or tick latency.
+
+Regression source covers a real three-island recording with heterogeneous configs,
+actual migrations and complete digest coverage; replay with one and three threads;
+summary, action, digest and terminal-migration mutations; missing or malformed evidence;
+manifest/source-binding refusals; multiple-run selection; and unchanged source database
+bytes. Storage cases cover tick-zero and split-barrier pages, isolation, malformed
+selected rows and the actual runtime migration ledger.
+
+Pinned-nightly source parsing, whitespace checks and exact source/lock identity checks
+pass through DSR for all five changed Rust files. The locked offline native storage and
+application checks stop before compilation at the uncached pinned rust-xcb dependency.
+Native regressions were not executed. Complete scientific acceptance remains open;
+no parent bead is closed by source review.
+
+**Island-scoped lineage analysis and graph exports (2026-12-01):**
+[Source implementation — Codex; contributions to `bd-16g.5` and
+`bd-2z0.11.9`; native qualification remains open]
+
+Ancestry reads now preserve one selected run and island instead of combining bare
+agent UIDs across populations. The complete retained arrival/death ledger carries
+its own observation horizon; legacy readers refuse ambiguous islands. Fitness,
+lineage structure, dynasty communities and GraphML/edge-list exports consume the
+same scope and manifest provenance. Edge-list metadata retains isolated founders.
+The fitness report advances to schema v3 and the two graph reports to v2; the
+existing pedigree weights, depth and community algorithms remain unchanged.
+
+Selected-island migrations are refused because birth/death records cannot prove
+departure-adjusted survival or migratory parentage. Applied host-journal migration
+commands also refuse when the journal cannot attribute an island; unsuccessful
+commands alone do not establish a movement. Regression source covers overlapping
+UIDs with different pedigrees, deaths and horizons, foreign runs, empty/unknown
+scope, typed corruption, actual CLI export provenance and migration guards.
+
+Pinned-nightly parsing, exact source identity and whitespace checks run through
+DSR on immutable snapshots of all seven changed Rust files. These source checks
+do not execute native regressions or close either parent bead. Native dependency
+resolution failed before compilation, and repeated executor loss interrupted
+further qualification. Original native, scientific and full-journey acceptance
+remains open.
+
+**Retained server-step batch recovery (2026-12-01):**
+[Source implemented and independently reviewed — Codex; contributions to
+`bd-2z0.12.2` and `bd-2z0.12.3`; browser module checks passed,
+native and packaged-browser acceptance remain open]
+
+Unreadable, malformed or conflicting saved reservations no longer authorize
+replacement batches. Recovery retains the exact count, request key, endpoint,
+owner session, learned batch ID and observed receipt page. A known original
+remains retryable through a later storage outage. Failed saves or clears preserve
+that original, including storage calls that change the slot before throwing.
+Private endpoint inspection never erases another saved reference.
+
+The browser can explicitly reread saved identity without contacting the owner or
+advancing science. Valid saved conflicts expose their complete identity through
+inert text. Clearing compares the exact observed bytes, including a disappeared
+value, and preserves a different in-memory original. A newly inspected ID cannot
+gain continuation authority when its storage preflight fails. Abort requests
+retain the actual outstanding operation slot until the request settles.
+
+Ten new controller regressions and strengthened pending/private-endpoint cases
+run as the same 94-test suite: unchanged upstream source passes 82 and fails 12;
+the repaired source passes all 94. Genuine DSR then passes all 604
+`*.test.mjs` browser module tests, top-level browser JavaScript syntax checks
+and the diff check, with no failed/skipped tests. The complete web crate is
+materialized in a sparse Git checkout of `d5f79cf`; source, lock/configuration
+fingerprints and all 53 retained input hashes stay unchanged. The four published
+code/test blobs match that tested snapshot. Full module receipt:
+`20261201T162104-dWlECD1v`.
+
+The two Playwright DOM/WASM journeys remain unexecuted. Native compilation
+previously stopped before compilation at uncached pinned rust-xcb. Targeted UBS
+reports `ast-grep-missing` with no scan coverage. Original native, real-browser,
+durability and parent-bead acceptance criteria remain open.
+
+**Recoverable experiment admissions across owner sessions (2026-12-01):**
+[Source implemented and independently reviewed — Codex; contributions to
+`bd-2z0.12.2` and `bd-2z0.12.3`; browser module checks passed,
+native and packaged-browser qualification remain open]
+
+Experiment creation preserves the exact original request when a receipt is lost.
+An unreadable saved slot cannot authorize a replacement key. Sixteen unresolved
+owners share one bound across saved and memory-only references; canonical source,
+session and UTF-8 envelope validation precedes recovery. Forgetting a stored
+conflict preserves any different in-memory original, and a changed or deleted
+stored value requires explicit refresh and review before removal.
+
+The browser exposes bounded recovery inventory, complete original inputs and
+explicit reference removal for previous owner sessions. Selection never changes
+the connected owner or submits a request. Refresh clears prior removal selection;
+observed admission and definite refusal remain distinct from failed storage
+cleanup. Invalid saved references stay inspectable without becoming retry authority.
+
+Five new regressions fail against unchanged production and pass with repair
+`3825c72e` (35/35 focused tests). The integrated recovery interface passes all
+594 browser module tests, production JavaScript syntax and diff checks through
+genuine DSR, with unchanged source/config fingerprints and six exact file hashes
+at receipt `20261201T153655-ZN4Vn3Xp`. Native workspace checking stops before
+compilation at uncached pinned rust-xcb in the locked offline lane. UBS reports
+`ast-grep-missing` and produces no scan coverage. Real packaged-browser,
+native, durability and original parent-bead acceptance remain open.
+
+**Historical population seek and event investigation (2026-12-01):**
+[Source implemented and independently reviewed — Codex; contributions to
+`bd-16g.5`, `bd-2z0.12.2` and `bd-2z0.12.3`; browser regressions passed,
+native qualification pending]
+
+The previously completed population service and browser workflow are published
+on `main` in `c3532aa` and `1dbcfaa`. Historical investigation now extends beyond
+the newest window: `through_tick` selects an inclusive recorded upper tick and
+`next_through_tick` continues backward without repeating boundary rows. Storage
+applies scope and tick selection before the row cap, retains actual older-row
+lookahead and preserves the existing full-range typed-row refusals. Bounds above
+the signed storage range include all representable observations.
+
+Population schema v2 carries explicit nullable bound and continuation fields
+through the shared service, REST, MCP and `control_cli --through-tick`. Browser
+Older, Back, Newest and exact-tick seeking retain one bounded page and bounded
+cursor history. Recorded narrative results can open Population at tick, while
+population rows open Events at tick in the same run and island. Failed reads
+preserve prior observations and navigation; stale results cannot replace a
+changed source or tick selection. Each page reads current retained evidence,
+without claiming a frozen history across requests.
+
+Final scoped DSR execution passed the full narrative and remote suites:
+34 + 84 = 118 tests, zero failed/skipped/cancelled; source/configuration hashes
+were unchanged during execution. Receipt:
+`/workspace/scratch/21d12ac47552/validation/quality-logs/scriptbots-history-navigation/20261201T152819-4tOkmLAe/receipt.json`.
+All nine changed Rust files also parsed through DSR using the available
+nightly-2026-07-06 formatter. This is syntax evidence, not pinned formatting or
+type checking. Native regressions, workspace compilation, strict Clippy, UBS
+and full pinned DSR acceptance remain unverified under the unchanged build
+storage constraint. Original acceptance criteria and bead statuses remain open.
+
+**Recorded population investigation and island endpoint comparisons (2026-12-01):**
+[Source implemented and independently reviewed — Codex; contributions to
+`bd-16g.5`, `bd-2z0.11.9`, `bd-2z0.12.2` and `bd-2z0.12.3`;
+browser regressions passed, native qualification pending]
+
+`compare-runs` accepts explicit control/treatment island selectors and reads
+complete exact metric endpoints under the finished-reader lease. Each source
+retains its own terminal tick and validated construction configuration; whole-run
+provenance is labelled separately. Same-run islands report observed differences
+with zero independent pairs and no confidence interval or p-value. Cohort v1
+keeps its independent-run requirements. Envelope schema 3 / machine v4 and the
+new commands are documented in the README.
+
+Recorded population summaries now reach the shared service, REST
+`/api/narrative/population`, MCP `narrative_population`, local/remote
+`control_cli narrative population` and the browser investigation panel. Explicit
+run/island selection, chronological actual ticks, exact decimal counts and
+observed older-row truncation survive every transport. The browser loads bounded
+64/128/256-row windows and opens narrative context at a selected recorded tick.
+Cancellation, owner changes and scope edits fence stale responses while retaining
+the actual outstanding request slot. No live fallback or history interpolation
+is introduced.
+
+DSR 0.2.3 executed the full narrative and remote Node suites: 31 + 83 = 114 tests
+passed, zero failed/skipped/cancelled; source and configuration digests remained
+unchanged during the run. Receipt:
+`/workspace/scratch/21d12ac47552/validation/quality-logs/scriptbots-browser-population/20261201T134019-9dLyS7oJ/receipt.json`.
+Native storage/comparison/CLI and real REST/MCP parity regressions are authored
+but unexecuted. Workspace check and Clippy stopped before compilation on uncached
+pinned rust-xcb; subsequent host resets removed Cargo, and storage exhaustion
+blocked restoration. Final formatting, UBS, native tests and full pinned DSR
+acceptance remain unverified. Original acceptance beads stay open.
+
+**Recorded-island discovery across product surfaces (2026-11-30):**
+[Source implemented and reviewed — Codex; contributions to `bd-16g.5`,
+`bd-urtp` and `bd-2z0.12.3`; execution qualification pending]
+
+A selected-run storage catalog now pages configured or observed island identities
+from narrow retained metadata, tick summaries, metrics and narrative events.
+The page includes bounded labels, exact row counts and observed tick range,
+with ascending seek continuation established by one-row lookahead. Scope,
+membership and evidence share one deferred read transaction. No full island
+configurations or live-memory fallback are loaded; output bounds do not claim
+SQL execution deadlines or completeness/durability.
+
+The same result reaches `control_cli narrative islands`, REST
+`/api/narrative/islands`, MCP `narrative_islands` and the browser's recorded-island
+picker. Counts/ticks use decimal strings across transports. The browser requires
+an explicit retained run, shows one bounded page and changes search scope only
+on the user's explicit apply action. Owner/run changes, closure and cancellation
+fence late results without freeing an unsettled request slot.
+
+Authored regressions cover storage paging and evidence, malformed/foreign
+responses, exact unsigned identities, explicit browser selection and cancellation,
+and direct/REST/MCP/local-and-remote-CLI parity over real recorded fixtures.
+Independent source review aligned wire validation across consumers. Native and
+browser execution, final formatting, Clippy and UBS remain unverified after host
+loss; no acceptance bead closure or successful full DSR result is claimed.
+
+
+**Island population and lifecycle investigation (2026-11-30):**
+[Source implemented — Codex; contributions to `bd-16g.5` and
+`bd-2z0.11.9`; native qualification pending]
+
+`run-summary --params island_id=N` and `control_cli export ticks --island-id N`
+now consume an explicit selected-run/island tick page. Filtering and scope
+validation precede the row cap in one read transaction; lookahead records actual
+truncation. Report schema v2 exposes provenance, observed tick range, biological
+birth/death totals and migration counts, with whole-run persistence watermarks
+labelled separately. Tick CSV retains run/island on each row. Unscoped mixed-island
+reads still refuse instead of combining populations.
+
+Regression source covers overlapping ticks and local agent identities, separate
+runs, known-empty and unknown islands, exact-capacity pages, older hidden foreign
+evidence, lifecycle origins and real report/CSV consumers. The native DSR probe at
+the starting revision stopped before compilation on the uncached pinned rust-xcb.
+After host recovery, genuine DSR formatting and a stable follow-up check passed
+for all six changed Rust files. Native tests, Clippy, UBS and full acceptance
+remain unverified. Original acceptance beads stay open.
+
+
+**Explicit island-scoped metric investigation (2026-11-30):**
+[Source implemented and independently reviewed — Codex; functional contributions
+to `bd-2z0.11.9` and `bd-16g.5`; native qualification pending]
+
+The scalar metric reader now offers a bounded page for one exact run and island.
+Scope validation and rows share a deferred read transaction, with rollback on
+refusal. Explicit island zero and the full unsigned 32-bit island range are
+supported. Retained configuration or metric/tick evidence distinguishes a known
+empty island from an unknown selector. Unscoped reads still refuse nonzero-island
+science anywhere in their selected run; other runs remain isolated.
+The shared recent-tick reader applies the same complete-run scope guard within a
+read transaction, protecting scalar `run-summary` and tick CSV exports from
+silently combining unlabeled populations. No global ledger restriction is added.
+
+`metric-summary`, `metric-distribution` and `metric-changepoints` consume the
+same page through `--params island_id=N`. JSON and Markdown retain run/island,
+selection mode, row ceiling/count, observed tick range and actual omitted-history
+status. One extra row distinguishes exact capacity from genuine truncation.
+`control_cli export metrics` accepts run and island selectors, filters before
+`--last`, writes provenance on every CSV row and warns about omitted older rows.
+The metrics CSV header is now `run_id,island_id,tick,name,value`.
+
+Regression source covers two populations at identical ticks, same-island data
+in different runs, older foreign evidence, explicit zero, full-range IDs,
+known-empty and missing islands, malformed selectors, exact page capacity,
+live-reader transaction release, scalar run-summary refusal and real report/CSV consumers. Independent source
+review found no actionable defect. Native compilation, integration tests, Clippy,
+final formatting, UBS and full DSR acceptance remain unverified after execution-host
+loss; workspace resolution already stopped at the uncached pinned rust-xcb.
+No archipelago scaling or broader scientific acceptance closure is claimed.
+
+**Recoverable saved-world requests and bounded narrative investigation (2026-11-30):**
+[Source implemented and independently reviewed — Codex; functional contributions
+to `bd-2z0.12.2`, `bd-2z0.12.3` and `bd-urtp`; original acceptance remains open]
+
+The browser retains immutable original checkpoint-save and branch-study requests
+before delivery, attempts bounded tab storage, and restores only unconfirmed
+requests after reload or a source change. Explicit retries preserve the original
+key, description, checkpoint metadata, treatment and optional delay, and require
+the same canonical endpoint and owner session. Restored references never fabricate
+receipts or automatically submit work. A fresh page refuses a replacement request
+when it cannot read a potentially existing original; failed writes preserve the
+in-memory original with visible recovery guidance.
+
+New admissions enforce sixteen owner references per request kind across memory
+and stored slots, a 32 KiB UTF-8 envelope ceiling and a bounded storage inventory.
+Recovery controls expose original inputs and allow explicitly forgetting old-session
+references without sending them to a new owner. Forget operations compare the
+exact observed stored value; removing a conflicting stored reference preserves
+any different unresolved original still held in memory. Successful replies and
+definite initial refusals clear only their own original. A refusal after an
+uncertain earlier attempt cannot establish that the original did not run.
+
+Narrative search and context each retain one occupied browser request slot until
+the original promise settles. Filter edits, owner replacement, panel closure and
+the fifteen-second cancellation deadline fence late results without opening
+another slot. Retries remain explicit. This bounds outstanding browser requests,
+not the lifetime of remote database work after a fetch has rejected.
+
+Official DSR quality passed all 557 browser module tests (zero failures or
+skips), syntax checks for the three changed production JavaScript modules and
+`git diff --check`. The source fingerprint was unchanged through the completed
+receipt `20261130T165227-lWvoFzGc`; published browser files match the recorded
+SHA-256 values. Nineteen new saved-world recovery tests and four new narrative
+regressions exercise the actual controllers and their production render helpers.
+Independent review also found and repaired conflicting-reference loss before
+the final run.
+
+Native workspace checking was interrupted during dependency retrieval by shared
+disk exhaustion and executor resets; strict Clippy was not reached. Packaged
+WASM/browser journeys require the unavailable generated package and Playwright
+setup. These browser module results do not close native, real-browser, storage
+durability or parent-bead acceptance.
+
+The scoped narrative UBS scan completed with zero critical findings and reviewed
+listener-cleanup warnings. The checkpoint/controller/test scan timed out, and its
+unchanged retry was interrupted by executor loss before a completed result. No
+clean checkpoint scanner result is claimed.
+
+**Protect analytics source evidence (2026-11-30):**
+[Source implementation contribution to `bd-2z0.11.8` and `bd-2z0.11.9` —
+Codex; full CLI/storage execution qualification pending]
+
+Ordinary reports, summaries, graph and table exports now use protected staged
+publication. The input set includes every observed comparison database and cohort
+specification, derived from typed report sources. Database aliases, manifests,
+sidecars, writer-lock names, duplicate destinations and conflicting output
+directories are refused before destination publication. Unrelated existing
+regular reports remain replaceable.
+
+CSV, Arrow and Parquet exports complete generation and optional verification in
+private staging before streaming into protected destination files. This bounds
+publication buffers without claiming bounded total export memory or an atomic
+transaction across multiple final files. Regression source exercises the actual
+CLI with primary and secondary inputs, all table formats and valid replacements.
+
+The production publisher's four inline tests passed in a scoped DSR harness with
+real pinned dependencies and the exact production sidecar declaration; this is
+module evidence, not CLI/storage acceptance. Its first aggregate invalidated on
+initial lockfile creation and a frozen rerun was interrupted by host loss. Four
+CLI/publisher/test files passed scoped formatting checks. Workspace check and
+Clippy stop before compilation at uncached pinned rust-xcb; full native tests,
+final DSR acceptance and UBS remain unverified after repeated host loss. The
+original analytics acceptance criteria remain open.
+
+**Discoverable recorded-run investigation and isolated metric summaries (2026-11-29):**
+[Source implemented and independently reviewed; execution qualification pending —
+Codex; functional contributions to `bd-urtp`, `bd-2z0.12.2` and `bd-2z0.11.9`]
+
+Recorded runs can be discovered through the shared catalog service, REST
+`GET /api/narrative/runs`, MCP `narrative_runs`, and local or remote
+`control_cli narrative runs`. Validated manifest metadata retains exact run
+identity and full-width launch time. Descending keyset pagination handles tied
+launch times and newly appended runs, with a default of 16 entries, maximum of
+32 and complete-response ceiling of 64 KiB. Explicit deferred read transactions
+keep each metadata page internally consistent. These result bounds do not promise
+an engine execution deadline, and catalog presence does not establish completed,
+durable or reproducible science.
+
+The remote browser narrative panel adds refresh and page controls, inspectable
+manifest details and explicit use of a selected run. Discovery never silently
+changes the current search scope. Source changes and panel closure fence late
+results while the actual outstanding request retains its occupied slot. Both
+browser and CLI reject malformed identities, timestamps, ordering and continuation
+metadata before presenting a successful page.
+
+Scalar recent-metric readers now refuse nonzero-island scientific evidence for
+the selected run before applying their row limit. This prevents `metric-summary`
+from pooling separate islands or hiding an older island behind a short recent
+page, while keeping other stored runs isolated.
+
+Regression source covers storage keyset behavior, live-writer coexistence,
+manifest corruption and file refusal; shared-service, REST, MCP and actual local
+and remote CLI page parity; malformed transport inputs and responses; browser
+explicit selection and stale-response handling; and a real two-island metric
+barrier plus hidden older-island and other-run cases. Native compilation, tests,
+formatting, Clippy, UBS and browser execution remain unverified after the shared
+execution host exhausted disk space and repeatedly disconnected. No runtime,
+scientific or parent-bead acceptance closure is claimed.
+
+**Island-aware narrative investigation (2026-11-29):**
+[Source implemented and independently reviewed; native acceptance pending — Codex;
+functional contribution to `bd-16g.5`]
+
+Narrative search and tick windows accept optional island selection throughout
+storage, the shared facade, CLI, REST and MCP. Stored results preserve island
+and metric identity. Scope is applied before result limits and window-density
+refusals, while BM25 statistics remain database-wide. Explicit island selection
+requires stored evidence, including island zero and zero-result searches; bare
+live snapshots retain unknown island identity rather than fabricating it.
+
+Regression source covers same-tick events on distinct islands, filtering before
+limits, a dense neighboring island, run-plus-island isolation and common
+transport behavior. After the execution host recovered, DSR passed scoped
+formatting for all eleven Rust files changed by this contribution and the GPU
+workflow below, plus whitespace checks. Full-workspace formatting reports
+differences in 25 files outside these changes. Workspace check, Clippy and six
+focused test commands stop before compilation because pinned `rust-xcb` revision
+`ae3b2cd080e78173223038ccbebdc644eaf4a9ad` is absent from the offline cache.
+The bounded UBS scan timed out after 90 seconds without a completed report.
+No native test pass or clean scanner result is claimed. These functional
+integrations do not close the broader archipelago or scientific acceptance criteria.
+
+**Usable GPU parity qualification (2026-11-29):**
+[Source implemented and independently reviewed; native acceptance pending —
+Codex; functional contribution to `bd-16g.15.3`]
+
+`sb-sense-parity` connects the existing real CPU/GPU comparison to a supported
+executable, retains completed unqualified or divergent reports, and returns success
+only when the unchanged complete production matcher accepts the actual adapter
+and build. Application startup accepts an explicit retained report, loads it once
+before adapter initialization and storage, and rechecks the initialized device.
+Missing or malformed explicit inputs refuse startup even with approximate opt-in.
+
+Regression source covers command parsing, diagnostic retention, no-adapter/output
+refusals, retained report loading and actual application pre-storage rejection.
+The execution host initially became unavailable after the native baseline stopped
+at the uncached pinned `rust-xcb` revision. After recovery, scoped formatting and
+whitespace checks passed; the combined validation limitations are recorded above.
+No native execution, hardware certification, scaling qualification or original
+GPU acceptance is claimed. The original bead stays open.
+
+**Complete comparison families in native Lab workflows (2026-11-29):**
+[Source implementation contribution to `bd-2z0.12.2`; native qualification pending]
+
+GPUI, Bevy and the terminal now submit complete all-other-arm comparisons through
+the canonical family service, for the selected endpoint or all eight endpoints.
+Admission requires every arm and planned seed to be complete and refuses more
+than seven challengers without truncation. The shared model verifies the exact
+requested rectangle, shared seed cohort and tick, current plan/status source,
+inference procedures, finite statistics and the reported joint BH adjustment.
+
+A separate report retains every cell and pages eight at a time, exposing shared
+provenance and method parameters plus per-cell estimates, intervals, raw/adjusted
+p-values, effects and both interpretation reasons. Paging does no new analysis.
+Selection/source changes invalidate stale results while an occupied worker stays
+occupied; same-generation refresh preserves the report and page. The terminal's
+g/G actions and report paging/scrolling expose the same evidence on small displays.
+
+Eleven focused regressions are authored across the shared model, real application
+provider, Bevy panel and terminal, including the full 56-cell bound, correct joint
+adjustment from real verified bundles, source invalidation, late results and
+80×24 terminal reachability. Independent source review found no blocking issue;
+native compilation, tests, formatting and Clippy remain unverified after host loss.
+The complete scientific and product acceptance criteria remain open.
+
+**Observed behavioral coverage in real tournaments (2026-11-29):**
+[Source implementation contribution to `bd-16g.12`; native qualification pending]
+
+Real match execution now supplies the previously absent novelty-coverage axis
+from per-arm cumulative observed behavior cells. The read-only observer follows
+the configured archive space, cadence and minimum lifetime, separates entered
+arms sharing an adapter, includes candidates that do not become elites, and
+retains cells after their agents die. Disabled or unobserved coverage remains
+unavailable with an explicit qualifier.
+
+Versioned evidence carries the sampling contract and observation/cell counts
+through ratings, result rows, leaderboard disclosure and completed-match
+recovery. Inconsistent scores, grids, versions or recovered configurations refuse.
+Observer bitsets are bounded before world construction; the observer does not
+change scientific state or consume simulation RNG. Recovery envelopes advance
+to v3 and refuse old records rather than inventing missing observations.
+
+Six focused unit/integration tests are authored, including same-adapter arms,
+death retention, digest neutrality, exact cadence/lifetime, parallel results,
+missing observations and checksummed recovery corruption; the existing publication
+negative also rejects a numeric score without evidence. Native compilation,
+tests, formatting and Clippy remain unverified after execution-host loss.
+This does not establish the original tournament publication or scaling acceptance.
+
+**Complete comparison families through the control CLI (2026-11-29):**
+[Source implementation contribution to `bd-2z0.12.2`; native qualification pending]
+
+`control_cli experiment compare-family` now submits one explicit baseline,
+one to seven challenger arms and one to eight endpoints to the existing verified
+family-analysis service. Requested order, joint correction, exact seed cohort,
+source generation, analysis parameters and inference procedure are preserved in
+the printed report. Duplicate selections and requests beyond 4 KiB refuse before
+HTTP; successful responses are bounded to the service's 256 KiB contract.
+
+Parser/boundary regressions and the actual-server CLI integration are authored.
+The pinned DSR native-test attempt was interrupted during dependency retrieval
+before compilation after shared disk exhaustion; the execution host subsequently
+became unavailable. No new Rust test, compiler, Clippy or formatting pass is claimed.
+The original scientific and complete product acceptance criteria remain open.
+
+**Native owner journal progress deadline (2026-11-28):**
+[Source implementation contribution to `bd-2z0.4.11`; native qualification pending]
+
+The channel-owned native host can bound its oldest outstanding journal obligation,
+including repeated queue-full refusals before an adapter accepts the batch. Only
+the owner's required commitment clears that obligation. The budget starts at the
+first owner observation after work is created, using actual channel time even while
+a full-checkpoint request freezes scientific time; unrelated
+traffic and weaker receipts cannot renew it. Expiry closes admission and stops the
+owner without rewriting pending command evidence as a storage failure or commitment,
+and an earlier scientific fault retains its original cause.
+
+Native application startup and checkpoint continuation select a 180-second default,
+configurable from one second through one day. Bootstrap and storage-operation
+deadlines remain separate. This policy cannot interrupt an already executing
+synchronous call, recreate unadmitted data after owner teardown, or resolve an
+already committed event ring whose reader history is unavailable.
+
+Injected-time runtime and actual-owner application regressions are authored.
+Native compilation, tests, Clippy and formatting remain unverified after repeated
+execution-host loss during toolchain preparation. The unchanged starting browser
+suite passed 523 tests through DSR; that baseline does not validate this Rust change.
+The complete runtime, persistence and checkpoint acceptance criteria stay open.
+
+**Persistence liveness and scientific analytics (2026-11-28):**
+[Source implemented and independently reviewed; native acceptance pending —
+Codex; contributions to `bd-w1oi`, `bd-2z0.11.9`, `bd-16g.2.9` and `bd-16g.5`]
+
+Command authority now reserves separate bounded capacity for status, ordinary
+submission and shutdown, including shutdown after cancellation leaves an earlier
+storage reply outstanding. This does not establish the persistent database-growth
+or throughput budgets. Lineage schema V2 separates overlapping descendant coverage
+from fractional pedigree ancestry for diversity and uses the longest retained DAG
+path across core fitness, lineage reports and dataframe summaries; childless
+founders are included. Narrative validation schema V4 analyzes a selected island's
+exact input stream and events with bound construction identity and bounded paging.
+
+Regression coverage was added for these failures. DSR formatting checks on changed
+Rust files and diff checks passed. Locked-offline workspace check/clippy and native
+test attempts stopped before compilation because the pinned GPUI/Zed revision was
+not cached after shared-disk exhaustion. No native test pass or original scientific
+acceptance is claimed; the original acceptance beads remain open.
+
+**Remote command recovery across page reloads (2026-11-27):**
+[Source implemented and independently reviewed; DSR browser module/syntax checks
+passed — Codex; functional contribution to `bd-ac4l` and `bd-2z0.12.2`;
+original native/browser acceptance remains open]
+
+Unresolved Pause, Resume, Step and Speed references are bounded and saved before
+socket delivery, tied to the original endpoint and owner session. Explicit
+reconnection after reload restores only lookup identities, never command replay,
+saved success or live authority. Same-page reconnection and returning to local
+retain observed evidence, including when storage is unavailable. Invalid,
+conflicting or incomplete saved originals cannot be silently replaced. Recovery,
+storage retry and explicit forgetting are wired into the production controls.
+
+DSR passed all 446 browser module tests and 38 JavaScript syntax checks with
+unchanged source fingerprints; 17 new regressions exercise the recovery client
+and tab store. The real native/WASM browser journey now includes lost-receipt
+reload, original-key and canonical-ID recovery, plus an independent admission
+sequence check. That journey has not run. A separate controlled DOM probe could
+not launch the missing Chromium executable and ran no DOM assertions. Native
+checks remain blocked by the pinned dependency/toolchain environment. No broad
+native, packaged-browser or durability acceptance is closed.
+
+**Bounded browser continuation storage and recovery (2026-11-26):**
+[Source implemented and independently reviewed; browser module checks passed —
+Codex; corrective contribution to `bd-ywtv` and `bd-2z0.12.3`;
+packaged-browser and native qualification remain open]
+
+Manual and recovery storage operations now share a ten-second deadline across
+IndexedDB opening and transaction completion. A timeout releases the waiting
+UI/controller while retaining a fence around any native transaction that has
+not actually completed or aborted. Late callbacks cannot enqueue another write,
+resettle the caller or silently recover authority to replace a recovery record.
+A write that might have committed reports an unconfirmed outcome; recovery
+replacement requires an explicit reread of the slot before a new conditional
+write. The existing recovery action performs that reconciliation.
+
+Seven deterministic regressions cover stalled opens, the shared deadline,
+delayed abort delivery, late requests, both commit/deadline orderings and
+controller error recovery. DSR ran all 407 browser module tests successfully,
+with no failures/skips, plus syntax checks on all three changed JS files, after
+integration with `b9025410` and with identical before/after source fingerprints.
+The combined receipt also records an unavailable native formatter after an
+environment reset; it is not an all-green quality gate. Native compilation,
+native regression execution and packaged-browser durability remain unverified.
+
+**Communication MI samples the hearing source boundary (2026-11-26):**
+[Source implemented and independently reviewed — Codex; corrective contribution
+to `bd-16g.7.2`; native execution and the `bd-16g.7.3` study remain unqualified]
+
+Live communication MI now pairs realized hearing with the exact emitter cohort
+captured during sensing, before actuation, births and deaths change the world.
+This also handles enabling instrumentation mid-run, injected arrivals and an
+empty world without reusing stale emission buffers. The persisted
+`last_tick_emitted_sound` field retains its existing post-actuation meaning;
+checkpoint representation, physics and RNG consumption are unchanged.
+
+Regression source exercises the real persistence pipeline, alternating emissions,
+late activation, arrivals and empty-world cleanup. Independent review passed.
+The full core file exceeded the bounded DSR formatting attempt; native tests
+have not run. Offline native checks missed the uncached pinned `rust-xcb`
+checkout; that revision is reachable online, but the execution volume then
+filled and lacked DSR's required native-build disk headroom. No native pass or
+communication-emergence qualification is claimed.
+
+**Checkpoint handoff delivery at caller timeout (2026-11-26):**
+[Source implemented and independently reviewed — Codex; corrective contribution
+to `bd-2z0.5.13` and `bd-2z0.4.11`; native execution remains unqualified]
+
+A deliberate handoff now orders retirement and reply delivery against the
+caller's final timeout cleanup. The caller receives an already-delivered exact
+checkpoint, or closes its receiver before the owner can retire; failed delivery
+reopens the original owner. Capture and encoding stay outside the short fence.
+Two deterministic real-owner regressions cover both race orderings, exact bytes,
+later command admission and a poisoned payload-free fence. Scoped runtime
+formatting passed through DSR before integration with concurrent status-board
+changes. Locked offline check and Clippy stopped before compilation at an
+uncached `rust-xcb` checkout. The revision is reachable online, but the execution
+volume subsequently filled and could not admit a native build. The regressions
+have not run and no qualification gate is closed.
+
+**Scenario execution, live checkpoints and browser recovery (2026-11-26)**
+[Currently In Progress — `bd-2z0.5.13`, `bd-2z0.10` and `bd-2z0.12.2`]
+
+Characterization and the direct CPU and storage profiles apply scheduled
+configuration changes at their declared boundaries before the next scientific
+step. An explicit zero-tick bootstrap overrides scenario warmup. The two
+determinism-check processes receive one resolved launch and report their
+observed worker counts. A one-worker comparison is described as repeatability.
+
+A full checkpoint or handoff can request the ordered flush of a running
+world's partial persistence interval while holding the scientific tick. The
+channel stops polling receipts that have reached their required commitment.
+A volatile acknowledgement on a durable journal remains under observation.
+Native regression coverage is present and native execution is pending.
+
+A browser tab retains the endpoint, owner session and exact reservation request
+before creating a step batch and records the returned ID before advancing.
+Reloading restores a reference for explicit inspection or continuation.
+Restricted storage and endpoints with query strings use in-memory operation
+with a visible notice. A local paired study can delay treatment to a selected
+tick, records matched observations at that boundary and checks its receipt.
+
+**Owner-defined command settlement across native and browser controls (2026-11-26):**
+[Source implemented and independently reviewed; native qualification pending —
+Codex; corrective contribution to `bd-ac4l`, `bd-k7nq`, `bd-2z0.4.9`
+and `bd-2z0.12.2`; original complete acceptance retained]
+
+Command receipts now expose whether application and journalling have settled
+under the actual owner's immutable journal commitment requirement. The channel
+port, DTO projection and step-batch progress reuse the same canonical predicate.
+A volatile acknowledgement on a durable owner remains unresolved: it cannot
+complete the batch or admit its next child. A final journal failure preserves
+the applied scientific prefix, records the failure and stops later steps.
+
+Browser retention obeys that owner decision. Volatile receipts from older
+servers without settlement metadata remain unresolved. Valid volatile-to-failed
+transitions are accepted, and delayed weaker receipts cannot hide the retained
+failure or completion. Batch pages reject contradictory explicit settlement
+metadata, and the UI keeps pending completion separate from application and
+journal state.
+
+Three new native regressions use the actual owner/channel with controlled journal
+receipts for delayed durability, a later journal failure and explicitly volatile
+completion; the existing channel transition test also checks the shared predicate.
+Browser regressions cover full retention, delayed metadata, failure diagnostics,
+legacy receipts and batch-page contradictions. The live browser journey waits
+for the native owner's explicit settlement decision before judging its outcome.
+
+The preceding recovery/history increments `17f453be` and `68158077` passed
+their exact-commit DSR browser suites (400 and 424 tests respectively), each
+with 38 JavaScript syntax checks and unchanged source fingerprints.
+Pinned-nightly formatting passed for the native control/server files on
+`68158077`. Native compilation, Clippy and execution remain unqualified:
+the recorded workspace attempts stopped at the unavailable pinned `rust-xcb`
+source before compilation. The settlement candidate additionally passed all
+429 browser module tests and 38 syntax checks through DSR with unchanged source
+fingerprints before the final native formatting corrections. Native and packaged
+browser execution remain unverified; no broad acceptance gate is closed.
+
+**Remote command recovery under sustained control traffic (2026-11-26):**
+[Source implemented and independently reviewed; native qualification pending —
+Codex; corrective contribution to `bd-ac4l` and `bd-2z0.12.2`;
+original complete acceptance retained]
+
+Retain unresolved remote mutation identities after admission, uncertain errors
+and subsequent status traffic. Outcome inspection has independent bounded
+capacity and reconciles application and journal evidence without downgrading
+terminal observations. Recovery queries a known command ID or derives that
+identity from the original request key and owner session; neither path
+resubmits a mutation. Missing owner history remains an unknown outcome.
+
+The retained-command selector exposes earlier unresolved requests after newer
+commands have been sent. Selection reads immutable retained evidence and stays
+fixed when unrelated replies arrive. Outcome recovery remains available on a
+connected faulted owner and while viewing a saved world; mutation authority
+remains separate. A lost lookup reply leaves cursor reconnect available even
+on an open socket, releasing the read slot without discarding original commands.
+The current client preserves this history across explicit cursor reconnects,
+but does not persist single-command history across reloads.
+
+Regression source covers full retention, delayed receipts, lost initial replies,
+owner changes and actual native history eviction. The real browser journey
+must also observe an unchanged scientific tick and admission sequence, the
+original lookup key/session and no second Step on the wire.
+
+The recovery increment `17f453be` passed all 400 browser module tests and 38
+JavaScript syntax checks through DSR 0.2.3 on its exact clean commit, with
+unchanged source fingerprints. The starting revision `86543a7a` passed 389 tests;
+the increase also includes concurrent work preserved before that increment.
+Five additional module regressions cover retained-command selection, older
+outcome recovery, full history, source/health fences and a lost lookup reply
+followed by explicit cursor reconnect without resubmitting a mutation. The live browser
+journey additionally selects an earlier lost-receipt Step after a later Pause
+and repeats a genuine unrelated reply to require a stable selected outcome.
+
+The pinned nightly formatter parsed the native recovery files and requested
+three formatting-only changes, incorporated with the history UI. DSR's locked
+offline workspace check and Clippy stopped before compilation at the uncached
+pinned `rust-xcb` source. Native execution and the packaged browser journey
+remain unverified; original acceptance and scientific guarantees are unchanged.
+
+**Remote browser step plans and retained receipt inspection (2026-11-26):**
+[Source implemented and independently reviewed; browser module validation passed —
+Codex; functional contribution to `bd-2z0.12.2`;
+native browser end-to-end qualification remains open]
+
+The remote controls expose a bounded step count, reservation/run, exact-ID
+resume, explicit refresh and receipt paging, including direct access to the
+latest attempted constituent. Requested, attempted, admitted, applied and
+settled totals remain distinct. The controller retains reservation identity
+before advancing; an uncertain request stops automatic work and never creates
+a replacement for an already known batch ID.
+
+HTTP responses are bounded to the backend's 9 KiB page budget, validated against
+the negotiated owner and immutable batch count, and fenced across connection
+replacement. Automatic continuation has finite time/request bounds and backs
+off on proven non-admission. Historical views or unavailable live authority
+pause continuation while leaving explicit read-only receipt inspection usable.
+An explicit Clear Batch Reference action releases a missing or prior-session
+selection without making a server call; pending requests cannot be discarded,
+and a 404 alone never enables automatic replacement.
+
+DSR passed all 389 browser module tests plus main-module syntax on the exact
+four-file candidate rebased onto `db9da87a`, with unchanged source fingerprints.
+The suite exercises the production controller, validator, HTTP bounded reader
+and authority hook using controlled network/native fixtures. No real DOM clicks,
+WASM initialization, rendering or browser-to-native end-to-end execution is
+claimed. Concurrent local-study functionality and its tests are preserved.
+
+**Retained multi-step execution across native control surfaces (2026-11-26):**
+[Source implemented and independently reviewed; Rust parsing/format verified;
+native compilation and execution pending — Codex; functional contribution to
+the shared control contract in `bd-k7nq` and `bd-2z0.4.9`;
+original complete acceptance retained]
+
+Multi-step execution now reserves an immutable, process-scoped batch before
+submitting any science. REST, MCP and WebSocket adapters share create, advance
+and paged-status operations. Each advance has one 250 ms owner-call deadline
+and at most 32 new admissions. Every child command identity is retained before
+submission; admitted/applied/settled counts and both receipt axes remain
+separate. A later failure preserves the confirmed prefix and stops new steps.
+
+Missing acknowledgements and evicted owner history never authorize resubmission.
+The only retryable submission refusal is typed command-evidence backpressure,
+which proves non-admission and retries the exact retained envelope. Concurrent
+advance and status refresh share one lease. Retention is bounded to 128 batches
+and 100,000 reserved steps, with no silent eviction; pages contain at most 16
+receipts and 9 KiB of encoded data. Unknown identities from a previous service
+lifetime are refused, so this is neither durable execution recovery nor an
+atomic transaction.
+
+The CLI routes `step COUNT` through the two-phase workflow, flushes the batch ID
+and recovery commands before the first advance, observes one absolute wait
+budget, and supports `resume-step-batch` and `lookup-step-batch`. The old
+receipt-only multi-step endpoint refuses before submission and directs clients
+to the retained API; ordinary single-step receipts keep their existing contract.
+
+Eight authored backend regressions use real owner/channel/journal behavior for
+reservation, capacity, concurrent progress, lost replies, actual history
+eviction, proven non-admission, rejection, journal failure and bounded paging.
+Additional CLI and transport regressions cover HTTP continuation, strict input
+shapes, owner-session fencing, cross-transport identity and frame bounds.
+Independent reviews and DSR Rust parsing/format checks completed. A DSR locked,
+offline native check stopped before compilation at the unavailable pinned
+`rust-xcb` source. Native regression execution and full qualification remain
+unverified; no original acceptance gate is closed.
+
+**Expired owner reads preserve checkpoint availability (2026-11-26):**
+[Source implemented and independently reviewed; native execution pending —
+Codex; corrective contribution to `bd-2z0.4.11` and `bd-2z0.5.13`;
+original complete acceptance retained]
+
+Bulk debug, scientific digest, physical/scientific digest and replay-digest
+requests retain one original deadline through admission, waiting and queued
+owner work. Expired ingress is refused before inspecting the world or enabling
+deferred replay instrumentation. A timed-out request therefore cannot later
+make a paused owner's exact checkpoint unavailable. Work already executing on
+the owner remains cooperative; this does not introduce a hard interruption.
+
+Three authored regressions use actual public ingress and owner execution:
+original budgets and unchanged complete checkpoint bytes, expired/live read
+results, and the real replay-request checkpoint refusal followed by completed
+science restoring checkpoint availability. Native tests and compilation remain
+unverified: DSR's locked offline workspace check stopped before compilation at
+the missing pinned `rust-xcb` source. No original qualification gate is closed.
+
+The earlier follow-up's formatter pass applied to the recorded `405a87e`-based
+file. Its later rebase exposed one additional formatting difference in a
+concurrent control-receipt test; this change corrects that difference along with
+the new runtime test formatting. Native execution claims remain unchanged.
+
+**Browser command diagnoses and fault/publication separation (2026-11-26):**
+[Source implemented and independently reviewed; browser module validation passed —
+Codex; corrective contribution to `bd-2z0.12.2`;
+original complete acceptance retained]
+
+Current and earlier browser command receipts show independent application and
+journal failure details, truncation markers and retained application boundaries.
+Unsafe or absent numeric receipt fields are explicitly unavailable instead of
+being presented as exact JavaScript integers. Rejected, failed and admitted
+commands do not borrow a completed boundary from their latest publication.
+
+Normalized owner observations are immutable. A scientific fault's owner boundary,
+the retained published world and the currently displayed live or historical
+world remain distinct in the fault panel, including after a new frame is painted.
+Three authored module regressions cover both failure axes, exact numeric bounds,
+detached immutable observations and scientific/journal fault descriptions.
+
+DSR subsequently executed all 375 browser module tests and the main-module
+syntax check successfully against committed source `56ce1be9`, with unchanged
+source fingerprints. This verifies the module logic, not a packaged browser or
+native end-to-end workflow. Independent source review completed; existing
+sparse-publication validation and cooperation-study additions are preserved.
+
+**Actionable command failures and retained application boundaries (2026-11-26):**
+[Source implemented and independently reviewed; native execution validation pending —
+Codex; corrective contribution to `bd-2z0.4.9`;
+original complete acceptance retained]
+
+REST, MCP and WebSocket command receipts preserve independent application and
+journal failure diagnoses. Applied commands retain their actual tick and all
+three owner revisions; later simulation or configuration progress cannot replace
+that boundary. Other application states omit the applied tick and identify their
+revisions as the latest published observation. UTF-8-safe diagnostic limits and
+explicit truncation flags keep both failure axes within the browser control
+frame budget. OpenAPI exposes the complete receipt.
+
+The control CLI checks both axes for submission, configuration, map, preset,
+shutdown and status responses. A command whose application succeeded but journal
+failed remains visibly applied and returns a failed process outcome with the
+journal diagnosis, rather than presenting an ordinary successful admission.
+
+Authored regressions cover a real owner failure, retained metadata after later
+progress, independent failure combinations, UTF-8 limits, CLI outcomes, the
+actual transport byte budget, OpenAPI and REST/MCP/WebSocket parity. Independent
+source review completed. The subsequent retained-batch integration passed DSR
+Rust parsing and formatting for the changed native files. Compilation, Clippy
+and native execution remain unverified: the locked offline check stops before
+compilation at the unavailable pinned rust-xcb source, following earlier storage
+exhaustion and executor disconnections. No original qualification gate is closed.
+
+**Bulk debug inspection at incomplete scientific boundaries (2026-11-25):**
+[Source implemented and independently reviewed; execution validation pending —
+Codex; corrective contribution to `bd-16g.15.2` and `bd-2z0.12.2`;
+original complete acceptance retained]
+
+The bulk agent-debug channel now uses the same completed-boundary guard as
+focused creature, brain and genome inspection. A terminal sensing failure can
+leave aging or other earlier stages partially applied; those live rows cannot
+escape through REST/MCP debug reads as completed scientific observations.
+The retained published world remains available, and valid healthy queries keep
+their existing filters and ordering.
+
+Authored regressions cover provider execution and malformed-response faults,
+empty/zero-limit/absent-subject queries, and actual channel ingress after a
+failed sensing pass with an observed partial age change. Source review is
+complete. The baseline formatting check passed before these edits; dependency
+fetching exhausted the executor's storage before native compiler diagnostics,
+then the executor disconnected. Candidate formatting, compilation, Clippy and
+test execution remain unverified. No original qualification gate is closed.
+
+**Final experiment-service owner teardown (2026-11-25):**
+[Source implemented and independently reviewed; native execution pending —
+Codex; corrective contribution to `bd-2z0.5.11`;
+original complete acceptance retained]
+
+Experiment batch workers now retain their artifact catalog instead of the
+`DataServices` that owns their join handles. Dropping the final external service
+owner can therefore reach the existing cooperative shutdown path: close
+admission, cancel all experiment and checkpoint-branch siblings, then join every
+worker even if a registry was poisoned or another worker panicked. Explicit
+runtime shutdown still returns errors; destructor cleanup logs them. Current
+scientific/checkpoint operations can finish, with no hard interruption deadline.
+
+A real two-seed regression observes nonzero scientific progress, releases the
+final standalone control handle, checks cancellation and capacity release, and
+requires cold reads to preserve saved status and checkpoint bytes. It resumes
+unfinished work when cancellation wins the race, compares final scientific
+digests against uninterrupted runs, and verifies portable bundles. A separate
+poison/panic regression deterministically requires every sibling cancellation
+before any join and checks that all execution reservations are released.
+
+A native owner-to-DTO regression also exercises a real sensing failure after a
+completed but undisplayed tick. It requires the older scientific publication and
+config revisions to remain intact while health reports the later fault tick,
+complementing the browser regressions below.
+
+After the executor recovered, the pinned nightly rustfmt check executed through
+DSR and passed on the prepared follow-up. The formatting changes were reapplied
+over concurrent additions and checked again on 2026-11-26: `control.rs` blob
+`08ebf4f2d524d1ad2b44f03bf697cd7677b26136` passed. The locked offline application
+check stopped before compilation because the pinned `rust-xcb` Git source
+`ae3b2cd080e78173223038ccbebdc644eaf4a9ad` was unavailable. Native regression
+execution, compilation and Clippy remain unverified. Independent source reviews
+completed; no native, persistence or experiment qualification gate is closed.
+
+**Remote scientific faults with sparse publications (2026-11-25):**
+[Browser unit regressions verified; native and packaged-browser validation pending —
+Codex; corrective contribution to `bd-2z0.12.2` and `bd-ac4l`;
+original complete acceptance retained]
+
+Browser owner-health reads retain the exact scientific fault tick independently
+of the last coherent displayed tick. Incomplete transitions can fault after a
+completed tick that snapshot cadence has not yet published; that observation no
+longer becomes an unavailable-status error. Exact integer validation, publication
+consistency, terminal lifecycle checks and mutation refusal remain in place.
+
+Two browser regressions cover full-width and malformed tick identities,
+contradictory publications, terminal health and polling after actual canvas,
+telemetry and nonempty event consumption. After executor recovery, DSR 0.2.3
+executed the focused suite (32 passed), all browser `.test.mjs` units (368 passed,
+including that focused suite) and the `remote.js` syntax check against exact
+commit `84e646125d30e9f297b22c5671a6a437f33ab011`. There were no skipped or
+failed candidate tests, and source fingerprints matched before and after.
+
+A separate negative control restored only the original `e946a46` validator
+while retaining the new tests: 30 passed and exactly the two new sparse-fault
+regressions failed. Their failures reproduce rejection of the genuine later
+fault and the incorrect unavailable connection status. This expected failure
+is separate from the passing candidate evidence. Native DTO regression and
+packaged-browser/DOM acceptance remain unverified; no original qualification
+gate is closed.
+
+**Effective communication-scrambling seeds (2026-11-25):**
+[Source implemented and independently reviewed; execution validation pending —
+Codex; corrective contribution to `bd-16g.7.3`;
+original complete acceptance retained]
+
+Live configuration now installs a newly requested effective scrambling seed
+instead of retaining the old stream. Unrelated edits and equivalent explicit or
+fallback seeds preserve consumed state. Construction and re-enabling derive the
+fallback from the world's already-resolved root, avoiding a second entropy draw
+when the launch configuration has no explicit root seed. World-domain streams
+remain separate.
+
+Three authored regressions use completed simulation steps to distinguish a
+consumed stream from a fresh one, exercise explicit/fallback seed changes,
+preserve state across unrelated/equivalent edits, and verify unseeded-root binding
+through repeated disable/enable cycles. Source reviews completed through GitHub;
+native formatting, compilation, Clippy and test execution remain unavailable
+after the executor disconnection. No qualification gate is closed.
+
+**Ecologically effective terrain painting and exact continuation (2026-11-25):**
+[Source implemented and independently reviewed; execution validation pending —
+Codex; terrain-intervention repair and contribution to `bd-2z0.5.13`;
+original complete acceptance retained]
+
+Fertility painting now rebuilds capacity, growth, decay and nutrient density from
+the requested effective fertility. Only selected cells are replaced, so painting
+a separate region preserves earlier edits. Unrelated configuration changes retain
+those profiles; coefficient edits rebuild them using the retained fertility.
+Explicit changes to the four base fertility-formula inputs regenerate fertility
+from terrain. Default profile arithmetic and scientific digest bytes are retained.
+
+Science-only checkpoints refuse derived profiles that their payload cannot
+reconstruct. The existing full world companion retains those exact profiles,
+without a new codec or schema. Three authored regressions exercise actual food
+regrowth and coefficient/clamp values across four-lane and remainder cells,
+separate paints/config changes, raw-checkpoint refusal, serialized full-companion
+restoration and matching subsequent food values and scientific digests.
+
+Independent source reviews completed. The executor disconnected before candidate
+formatting, compiler, Clippy or test execution; the complete candidate was rebuilt
+and reviewed through GitHub. This does not qualify the full native owner/session
+checkpoint path, SIMD feature matrix or any original acceptance gate.
+
+**Saved-study bundle identity at publication and recovery (2026-11-25):**
+[Source implemented and independently reviewed; execution validation pending —
+Codex; corrective contribution to `bd-2z0.12.2` and `bd-2z0.19`;
+original complete acceptance retained]
+
+Managed study artifacts now bind each branch's complete run manifest, terminal
+tick and required summary/evidence roster to its admitted study and exact saved
+source. Producer and verifier share the existing deterministic identity
+constructor. Recovery verifies and bounded-decodes the retained source envelope
+without restoring a world or advancing the live owner.
+
+An authored real-study regression covers ten internally checksum-valid changes:
+run, study, branch, scenario, terminal tick, source revision, seed metadata,
+missing summary, missing evidence and wrong artifact role. Publication and cold
+recovery must refuse even after outer receipt checksums are recomputed; the
+original artifact set remains downloadable and live science remains unchanged.
+
+Independent source reviews completed and the local candidate passed
+`git diff --check`. DSR 0.2.3's clean baseline application check was killed
+with exit 137 during dependency fetching, before compiler diagnostics. The
+executor then disconnected before candidate formatting and regression execution.
+The patch was reconstructed from the complete reviewed diff through GitHub.
+Compilation, formatting, Clippy, tests and original qualification remain unverified.
+
+**Browser saved-study trajectory inspection (2026-11-25):**
+[Implemented; focused and browser-unit DSR checks passed — Codex; functional
+extension of `bd-2z0.12.2`; original qualification criteria retained]
+
+After reading a verified report, the browser can explicitly load recorded control
+and treatment summary CSVs, select population/food/energy/health, inspect every
+completed tick and jump to the actual intervention boundary. Control-only studies
+retain one curve. The view includes per-tick differences and exact artifact
+provenance without seeking or advancing the live world.
+
+Discovery scans bounded catalogue pages without changing the selected file.
+Transfers retain checksum/size verification and a 4 MiB per-summary bound. The
+reader requires contiguous source-to-target samples, source/terminal digest and
+metric agreement at the CSV's four-place precision, actual treatment population
+baselines, trough/extinction observations and matching first divergence.
+Scientific digest equality after a command does not invent equality of historical
+per-tick event counts. Source changes and panel closure abort stale loading.
+
+DSR 0.2.3 ran the exact browser candidate in an isolated worktree: 162 focused
+report/controller/trajectory tests and four JavaScript syntax checks passed.
+The complete `web/tests/*.test.mjs` unit scope then passed 366 tests with zero
+failures or skips; both runs retained identical before/after source fingerprints.
+Regressions cover the full 10,001-sample horizon, delayed treatments, f32 precision,
+catalogue substitution, cancellation and interactive tick/metric controls.
+Independent source reviews completed. The two real-browser DOM entrypoints still
+lack usable Chromium/generated-WASM prerequisites in this environment; these unit
+results do not close that acceptance or any original qualification gate.
+
+**Atomic cohort construction at the intervention boundary (2026-11-25):**
+[Source implemented; execution validation pending — Codex;
+corrective contributions to `bd-16g.10.1` and `bd-16g.6.3`;
+original complete acceptance retained]
+
+Queued cohort injection and archive resurrection construct and validate every
+due member before the step mutates world-owned state. The prepared members retain
+their actual evaluators and enter the world in command order. Founder, initial
+state or evaluator failures now return typed errors without leaving unbound
+organisms or partially applied interventions behind.
+
+Archive enqueue rejects all genome validation errors. Preparation repeats
+registry, genome and selected-cohort headroom checks at the due boundary and
+refuses identity exhaustion atomically. Refusal preserves the command queue,
+population, RNG and identity continuation, lifecycle/genome/audit/visual records
+and resource ledger. Existing sealed-arrival restrictions remain enforced.
+
+Six authored regressions cover failures after earlier successful preparations,
+factory recovery, corrupt archives, changed registry/headroom, sealed boundaries
+and identity exhaustion. A mixed-command reference compares successful science,
+records and next-tick continuation against the former insert-then-bind sequence.
+Independent source review is complete. Native compilation, formatting, Clippy
+and test execution remain unverified after DSR interruptions and executor resets.
+No original qualification gate is closed.
+
+The guarantee covers world-owned state, not arbitrary family-callback interior
+or external side effects. Failed commands remain queued; this does not add
+automatic command recovery or deferred injection into sealed persisted worlds.
+
+**Committed archipelago analytics and recovery (2026-11-25):**
+[Source implemented; execution validation pending — Codex;
+corrective contribution to `bd-16g.5`; original complete acceptance retained]
+
+Direct barrier persistence retains telemetry under the admitted batch identity
+and publishes it only after the scientific transaction applies. Buffered
+admission, rejected payload changes, identical retries and rolled-back writes
+leave committed observations and island histories unchanged. Durable
+finalization advances its separate watermark without appending history again.
+
+Recovery totals the latest population across every island, restores up to 32
+chronological population samples per island, and retains the barrier epoch.
+Persisted construction metadata distinguishes a configured singleton archipelago
+from an ordinary single-world run. The unused public publication bypasses were
+removed. Late attachment to an already-used direct Storage instance does not
+retroactively hydrate prior observations.
+
+Authored regressions exercise buffered and conflicting admissions, exact retry,
+application versus durability, injected transaction rollback, retained-outbox
+restart, bounded island histories and singleton recovery. Independent source
+review is complete. DSR diagnostic attempts were interrupted by executor resets;
+the Cargo attempt also encountered a dependency-fetch proxy failure. The pinned
+toolchain was lost with the reset. Native compilation, formatting, Clippy and
+test execution remain unverified, and no original qualification gate is closed.
+
+**Saved-study report request binding (2026-11-25):**
+[Implemented and focused DSR regressions passed — Codex; corrective contribution to `bd-2z0.12.2`;
+original acceptance retained]
+
+Browser report previews retain the submitted request before downloading bytes
+and compare the report's treatment presence and actual application boundary
+with that request. Source, study name, horizon and delay must agree. Immediate
+requests keep their zero-delay behavior. Retained history without a request
+continues to display observed report timing without inventing original intent.
+The report does not encode the treatment payload, so this check does not claim
+to independently compare that payload.
+
+Authored regressions cover immediate/delayed and control-only reports, mismatched
+arms and timing, malformed request metadata, retained history and request changes
+during asynchronous reads. Independent source review completed. DSR 0.2.3 ran
+the two focused Node suites against a frozen candidate: 114 tests passed,
+zero failed or skipped, with unchanged source fingerprints before and after
+execution. The new tests reject the previous production implementation. A broader
+browser invocation passed 318 tests but could not load two DOM entrypoints because
+Playwright was unavailable; that combined invocation is not a passing suite.
+No original qualification gate is closed.
+
+**Sensing failure containment at the owner boundary (2026-11-24):**
+[Source implemented; execution validation pending — Codex;
+runtime repair of `bd-16g.15.2`'s error/no-fallback contract;
+`bd-16g.15.3` qualification and original complete acceptance retained]
+
+External sensing execution failures and accumulator-count mismatches now retain
+the backend and an exact typed scientific fault. The attempted transition stops
+before brain evaluation, actuation or tick completion, with no CPU fallback.
+Interventions, aging or food dynamics may already have changed state; this is an
+explicitly terminal partial transition, with no rollback or retry claim.
+
+The host retains its last completed published science payload and revisions,
+including when publication cadence predates the latest completed tick. Fault,
+control and lifecycle metadata still update. Partial state cannot become a new
+canonical digest, checkpoint, final persistence projection or completed inspector
+response. Interrupted traces stay out of completed history, and failed shutdown
+audit work drains without replacing the first scientific diagnosis. Construction
+from an already incomplete world is refused.
+
+Authored regressions cover execution/short/long responses, disabled and deferred
+persistence, unchanged brain calls and outputs, actual earlier-stage mutation,
+retained diagnosis, nonzero toroidal CPU parity, explicit and automatic host
+steps, sparse publication, bounded inspections and shutdown receipts. Independent
+source review is complete. The canonical DSR attempt failed with disk exhaustion
+before Cargo and the executor became unavailable; build, format, lint and test
+execution remain unverified. Hardware and runtime qualification gates stay open.
+
+**Delayed treatments in managed saved-world studies (2026-11-24):**
+[Currently In Progress — Codex; scoped contribution to `bd-2z0.12.2`;
+original complete acceptance retained]
+
+Managed checkpoint studies accept an optional `intervention_delay_ticks`.
+Both futures evolve from the saved source before the treatment is applied at
+the checked source-plus-delay boundary. The delay must be shorter than the
+requested horizon and a nonzero delay requires a treatment. Immediate requests
+retain their canonical bytes. Timing participates in exact retry identity,
+retained plans, offline reproduction and cold catalog recovery.
+
+REST, MCP and the JSON control CLI use the shared request and runner. The
+browser Checkpoint Lab exposes the delay for treatment branches, shows both the
+relative wait and requested absolute source tick, validates before admission,
+and preserves the exact saved cut and timing across uncertain-response retries.
+Existing native and terminal studies remain immediate.
+
+Authored regressions cover actual delayed treatment effects, identical
+pre-command observations, last-boundary application, changed-delay retry conflicts,
+malformed and overflowing timing, recovery and unchanged live-owner science.
+Browser controller and transport cases cover boundary validation, zero-delay
+wire compatibility and immutable retries after form or source changes. Independent
+source review is complete. The canonical DSR baseline stopped before Cargo with
+a full workspace disk; the executor then became unavailable. Native compilation,
+formatting, Clippy and the new Rust and JavaScript regressions remain unverified,
+and no original gate is closed.
+
+**Archive-resurrection studies and persistence progress (2026-11-24):**
+[Currently In Progress — Codex; scoped contributions to `bd-2z0.12.2`,
+`bd-16g.6.3`, `bd-16g.5`, `bd-kgob` and `bd-w1oi`;
+original complete acceptance retained]
+
+Complete-source studies can compare archive resurrection with an unchanged
+control. Raw sources still refuse this treatment. Preflight requires a retained
+archive and checks immediate selected-cohort headroom and projected population;
+delayed treatments repeat those checks at the actual due boundary. The browser
+offers highest-quality archived cells with explicit count and placement seed,
+requires the complete source format, and preserves the exact request on retries.
+
+Archipelago pressure retries retain their admitted Step command and original
+tick until the common barrier completes. Storage byte-budget refusals request
+one nonblocking, coalesced drain of an older admitted batch through the existing
+outbox/finalization protocol; the rejected payload still requires exact retry.
+A full command queue leaves the notification retryable and does not weaken
+durability or make SQL execution bounded.
+
+Authored regressions cover real archived-genome injection, immediate/delayed
+bounds, absent archives, independent controls, source integrity and browser
+request identity. DSR passed all 61 checkpoint browser tests including archive
+requests, and parsed the archive runner. The preceding runtime/storage increments
+also passed scoped parsing. Independent source reviews are complete. Native
+compilation and execution of the new Rust regressions remain required; these
+increments do not close the original gates.
+
+
+**Working storage-backed reels and paged replay inputs (2026-11-24):**
+[Currently In Progress — Codex; corrective contribution to `bd-16g.9.2`;
+original replay-integrity and long-run acceptance retained]
+
+The actual storage-backed reel entry point no longer asks the bounded narrative
+API for 100,000 rows in one call, which exceeded its 4,096-row limit and refused
+every export. It now traverses bounded canonical pages while retaining the newest
+100,000 candidates. Empty recordings return an empty result without publishing a
+file, and selected recordings enter the full checkpoint/journal/digest verifier.
+
+Replay acquisition uses a finished-run range visitor with identity/text-size
+metadata before payload loading. Each montage payload query admits at most 1,024
+rows and 4 MiB of stored text; oversized rows refuse. Keyset ordering, duplicate
+lookahead, run isolation, exact payload/metadata matching and typed consumer errors
+remain explicit. Run-wide integer-identity checks prevent malformed stored ticks
+from disappearing behind numeric range predicates.
+
+The complete replay recording is still decoded and checked for foreign-island
+evidence, including the tail after the last selected frame. Only anchors from the
+source through the earliest covering tick are retained, with a 65,536-anchor cap
+that refuses excess rather than truncating proof. Publication still requires both
+verification passes and encoder completion.
+
+Authored real-file coverage exercises the actual ASCII/GIF entry point, empty
+selection, newest-candidate paging, covering-anchor budgets, missing evidence,
+corrupt and foreign-island tails, range boundaries, byte budgets, duplicates and
+original visitor errors. Narrative selection fixtures are explicitly seeded;
+the world, owner journal, checkpoint and digest observations come from the real
+recording fixture. Two independent source/API reviews completed. The final DSR
+source-check attempt lost its executor before Rust tooling ran; parsing, formatting,
+native compilation and executable tests for this increment remain unverified.
+These are bounded result-page and retained
+payload claims; command history, summary-tick inventory, engine memory and long-run
+query cost are not qualified.
+
+**Independent futures from complete saved owners (2026-11-24):**
+[Currently In Progress — Codex; scoped contributions to `bd-2z0.12.2` and
+the Phase 4 intervention-study runner; original complete acceptance retained]
+
+The shared checkpoint-branch service and offline study runner accept complete
+host envelopes as scientific sources. Each branch restores map scalars,
+selection/archive history and communication scrambling state into an independent
+world with recording disabled. The saved owner's session, journal authority and
+pending schedule are not adopted. Raw sources and seeded studies retain their
+standalone-state restrictions; archive-spawn treatments require a complete source
+with its retained behavioral archive, as described above.
+
+Source-specific restoration and treatment validation run before output reservation.
+Existing workload, geometry, population and history limits, cancellation and exact
+idempotency remain enforced. The complete canonical envelope is retained at the
+study root; its checksum participates in source provenance and branch run identity.
+Retained plans reproduce through the same offline entry point. Cold catalog
+recovery validates completed receipts without starting a new scientific worker.
+
+Authored coverage compares a complete-source control with an independently evolved
+world, checks selection treatments and unchanged source bytes, and reproduces
+terminal samples and run IDs offline. The actual catalog fixture includes imported
+map state, a pending source schedule, a different owner during cold recovery, and
+tampered retained-source refusal. Raw projections, mismatched source/config/seed,
+corrupt files, excessive treatments and pre-cancelled work still refuse before
+output. Independent source review completed; the runner/control candidates passed
+pinned DSR parsing. Formatter findings were applied manually, but a further executor
+failure prevented their final gate rerun. The companion core, runtime and native
+replay formatting corrections passed their final DSR gate on the exact retained
+blobs. Native compilation, Clippy and executable tests remain unverified.
+
+**Recorded input authority for native replay (2026-11-24):**
+[Currently In Progress — Codex; scoped contribution to `bd-2z0.5.13`;
+original ownership and complete acceptance retained]
+
+Native checkpoint replay now uses the full source's recording interval, event
+cap, discarded-boundary marker and admission cursor. Registry reconstruction
+uses the saved families and keys, independent of the launch preset. Montage
+shares this same restoration and persistence binding policy. Standalone science
+sources retain their explicit continuation settings and restoration restrictions.
+
+Tick-zero replay now joins applied scheduled patches with operator commands and
+explicit flushes by actual durable journal sequence. An existing host journal
+owns the input schedule even when it contains no applied patch; only recordings
+with no host journal use the launch recipe. Ambiguous overlapping session tick
+ranges and duplicate input sequences refuse rather than invent an order.
+
+Authored real-file coverage compares native and checkpoint replay with an actual
+owner using interval-three recording, an immediate post-capture flush, a later
+mutation before an off-cadence flush, and noncommuting config/schedule inputs.
+It checks complete events and final digests, conflicting launch settings and
+brain presets, ignored invented recipe inputs, and reordered-input divergence.
+A no-journal recording retains its explicit legacy-input classification.
+Independent source review and pinned DSR parsing passed after tooling recovery.
+The final native replay and shared interpreter blobs also passed DSR formatting.
+Compilation, Clippy and executable tests remain unverified; these source checks
+do not exercise the real recording or native dependency graph.
+These changes do not close the original native acceptance.
+
+**Save and review complete owner checkpoints (2026-11-24):**
+[Currently In Progress — Codex; scoped contributions to `bd-2z0.5.13` and
+`bd-2z0.12.2`; original ownership and complete acceptance retained]
+
+Implemented complete owner artifacts through the shared Save, persistence,
+catalog recovery and saved/selected review paths. Ordinary standalone capture
+keeps its existing admission behavior, including supported stopped-owner saves.
+When omitted auxiliary science requires a full artifact, a successful complete
+capture supplies all metadata from its own atomic cut. The catalog retains the
+actual schema and routes full envelopes to the host-checkpoint writer. Checksums,
+exact keyed retries, capacity admission and original-writer acknowledgement
+remain required before publication.
+
+Saved and bounded historical review restore complete auxiliary science while
+disabling only their detached recording interval, without inventing an operator
+update or adopting the saved owner/session. Independent branch studies retain
+their explicit standalone-source restrictions. Fitness-mode archives and
+behavioral statistics retained after feature disable also require full artifacts;
+the paired projection check prevents a catalog from silently dropping them.
+
+Authored regressions use actual owners for imported maps, Novelty selection,
+scrambling, scheduled changes, current-owner replay, immutable retries and cold
+saved-cut recovery without owner adoption. A matching file pipeline exercises
+full checkpoint SQL readback and retained bytes. Core coverage compares real
+archive resurrection and detached review against the original world, includes
+an empty-archive negative, and retains behavior after disable/re-enable. Capture
+refusals retain zero new request, file or catalog publications.
+
+Independent source review is complete. The initial core increment passed DSR
+parsing; its formatter findings were addressed manually after the executor
+became unavailable. Final parsing/formatting of this four-file increment and
+native compilation, Clippy and tests remain unexecuted. The earlier canonical
+DSR native check stopped before compilation during pinned FrankenSQLite Git
+acquisition. These changes do not close the original full acceptance.
+
+**Faithful offline montage replay (2026-11-24):**
+[Currently In Progress — Codex; corrective follow-up to `bd-16g.9.2`;
+original exact-replay, output-integrity and long-run acceptance retained]
+
+Implemented finished-run montage replay from one complete owner checkpoint and
+its exact durable journal suffix. Native verification and montage now share the
+recorded-input interpreter, preserving operator/schedule order and explicit
+flushes. Full owner recording cadence, replay caps and admission cursors survive
+restoration. Frames observe completed steps before the next boundary's inputs.
+
+Recorded digest anchors must cover every selected frame. A preflight replay and
+the rendering pass both verify the frozen evidence through the covering anchor,
+including inputs after the final visual frame. ASCII/GIF exports publish only
+after encoder finalization, replay verification and file synchronization. An
+existing destination is preserved; incomplete staging files are retained, and no
+partial reel receives the requested destination name.
+
+Authored real file-owner regressions compare independently observed frame digests
+with map scalars, Novelty selection, scrambling and noncommuting recorded inputs.
+They cover backward seeks, repeatable ASCII/GIF bytes, late divergence, missing
+anchors, live-reader refusal and publication failures. A separate interval-three
+case distinguishes completed-step frames from same-tick mutation/flush anchors
+and rejects the former cadence-one reconstruction. Independent source review and
+scoped DSR parse/format checks passed. Native compilation and tests remain
+unverified: the bounded canonical DSR online core check stopped while fetching
+the pinned FrankenSQLite source with an index-pack transport failure. This does
+not qualify all-history memory bounds, multi-island replay or long-run export
+performance; original acceptance stays open.
+
+**Full checkpoint science and ordered native replay (2026-11-24):**
+[Currently In Progress — Codex; scoped contribution to `bd-2z0.5.13`;
+original ownership and complete continuation acceptance retained]
+
+Implemented checkpoint-start replay through the complete owner world restore,
+preserving map scalars, selection history and communication scrambling RNG state.
+Applied scheduled patches join operator commands and persistence cuts by actual
+journal sequence. Each patch must match the captured pending suffix exactly;
+replay refuses to cross a due patch without its applied journal record. Full owner
+replay ignores a supplied launch recipe rather than inventing or repeating inputs.
+
+Standalone science capture and restore explicitly refuse currently enabled map,
+non-Fitness selection and scrambling features that need the continuity companion.
+An atomic science/companion capture keeps supported full owner and event-review
+paths working. Shared capture also refuses executable sensing and active injected
+science faults. Existing checkpoint encodings and digest versions are unchanged.
+
+Authored coverage includes a real file owner with noncommuting same-tick config
+and schedule inputs, exact replay events/digest, missing and forged schedule
+controls, and discarded-input divergence. Core regressions preserve full future
+state and show that omitted map temperature can leave the initial digest unchanged
+while changing the next Sense stage. Browser/study tests retain their source and
+treatment refusals and full owner positives. Independent source review and scoped
+DSR syntax/format checks passed for all six Rust files. The canonical DSR offline
+core check stopped before compilation because the pinned workspace `xcb` Git
+dependency was absent locally. Compilation, Clippy and test execution remain
+unverified. Original full acceptance stays open.
+
+**Selected checkpoint reads for persistent continuation (2026-11-24):**
+[Currently In Progress — Codex; scoped contribution to `bd-2z0.5.13`;
+original ownership and complete continuation acceptance retained]
+
+Implemented exact run-scoped checkpoint lookup for continuation, handoff readback,
+comparison and checkpoint-start replay. Latest-before selection projects identity
+and ordering fields, then loads and validates only the chosen artifact. Same-tick
+ordinal ordering, exclusive tick limits and selected-artifact corruption refusals
+remain explicit. Ordinary tick-zero replay no longer reads checkpoint payloads.
+This removes whole-history payload materialization in these application paths;
+it does not establish a database-engine resource bound or qualify long-run scaling.
+
+Authored real file regressions compare selection with the previous full inventory,
+isolate runs with identical quoted names, retain full owner envelope bytes and
+reject selected corruption while allowing an unrelated valid checkpoint to load.
+Source review is complete. Compilation, Clippy and test execution remain
+unverified: the DSR attempt stopped during dependency fetching before compilation,
+and the execution environment failed twice. Full native acceptance remains open.
+
+**Exact-tick checkpoint replay in FrankenTUI (2026-11-23):**
+[Currently In Progress — Codex; scoped contributions to `bd-2z0.6.8` and
+`bd-2z0.7.6.1`; original ownership and complete terminal/native acceptance retained]
+
+Implemented the terminal Replay screen's shared selected-checkpoint workflow:
+exact decimal target entry and paste, checked stepping, source capabilities,
+verified historical-frame presentation and return to live. The selected saved
+descriptor stays bound to the request. Its returned verification summary travels
+with the displayed historical frame. Editing consumes unrelated character
+shortcuts; cancellation, source changes and navigation discard stale results.
+Opening the editor permanently cancels an older legacy saved-cut presentation.
+
+Three authored regressions cover exact values above 2^53 and at u64::MAX,
+invalid/overflowing edits, real older-source reconstruction against observed
+terminal cells, retained current-digest evidence, unchanged live owner state,
+and late successful responses after newer viewing intent. Independent source
+review and scoped DSR rustfmt/parse checking are complete. App compilation and
+test execution remain unverified: bounded dependency hydration did not complete
+the locked workspace graph. The original full terminal/native acceptance stays open.
+
+**Keep GPUI controls responsive during owner admission (2026-11-23):**
+[Currently In Progress — Codex; scoped contribution to `bd-2z0.7.8.7`;
+original ownership and complete native acceptance retained]
+
+Move ordinary GPUI control submission off the UI event thread through a bounded
+admission worker. Preserve canonical command identity and order, revision checks,
+and the distinction between a queued request, observed admission and application.
+Selection and other control interactions must remain responsive during a slow
+owner response, and completed or refused work must retain its actual receipt.
+
+**Resume archipelago migration under journal pressure (2026-11-23):**
+[Currently In Progress — Codex; scoped contribution to `bd-16g.5`;
+original ownership and complete archipelago acceptance retained]
+
+Implemented retention of the frozen migration plan, population/identity census,
+completed moves and exact departure or arrival envelope across retryable journal
+capacity pressure. A later explicit barrier call retries the retained owner batch
+once and resumes the same transfer without reselecting organisms or stepping the
+islands again. Organisms stay in the existing source outbound slot, destination
+staging slot or destination live world. Published snapshots remain at the prior
+complete barrier; public world/digest/census/checkpoint reads refuse the pending
+migration even after owner pressure clears. Terminal failures still latch with
+their observed ownership or retained executable payload.
+
+Four authored actual-owner regressions cover repeated pressure on the first and
+third departure or arrival, unchanged batch identity and frozen selection, a
+queued departure blocked by an actual rejected-input audit, independently cleared
+owner pressure, and terminal Closed-on-retry. Successful continuation is compared
+with uninterrupted migration reports, scientific digests, census, command counters
+and the next barrier. Independent source review and scoped DSR rustfmt/parse
+checking passed. Runtime compilation and these tests remain unexecuted because
+bounded dependency hydration did not finish the locked graph. The original full
+archipelago acceptance remains open; this does not qualify parallel scaling,
+native presentation or interrupted-migration serialization.
+
+**Selected-checkpoint native replay (2026-11-23):**
+[Currently In Progress — Codex; scoped contribution to `bd-2z0.7.6.1`;
+original ownership and full native/GPU acceptance retained]
+
+Implemented arbitrary exact-u64 tick review from an explicitly selected saved
+checkpoint in GPUI and Bevy. Both panes expose exact target entry, checked -10/-1/
++1/+10 stepping, explicit seek and return to live, and keep the controls open after
+a successful seek. Ordered native key handling preserves edits within one frame.
+The shared model freezes the complete source descriptor and target, keeps one
+bounded worker, and rejects stale frames after target edits, navigation, source
+changes or return to live. Failed or stale seeks preserve the displayed world.
+
+The application reuses its existing replay engine and complete configuration,
+scientific-input, schedule and captured-current-digest checks; a newer checkpoint
+cannot replace the selected source. Exact recovered saved cuts remain inspectable
+without inventing the original owner's missing continuation history. Later targets
+require the full verification interval to fit the existing 1,024-tick bound.
+
+Returned evidence distinguishes a verified saved cut from an interval checked
+through the actual captured current endpoint. Historical boundaries may retain
+pending inputs, so no standalone target digest or first-divergent-tick result is
+invented. Authored real-owner, shared reducer and native component regressions
+cover explicit source selection, non-event targets, exact integer bounds, ordered
+input, pending interventions, incomplete histories, actual projected frames, late
+results and unchanged live state. Independent source review is complete; native
+compilation, test execution and the original full acceptance remain unverified.
+
+**Scientific input history across owner continuation (2026-11-23):**
+[Currently In Progress — Codex; scoped contribution to `bd-2z0.5.13`;
+original ownership and complete continuation acceptance retained]
+
+Implemented bounded scientific-command history in the full owner checkpoint,
+including exact admission identities, original application boundaries and payloads.
+Owner-envelope revision 5 requires that history and explicitly refuses older
+revisions. Restore validates command kinds, chronological boundaries and count/byte
+limits, then recomputes retained allocation accounting without reapplying inputs.
+Evicted or oversized inputs still leave an observable gap; this bounded observation
+history does not establish complete input history or journal durability.
+
+Authored runtime regressions cover exact continuation, continued eviction, reused
+command IDs, flush boundaries, omitted inputs and rehashed malformed checkpoints.
+An application regression exercises real channel-owner handoff and historical
+mixed-input event review, including refusal after a later oversized intervention.
+Source review is complete, and both modified Rust files passed a scoped DSR
+rustfmt/parse check. Compilation, Clippy and test execution remain unverified after
+repeated execution-environment failures during DSR setup. The original bead's
+complete native/DSR continuation acceptance remains open.
+
+**Native Lab artifact export (2026-11-23):**
+[Currently In Progress — Codex; scoped contribution to `bd-2z0.7.6.1`;
+original ownership and full native/GPU acceptance retained]
+
+Add a shared, paginated retained-artifact catalog and an application export service
+that freezes the selected descriptor, source session and displayed destination.
+Exports copy the verified retained bytes into an exclusive request directory and
+write a versioned manifest with the original catalog metadata, source session and
+both checksums. Files are synced and independently read back; existing paths,
+changed sources and mismatched receipts are refused. Partial files remain
+inspectable, and navigation does not discard a pending export's eventual outcome.
+The existing GPUI and Bevy experiment/checkpoint panes expose bounded artifact
+pages, metadata and destination review, explicit export, and retained original-source
+completion/failure evidence. Copied bundles keep their embedded configuration and
+toolchain provenance; the sidecar describes the exact copied file.
+
+Reducer and real application/filesystem regressions are authored. The execution
+environment became unavailable during toolchain/DSR setup, so compilation,
+formatting, Clippy, tests and native/GPU execution are not claimed. The original
+acceptance criteria and execution gates remain open.
+
+**Session-bound remote owner health (2026-11-23):**
+[Implemented and independently source-reviewed — Codex; scoped contributions to
+`bd-2z0.12.2` and `bd-2z0.12.3`; original native and packaged-browser acceptance retained]
+
+Expose `/api/v1/owner/status` under the existing authority, origin and session
+guards, with exact decimal identities and bounded, typed fault diagnostics from
+one immutable publication. The remote browser distinguishes transport connectivity
+from owner health, polls one bounded request at a time, and requires a fresh
+session-matched running owner before live mutations. Faulted, stopping, stopped
+and unavailable states preserve inspection, command evidence and saved-checkpoint
+transfer. Retained request outcomes and independent saved-cut studies keep their
+own lifecycle. Generation, session and publication checks refuse stale observations.
+
+Pinned DSR passed all 109 Node tests, six JavaScript syntax checks and scoped Rust
+formatting. The suite reproduced and then verified the exact fractional-deadline
+recovery case without relaxing its timing assertion. Native DTO/HTTP tests remain
+unexecuted because both storage test codegen and production metadata compilation
+were killed in the pinned Asupersync dependency. Chromium DOM execution also remains
+unavailable. These limits do not waive the original full compiler, Clippy or browser gates.
+
+**Streaming database bundle projections (2026-11-23):**
+[Implemented and independently source-reviewed — Codex; scoped contributions to
+`bd-2z0.17` and `bd-2z0.5.11.1`; original native and resource acceptance retained]
+
+Traverse replay and checkpoint rows through the pinned database's callback API,
+serialize each row directly to a hashed buffered file, and independently compare
+each exported JSON record with the copied database. Preserve canonical identity,
+checkpoint validation, manifest counts, trailing-byte refusal, leases and final
+manifest publication only after full verification. This removes whole-history
+vectors and JSON copies from the bundle layer; engine sorting and individual
+records remain outside a hard memory/time bound. Bounded verification retains its
+database refusal. Authored regressions cover a 1,028-row colliding-island run,
+valid checkpoints, hash-valid semantic mutations, callback errors and lease reuse,
+short writes, and retained partial evidence after a late corrupt checkpoint.
+Native execution qualification is pending; no measured memory/performance or
+broader bundle acceptance is claimed.
+
+**Complete saved-narrative verification (2026-11-23):**
+[Implemented and independently source-reviewed — Codex; scoped contribution to
+`bd-16g.2.9.2` and `bd-16g.2.9.3`, original acceptance retained]
+
+Add `sb-analyze verify-narrative` to replay every canonical persisted detector
+input and compare every saved event field, independently of the display ring or
+newest-event query cap. A finished-reader lease binds both paged streams to one
+run/configuration/manifest. Exact payload-bound event cursors preserve canonical
+tick/kind/metric/island order; retrospective detector outputs wait until their
+ordering is settled. Reports retain complete counts, framed stream digests and
+the first typed missing, unexpected or changed record, and are written before a
+divergence exits unsuccessfully. Quiet complete evidence is distinct from missing
+inputs. Unsupported islands and excessive recorded capacities are refused rather
+than silently changing detector behavior.
+
+Authored regressions cover 4,099-event traversal, all canonical key dimensions,
+foreign/stale cursors, corrupt lookahead, three real 320-tick production seeds,
+display-ring eviction, quiet versus gapped evidence, old-output corruption,
+independent input changes, CLI failure artifacts and explicit run selection.
+These bounded controls do not establish the original 10,000-tick scenario budgets,
+crash-recovery qualification, cross-platform equivalence or the complete strict
+quality gate. Native validation remains in progress; no runtime pass is claimed
+by this implementation note. Record-count limits are not hard byte or time bounds.
+
+**Visible browser faults and retained-journal drain (2026-11-23):**
+[Implemented and independently source-reviewed — Codex; scoped contributions to
+`bd-2z0.12.2` and `bd-2z0.12.3`; original native and packaged-browser acceptance retained]
+
+Expose read-only, versioned owner health with exact publication and fault
+identities. Automatic playback retains its completed scientific boundary while
+draining accepted journal work and retrying only the exact retained Full batch.
+After settlement it returns the original typed fault without advancing time.
+The browser displays the diagnosis, stops its science timer, retains rendering
+and inspection, and permits explicit replacement without overwriting saved
+recovery or its previous storage diagnosis. Remote controls remain independent.
+Authored native regressions use the real volatile journal at two capacities;
+DOM regressions use the explicitly documented WASM/socket doubles and real
+IndexedDB. Pinned DSR on `d1d123947d2c478cdfa6d4458cfb929b840b759c` passed
+12 native Rust tests, including both new regressions, nine checkpoint cases and
+the final completed-fault case, plus scoped Rust formatting and three JavaScript
+syntax checks. DOM execution remains unavailable after the official Chromium
+download was refused; WASM codec and broader packaged-browser acceptance remain open.
+
+**Checkpoint-start replay preserves the exact owner cut (2026-11-23):**
+[Implemented and independently source-reviewed — Codex; scoped contribution to
+`bd-2z0.5.13`, original acceptance retained]
+
+Keep the full checkpoint's host session and journal sequence when selecting
+operator commands for replay. Commands applied after capture at that same
+scientific tick must replay; commands already included in the captured prefix
+must not apply twice. Hold one finished-run lease across scientific, checkpoint
+and journal reads, and refuse foreign, impossible or weaker journal boundaries.
+Science-only checkpoints retain their conservative tick-only selection.
+
+The authored real-file regression uses nonempty MLP founders and distinct
+additive mutation-rate commands on both sides of capture, compares the next
+tick's complete replay events and final digest, and includes the former lost
+command as a negative control. Targeted pinned DSR parsing/formatting passed on
+the exact candidate. Native compilation/tests are still blocked in cold
+dependency acquisition; no runtime pass or broader continuation acceptance is
+claimed.
+
+**Island-scoped replay readback and export (2026-11-23):**
+[Currently In Progress — Codex; scoped contributions to `bd-16g.5` and
+`bd-2z0.11.9`; original native, scientific and scaling acceptance retained]
+
+Preserve the stored island identity in every replay row and order rows by
+tick, island and sequence. Database-backed bundles explicitly tag the richer
+event artifact as `scriptbots.replay-events.v2`; the V1 bundle container is
+unchanged and unscoped event artifacts are refused. Replay timeline report V2
+includes the selected run and each event's island in both JSON and human output.
+The ordinary single-world replay path refuses foreign island metadata or rows
+before prefix filtering can hide them. Authored regressions cover overlapping
+island-local identities, bounded pages, cold readback, and hash-valid provenance
+forgery. Native DSR qualification remains in progress; source changes do not
+establish complete archipelago or replay acceptance.
+
+**Completed-fault journal admission through real drivers (2026-11-23):**
+[Implemented and independently source-reviewed — Codex; native execution unavailable]
+
+Keep a completed scientific fault draining while its exact retained journal batch
+is Full, and retry admission through the channel and native maintenance paths.
+Consult retained batch identity rather than the fault-masked health blocker, poll
+receipts before retry, and pace automatic retries independently of same-instant
+maintenance. Preserve the existing terminal behavior for Closed, failed receipts
+and protocol faults, and retain the preceding partial-batch and admitted-drain fixes.
+Two authored production-driver regressions cover 18 combinations of persistence
+cadence (disabled, every tick, and a partial interval) and durable success, failed
+receipt or Closed admission. They check exact allocation reuse, retry spacing,
+weaker receipts, command evidence and no additional scientific ticks.
+
+This is a scoped persistent-run reliability contribution to `bd-w1oi` and `bd-kgob`.
+The executor is unavailable: no native build, test, Clippy or formatting result is
+claimed. A permanently Full adapter remains pending under the existing contract;
+this adds no fault-drain timeout and does not close long-running storage acceptance.
+
+**Storage cleanup ownership under pressure (2026-11-23):**
+[Implemented and independently source-reviewed — Codex; native execution unavailable]
+
+Recover the exact payload from a full or disconnected cleanup queue and transfer
+it to an actual cleanup worker. Account for successful destruction, destructor
+panics and synchronous fallbacks separately. Retain the 4,096-item queue and bound
+overflow work to four workers with lifetime-owned permits, including failed thread
+startup. A recursive queued cleanup on the same worker is still background work.
+Six authored regressions observe thread identity, blocked destruction, failed
+startup, overflow saturation, recursive handoff and worker continuation after an
+unwinding destructor panic. The executor became unavailable before any native
+build, test, Clippy or formatting result; source review is the only validation.
+
+This repairs ownership and reporting within the preparation-cleanup contract of
+`bd-2z0.5.17`. Resource exhaustion still requires a counted synchronous fallback
+without a caller-time bound; the broader hard-bound acceptance is not established.
+The original storage throughput and long-running server acceptance remain open.
+
+**Checkpoint continuation and terminal scientific evidence (2026-11-23):**
+[Currently In Progress — Codex; scoped contributions to `bd-2z0.5.13`,
+`bd-2z0.12.2`, `bd-ywtv` and persistent-run reliability; original acceptance retained]
+
+Verify saved checkpoints against their complete catalog identity on warm retries
+as well as cold reads. Select browser continuation command namespaces from all
+retained owner authority, including rejected commands and lifecycle operations.
+Retain the final partial persistence batch and drain admitted journal evidence
+when a completed scientific tick faults, without advancing further science or
+replacing a journal failure with a weaker success or scientific-only diagnosis.
+Native execution qualification is being attempted through DSR; source changes
+and authored tests alone do not close the original acceptance.
+
+**Complete headless scenario horizons and usable map editing (2026-11-22):**
+[Implemented and independently reviewed; focused budget tests passed — Codex;
+scoped contributions to `bd-du9o`, `bd-pih9` and `bd-2z0.10.7`;
+original acceptance retained]
+
+Separate the requested scientific tick horizon from bounded terminal frame
+capture, so long scenarios cannot silently stop at the 360-frame capture limit.
+Preserve every acknowledged tick in aggregate observations and bind the final
+digest to the observed endpoint. Retain scenario envelopes and scientific
+defaults. Move map-reference guidance below the working preview so it does not
+push essential painting controls outside the existing compact viewport.
+Retain normal epoch rollover while checking the actual owner session. The
+nonempty MLP regression crosses tick 10,000 and compares sparse and dense
+captures without changing scenario envelopes or scientific defaults.
+
+Reject a published scientific fault before headless reporting can claim success,
+including a fault on the final requested Step after its receipt is marked
+Applied. Preserve that typed fault when the owner closes command ingress before
+the receipt can be read. The real-owner fault regression uses a deliberately
+failing population brain factory; the epoch-crossing fixture uses the supported
+post-bootstrap injection API for its late arrivals.
+
+DSR `scriptbots-headless-fault-final/20261122T200559-64Z6dLNS` parsed the three
+final Rust files and passed three exact production budget/sampling tests in
+an isolated probe using the locked dependency versions, with expected source
+SHA-256 checks before and after execution. This does not execute the full
+terminal, owner/fault/aggregate regressions, native map inputs or scenario
+cohorts. Their execution and original full-workspace
+acceptance remain pending. Online native dependency acquisition timed out before
+compilation; the subsequent offline check stopped on the unavailable `direction`
+package. No native build or full-suite pass is claimed.
+
 **Owner responsiveness during persistence (2026-11-22):**
 [Implemented and independently reviewed; native execution qualification pending
 — Codex; scoped contributions to `bd-w1oi` and `bd-kgob`; original acceptance retained]
@@ -4578,6 +6313,15 @@ The application is interesting when the default launch already tells a story. A 
 
 ### 2.2 Default first-run experience
 
+[Currently In Progress — `bd-2z0.10.4`] The native interactive terminal and
+GPUI now claim a shared per-profile marker after frontend initialization to open
+the existing receipt-driven guide once. A headless terminal run leaves the
+preference available for a later interactive launch. The live terminal PTY
+fixture now starts with a fresh profile and exercises guide dismissal before
+its route checks. The standalone preference test and a cross-process profile
+check passed on the pinned toolchain. The interactive PTY and GPUI journey
+remain unverified.
+
 The default `meadow` scenario should:
 
 - seed agents across the full world rather than in a 4x4 corner grid;
@@ -4861,6 +6605,18 @@ synchronous ports, and null frontend. It does not own `WorldState` or drive scie
 `bd-2z0.4.5` implements the sole-owner `HostCore`.
 
 ### 5.2 `SimulationHost`
+
+**Checkpoint request lifetime (2026-11-25):** [Currently In Progress — Codex;
+scoped contribution to `bd-2z0.5.13`, original acceptance retained].
+`d8b0800ebe9a` bounds pending science-only checkpoint captures and carries each
+caller's original deadline through ingress and parking. Expired readers release
+capacity before new ingress and cannot initiate new capture or flush work;
+already initiated owner persistence obligations remain intact. Four regressions
+cover expired public reads, bounded overflow, capacity reclamation and the
+eventual cut's exact provenance. Independent source review and the pinned DSR
+formatter passed. Native compilation, tests and Clippy remain unverified because
+the available environment cannot satisfy DSR's storage admission requirement.
+This does not close `bd-2z0.4.11` or the full-owner continuation qualification gate.
 
 The target below spans multiple beads. The first `scriptbots-runtime` slice defines and exercises
 the protocol without implementing the production simulation host. Sole world ownership and
@@ -8082,6 +9838,22 @@ resume, replay, and first-divergence verification remain separate open work in t
 
 #### 4.5 intervention studies
 
+**Browser cooperation studies (2026-11-25):** [Currently In Progress — Codex;
+scoped contribution to `bd-2z0.12.2`, original acceptance retained]. The browser
+can now launch saved-world `Cooperation` studies with transfer amount, positive
+sharing distance, optional reproduction partner chance and explicit treatment
+delay. Blank partner chance preserves the saved value; zero is an explicit
+override. The selected saved source, timing, payload and retry identity remain
+immutable after uncertain admission. Native preflight now rejects nonpositive
+sharing distance before source loading, warmup or output reservation; the
+browser also rejects values that underflow to zero when converted to `f32`.
+The legacy sharing fraction is honestly labelled as recorded configuration:
+current transfers still use the established constant-transfer semantics.
+DSR executed three JavaScript syntax checks and all 372 browser module tests
+with no failures, skips or cancellations; the pinned formatter passed for both
+changed Rust files. Native tests and actual Canvas/WebGPU/browser acceptance
+remain unverified, and no new ecological or inferential result is claimed.
+
 **Source functionality extension — Codex, 2026-11-08:** `branch-study --example`
 and `branch-study --plan ... --out ...` expose paired checkpoint studies through
 the application CLI. Strict JSON and configuration/brain/workload preflight run
@@ -8142,6 +9914,82 @@ parity fixtures and pinned tooling; no Vite integration or fresh browser pass is
 
 #### 5.2 agent-friendly API/MCP
 
+[Currently In Progress — Codex, 2026-11-27; `bd-2z0.12.2`, `bd-2z0.12.3`]
+The browser now authors the existing bounded experiment runner's full
+two-to-eight-arm matrix, with independent family/configuration/schedule editors,
+duplication, removal and reordering. Full-draft validation preserves exact seed
+identities and immutable admitted requests. DSR executed 453 browser module
+tests and all JavaScript syntax checks successfully with an unchanged source
+fingerprint.
+
+[Numeric sweep implementation contributed — Codex, 2026-11-28;
+`bd-2z0.12.2`, `bd-2z0.12.3`; full qualification remains open]
+The browser now expands a selected arm into two-to-eight initial-parameter
+treatments across eleven ecological coefficients. Each arm retains the same
+exact seed cohort, brain family and ordered intervention schedule. Values that
+collapse to the same f32 coefficient, tick-zero overrides that erase the
+treatment, oversized requests and invalid derived run identities are refused.
+Preview, explicit draft replacement and guarded undo never submit work; stale
+previews cannot overwrite edits, and Enter in the sweep input only previews.
+
+Six protocol regressions and six editor regressions were added. The frozen
+candidate's complete browser module suite, all JavaScript syntax checks and
+`git diff --check` each returned zero through official DSR quality. The execution
+environment became unavailable before the final source fingerprint and aggregate
+receipt returned, so no completed DSR aggregate, native or packaged-browser pass
+is claimed. The five recovered code/test files match their recorded Git blob
+identities. Concurrent main commits were preserved when publishing.
+
+[Portable authored experiment plans contributed — Codex, 2026-11-28;
+`bd-2z0.12.2`, `bd-2z0.12.3`; browser module and syntax DSR checks passed]
+The browser exports and imports a bounded, versioned JSON plan retaining the
+expanded arm matrix, exact u64 seeds, initial overrides, ordered schedules,
+horizon, concurrency and proposed experiment identity. Strict parsing rejects
+duplicate or unknown fields, authority-bearing records and editor-incompatible
+inputs. Full preview precedes explicit draft replacement, including when the
+existing draft is unfinished. Changed inputs invalidate a review. Size-bounded
+file reads verify UTF-8 and byte counts, expire after ten seconds, can be
+cancelled, and ignore stale completions and failures.
+
+Seven protocol regressions and ten editor regressions cover full-width seeds,
+round-trip fidelity, authority and byte bounds, unfinished drafts, stale reads,
+cancel/deadline recovery and explicit replacement. Official DSR quality passed
+506 browser module tests, all 38 JavaScript syntax checks and `git diff --check`
+against an unchanged candidate on base `a34ae932`. Concurrent continuation
+recovery changes were subsequently preserved in the final integration. That
+full run passed 493 tests but reported a file-level failure in the unchanged
+checkpoint Lab module; a focused DSR rerun then passed all 82 checkpoint Lab
+tests. The complete diagnostic rerun was interrupted by execution-host loss
+before a final receipt, so a full pass on the final integrated tree is not
+claimed. Native and packaged-browser execution also remain unqualified.
+
+Plan operations do not launch, resume or replace scientific work, and preserve
+the controller's retained original admission request. An authored override plan
+depends on the host's defaults and founder policy; it is not a captured world
+checkpoint or a cross-build replay guarantee. Native and real-package browser
+acceptance remain separate.
+
+[Implementation contributed — Codex, 2026-11-28; `bd-2z0.12.2`, `bd-2z0.12.3`;
+native and packaged-browser qualification open]
+Whole-experiment result comparison now verifies each selected completed run once,
+compares up to seven challengers and eight endpoints against one baseline, and
+applies one correction family across the complete arm-by-metric matrix. REST
+`compare-family`, MCP `experiment_compare_family` and the browser share exact seed
+cohorts, saved-plan identity and observed status generation. The browser presents
+the complete matrix and exports the retained report with its provenance. It
+validates the joint BH correction without recomputing inference from raw runs.
+Single-seed results remain descriptive, and a missing or unverifiable endpoint
+refuses the requested family rather than substituting zero. Existing pair
+comparison consumers retain their API.
+
+Official DSR quality passed all 523 browser module tests (including thirteen new
+family regressions), JavaScript syntax checks and pinned-nightly formatting for
+the four changed Rust files. Frozen-source fingerprints were unchanged and the
+working source matched the tested candidates. Workspace check, strict Clippy and
+both filtered native test runs stopped before compilation because the pinned
+`rust-xcb` revision was absent from the offline Cargo cache. Native execution and
+packaged WASM/browser acceptance remain unverified; neither parent bead is closed.
+
 - status/health/read snapshots;
 - command receipts;
 - scenario/experiment tools;
@@ -8150,6 +9998,133 @@ parity fixtures and pinned tooling; no Vite integration or fresh browser pass is
 - schema/version discovery.
 
 #### 5.3 browser live renderer
+
+**[Currently In Progress — Codex, 2026-12-10; `bd-2z0.12.3.3.4`; qualification open]**
+Portable native recordings now have a shared Rust decoder and reconstruction
+kernel in `scriptbots-runtime`, used by the native service and the browser WASM
+interface. Every seek verifies the entire captured endpoint before projecting
+the requested tick; original saved cuts, ordered configuration edits and
+scientific inputs retain their existing semantics. Browser review runs in a
+disposable worker with cancellation and preserves the live owner. The public
+Lab offers local file reconstruction without a native connection, plus an
+explicit connected-host option for unsupported browser registries. Original
+bytes, exact source IDs, endpoint evidence and pending-input target states stay
+distinct in the displayed provenance. Native, WASM and browser-module regression cases
+are authored, but DSR execution is blocked by the missing `yq` dependency and a
+usable Rust toolchain is unavailable here. Compilation, packaged-browser
+execution and the bead's original acceptance evidence remain open.
+
+**[Implementation contributed — Codex, 2026-12-08; `bd-2z0.12.3.3`; qualification open]**
+The public World view follows the selected native owner's live canvas stream,
+preserving native command, intervention and step-batch recovery on the existing
+control connection. It uses the shared binary decoder and source tracker, a
+bounded latest publication, revision-cached terrain and separate presentation
+acknowledgements. Entering World retains the batch panel's pause-on-hide policy;
+returning to Lab does not automatically resume the original batch. Live viewing,
+historical review and the local browser owner remain distinct. Native organism
+inspection is exposed separately in Lab through the control connection's source
+and its own selection. Native and packaged-browser acceptance remain open until
+their execution evidence exists.
+
+**[Implementation contributed — Codex, 2026-12-08; `bd-2z0.12.3.3`; qualification open]**
+Selecting an organism in the live native World connects the public senses,
+actions, brain activity and genome panels to the canonical native inspection
+services. Read eligibility is independent of local mutation controls. Shared
+inspection controllers enforce bounded reads, source validation and genome-page
+continuity; source or selection changes cancel obsolete work. Each view labels
+the observed sample separately from the displayed frame, and native family
+identity comes from the owner rather than the local browser world. Historical
+reviews cannot read current-owner details as if they described the saved state.
+Native and packaged-browser execution remain separate qualification gates.
+
+**[Currently In Progress — Codex, 2026-12-07; `bd-2z0.12.3.3`]**
+The public native Lab exposes the existing recorded-run investigation service:
+explicit run/island discovery, bounded population history, exact-tick navigation,
+and narrative search/context. The shared controller fences reads when the
+observed host or visible panel changes. Saved native cuts and exact-target
+reconstruction also feed an independent read-only World view through the shared
+checkpoint clients and their captured-interval verification. Source provenance,
+target-versus-verification-endpoint semantics and compact rendering limitations
+remain visible; local owner state stays independent. Browser module integration
+evidence does not close packaged/native acceptance. Portable offline recorded-input
+replay remains with `bd-2z0.12.3.3.4`.
+
+**[Currently In Progress — `bd-2z0.12.3.3`, Codex, 2026-12-07]**
+Connect the public Lab to the existing native checkpoint and study services.
+The scoped workflow uses an explicitly selected host and its negotiated session
+to browse retained sources and studies, inspect verified reports and complete
+recorded trajectories, and download bounded, checksum-verified artifacts.
+Checkpoint capture and independent study creation follow through the same
+canonical controller, including its retained request identities and explicit
+retry semantics. Local browser simulation and portable comparisons keep their
+own owners. Native execution, packaged-browser acceptance, and the original
+broader web-parity criteria remain open until their evidence is observed.
+The same connection also exposes the existing matched-seed experiment
+service: ordered arm authoring, portable plans, retained batch recovery,
+verified run bundles, and server-computed paired and whole-experiment reports.
+
+**[Currently In Progress — `bd-2z0.12.3.3`, Codex, 2026-12-07]**
+The public Lab exposes the connected native owner's playback controls and
+recoverable step batches through the existing owner-health gate, command
+receipts, original lookup keys, and bounded batch controller. Requested actions
+remain separate from observed application and journal outcomes. Uncertain
+commands and batch reservations retain their original identities across
+reconnects; continuing a batch is explicit. The local browser world remains
+independent. Native execution and packaged-browser acceptance remain open.
+The same native controls expose whole-world ecological interventions and
+bounded effect history. Their guarded requests use a verified paused canvas
+publication's exact session, epoch and control revision; telemetry summaries
+alone cannot supply that source. Queue application, journal outcomes and later
+global ecological effects remain separate observations. Uncertain originals
+stay in memory across same-owner reconnects and are never rebound to a new
+owner; reload persistence is not claimed for this intervention workflow.
+Regional staging also exposes the existing native toroidal disc and rectangle
+contracts, with world-bound scalar validation, numeric or canvas placement,
+wrapped illustrative previews, and exact original-region recovery. Drafts stay
+separate from queued originals; changing an owner or evolution context cannot
+silently carry a spatial target into another source. Observed effect history,
+rather than sampled preview geometry, remains the authority for affected counts.
+
+**[Currently In Progress — `bd-2z0.12.3.3`, Codex, 2026-12-08]**
+The public native Lab exposes the existing selected-creature inspection services:
+physiology, lineage, named senses and outputs, bounded brain activity and output
+explanations, and paged inherited genes with typed parent differences. Selection
+uses the live canvas's exact owner session and evolution epoch; saved observations
+and historical review remain independent. Reads retain their source boundaries,
+cancel when hidden or disconnected, and preserve explicit unavailable/clipped
+states. This browser integration does not close native or packaged-browser
+acceptance, or the separate native pause-rule projection and control work.
+
+**[Implementation contributed — Codex, 2026-12-08; `bd-2z0.12.3.3`, `bd-ywtv`; qualification open]**
+The public workbench now exposes the canonical full-owner browser continuation
+slot, with explicit save, saved-cut discovery and paused restore. Worker capture
+binds checkpoint bytes to the exact owner observation; restoration checks stored
+identity before replacing the active world. Pending reads and writes are fenced
+against changed sources, with explicit reporting when a committed write or
+already-requested restore may have completed before cancellation. DSR passed
+108 public-web tests, 614 shared browser tests and all 13 production-module
+bundles. UBS scanned the six changed JavaScript/test files but remained partial:
+its taint analyzer could not prove native array/iterator shapes in the workbench
+component. All nine critical equality findings concern public metadata, local
+write identities or a test option; they are not secret authentication checks.
+This bounded IndexedDB checkpoint feature does not complete the separate durable
+SQLite/journal path; native and packaged-browser acceptance remain open.
+
+**[Implementation contributed — Codex, 2026-12-08; `bd-2z0.12.3.3`, `bd-ywtv`; qualification open]**
+The public workbench now connects opt-in recovery to the canonical controller
+and its separate compare-and-swap slot. Atomic worker capture supports running
+owners without a playback command, keeps one pending operation across capture
+and commit, skips unchanged observations, and fences cancelled or overdue
+replies. A visible local owner remains protected across World, Lab and
+Observatory; historical review and hidden tabs suspend capture. Explicit
+ownership takeover can replace a foreign slot with the same unchanged local
+cut, while ordinary retries retain their original comparison. Restore uses
+the observed bytes, starts paused and turns recovery off. DSR passed 123 public
+tests, 622 shared tests, syntax checks and all 13 production-module bundles.
+UBS retains its partial XSS taint qualification for native array/iterator shapes;
+all nine critical comparisons remain public metadata, local write identities or
+a test option, with complete occurrence evidence retained. This does not close
+native, packaged-browser or durable SQLite/journal acceptance.
 
 **[Implementation contributed — Codex, 2026-11-10; qualification open]**
 Browser sharing and local narrative consumers now have functional implementations

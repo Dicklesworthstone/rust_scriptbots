@@ -32,6 +32,7 @@ pub mod experiment_runner;
 pub mod host_thread;
 pub mod lab_assistant;
 pub mod montage;
+pub mod persisted_replay;
 pub mod render_audio;
 pub mod tournament;
 
@@ -1821,6 +1822,8 @@ pub enum CharacterizationTraceErrorV2 {
     #[error(transparent)]
     Characterization(#[from] CharacterizationError),
     #[error(transparent)]
+    Intervention(#[from] ScenarioRunError),
+    #[error(transparent)]
     Step(#[from] scriptbots_core::WorldStepError),
     #[error("failed to encode characterization artifact: {0}")]
     Serialization(#[from] serde_json::Error),
@@ -1915,7 +1918,15 @@ impl CharacterizationTraceV2 {
             digest: initial,
             tick_events: None,
         });
+        let mut current_config = manifest.normalized_config.clone();
         for _ in 0..ticks {
+            let boundary = world.tick().0;
+            apply_scenario_interventions(
+                world,
+                &mut current_config,
+                &manifest.scenario.interventions,
+                boundary,
+            )?;
             let events = step(world)?;
             let digest = world.characterization_digest_v0()?;
             points.push(TracePointV0 {
@@ -3297,6 +3308,77 @@ mod characterization_tests {
     }
 
     #[test]
+    fn characterization_executes_the_recorded_schedule_at_each_boundary() {
+        let mut scenario = ScenarioIdentityV0::caller_seeded("scheduled-trace");
+        let patch = |tick, drain: f32| ScenarioInterventionV1 {
+            tick,
+            set: serde_json::json!({ "metabolism_drain": drain }),
+        };
+        scenario.interventions = vec![
+            patch(1, 0.03),
+            patch(0, 0.01),
+            patch(1, 0.02),
+            patch(2, 0.04),
+        ];
+
+        let mut world = test_world(Some(42));
+        let mut reference = test_world(Some(42));
+        let initial = reference.characterization_digest_v0().unwrap();
+        let trace = CharacterizationTraceV2::capture_with_scenario(
+            test_run_identity(42),
+            scenario.clone(),
+            &mut world,
+            2,
+        )
+        .unwrap();
+        assert_eq!(trace.manifest.scenario, scenario);
+        assert_eq!(trace.points[0].digest, initial);
+        for (index, drains) in [&[0.01][..], &[0.03, 0.02][..]].into_iter().enumerate() {
+            for &drain in drains {
+                let mut config = reference.config().clone();
+                config.metabolism_drain = drain;
+                reference.apply_config_update(config).unwrap();
+            }
+            let events = reference.step().unwrap();
+            assert_eq!(trace.points[index + 1].tick_events, Some(events));
+            assert_eq!(
+                trace.points[index + 1].digest,
+                reference.characterization_digest_v0().unwrap()
+            );
+        }
+        // A patch at the last sampled boundary belongs to the next transition.
+        assert_eq!(
+            world.config().metabolism_drain.to_bits(),
+            0.02_f32.to_bits()
+        );
+    }
+
+    #[test]
+    fn invalid_characterization_intervention_stops_before_its_science_step() {
+        let mut scenario = ScenarioIdentityV0::caller_seeded("invalid-scheduled-trace");
+        scenario.interventions.push(ScenarioInterventionV1 {
+            tick: 1,
+            set: serde_json::json!({ "food_cell_size": 0 }),
+        });
+        let mut world = test_world(Some(42));
+        let error = CharacterizationTraceV2::capture_with_scenario(
+            test_run_identity(42),
+            scenario,
+            &mut world,
+            2,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            CharacterizationTraceErrorV2::Intervention(ScenarioRunError::Intervention {
+                tick: 1,
+                ..
+            })
+        ));
+        assert_eq!(world.tick().0, 1);
+    }
+
+    #[test]
     fn traces_are_bounded_include_tick_zero_and_diverge_by_seed() {
         let trace_for = |seed: u64| {
             let mut world = test_world(Some(seed));
@@ -4114,12 +4196,124 @@ pub mod renderer {
     pub fn lab_workflow_submit(
         control: crate::control::ControlHandle,
     ) -> scriptbots_runtime::lab_workflows::LabWorkflowSubmit {
+        let export_directory = control
+            .lab_export_directory()
+            .map(str::to_owned)
+            .map_err(|error| error.to_string());
+        lab_workflow_submit_with_export_directory(control, export_directory)
+    }
+
+    pub(crate) fn configured_lab_export_directory() -> Result<String, String> {
+        std::env::current_dir()
+            .map_err(|error| format!("Cannot resolve the native export directory: {error}"))
+            .and_then(|directory| {
+                resolve_lab_export_directory(
+                    &directory,
+                    std::env::var_os("SCRIPTBOTS_EXPORT_DIR").as_deref(),
+                )
+            })
+    }
+
+    fn resolve_lab_export_directory(
+        current_directory: &std::path::Path,
+        configured: Option<&std::ffi::OsStr>,
+    ) -> Result<String, String> {
+        use std::path::{Component, Path, PathBuf};
+
+        let configured = configured.map_or_else(|| Path::new("exports"), Path::new);
+        if configured.as_os_str().is_empty() || !current_directory.is_absolute() {
+            return Err("The native export directory must resolve to an absolute path.".into());
+        }
+        let requested = current_directory.join(configured);
+        let mut directory = PathBuf::new();
+        for component in requested.components() {
+            match component {
+                Component::ParentDir => {
+                    return Err(
+                        "The native export directory cannot contain parent traversal.".into(),
+                    );
+                }
+                Component::CurDir => {}
+                component => directory.push(component.as_os_str()),
+            }
+        }
+        let directory = directory
+            .to_str()
+            .ok_or_else(|| "The native export directory must be valid UTF-8.".to_owned())?;
+        if directory.len() > 4096 || directory.chars().any(char::is_control) {
+            return Err(
+                "The native export directory is too long or contains control characters.".into(),
+            );
+        }
+        Ok(directory.to_owned())
+    }
+
+    pub(crate) fn project_lab_artifact(
+        artifact: crate::control::ArtifactMetadataDto,
+    ) -> scriptbots_runtime::lab_workflows::LabArtifact {
+        scriptbots_runtime::lab_workflows::LabArtifact {
+            artifact_id: artifact.artifact_id,
+            filename: artifact.filename,
+            content_type: artifact.content_type,
+            byte_size: artifact.byte_size,
+            checksum_blake3: artifact.checksum_blake3,
+            checksum_sha256: artifact.checksum_sha256,
+            created_at_utc: artifact.created_at_utc,
+            relative_path: artifact.relative_path,
+        }
+    }
+
+    // Resolve configuration once per provider. A later environment or working
+    // directory change cannot redirect an export after the UI displays its path.
+    pub(super) fn lab_workflow_submit_with_export_directory(
+        control: crate::control::ControlHandle,
+        export_directory: Result<String, String>,
+    ) -> scriptbots_runtime::lab_workflows::LabWorkflowSubmit {
         use scriptbots_runtime::lab_workflows::{
-            LAB_PAGE_SIZE, LabCheckpoint, LabCheckpointPage, LabComparison, LabExperimentPage,
-            LabWorkflowRequest, LabWorkflowResponse,
+            LAB_PAGE_SIZE, LabArtifactPage, LabCheckpoint, LabCheckpointPage,
+            LabExperimentPage, LabReplayCapabilities, LabWorkflowRequest, LabWorkflowResponse,
         };
         Arc::new(move |request| {
             let result = match request {
+                LabWorkflowRequest::ListArtifacts { cursor } => export_directory
+                    .as_ref()
+                    .map_err(|reason| crate::control::ControlError::BadRequest(reason.clone()))
+                    .and_then(|directory| {
+                        control
+                            .list_artifacts(Some(LAB_PAGE_SIZE), cursor.as_deref())
+                            .map(|page| {
+                                LabWorkflowResponse::Artifacts(LabArtifactPage {
+                                    items: page
+                                        .items
+                                        .into_iter()
+                                        .map(project_lab_artifact)
+                                        .collect(),
+                                    total: page.total,
+                                    offset: page.offset,
+                                    next_cursor: page.next_cursor,
+                                    export_directory: directory.clone(),
+                                })
+                            })
+                    }),
+                LabWorkflowRequest::ExportArtifact {
+                    request_id,
+                    session_id,
+                    artifact,
+                    export_directory: requested_directory,
+                } => export_directory
+                    .as_ref()
+                    .map_err(|reason| crate::control::ControlError::BadRequest(reason.clone()))
+                    .and_then(|directory| {
+                        if requested_directory != *directory {
+                            return Err(crate::control::ControlError::Conflict(
+                                "Native artifact export destination changed after catalog display."
+                                    .into(),
+                            ));
+                        }
+                        control
+                            .export_lab_artifact(&request_id, session_id, &artifact, directory)
+                            .map(LabWorkflowResponse::ArtifactExported)
+                    }),
                 LabWorkflowRequest::BranchCapabilities => {
                     native_lab_branch_capabilities().map(LabWorkflowResponse::BranchCapabilities)
                 }
@@ -4130,27 +4324,27 @@ pub mod renderer {
                 } => create_lab_checkpoint_branch(&control, request_id, session_id, draft),
                 LabWorkflowRequest::ListCheckpointBranches { cursor } => control
                     .list_checkpoint_branches(Some(LAB_PAGE_SIZE), cursor.as_deref())
-                    .map(|page| {
-                        LabWorkflowResponse::CheckpointBranches(
+                    .and_then(|page| {
+                        Ok(LabWorkflowResponse::CheckpointBranches(
                             scriptbots_runtime::lab_workflows::LabCheckpointBranchPage {
                                 items: page
                                     .items
                                     .into_iter()
-                                    .map(project_lab_checkpoint_branch)
-                                    .collect(),
+                                    .map(|branch| project_lab_checkpoint_branch(&control, branch))
+                                    .collect::<Result<Vec<_>, _>>()?,
                                 total: page.total,
                                 offset: page.offset,
                                 next_cursor: page.next_cursor,
                             },
-                        )
+                        ))
                     }),
                 LabWorkflowRequest::GetCheckpointBranch { branch_id } => control
                     .get_checkpoint_branch(&branch_id)
-                    .map(project_lab_checkpoint_branch)
+                    .and_then(|branch| project_lab_checkpoint_branch(&control, branch))
                     .map(LabWorkflowResponse::CheckpointBranch),
                 LabWorkflowRequest::CancelCheckpointBranch { branch_id } => control
                     .cancel_checkpoint_branch(&branch_id)
-                    .map(project_lab_checkpoint_branch)
+                    .and_then(|branch| project_lab_checkpoint_branch(&control, branch))
                     .map(LabWorkflowResponse::CheckpointBranch),
                 LabWorkflowRequest::GetCheckpointBranchReport { branch_id } => {
                     read_lab_checkpoint_branch_report(&control, &branch_id)
@@ -4221,32 +4415,29 @@ pub mod renderer {
                         &challenger_variant,
                         metric.key(),
                     )
-                    .and_then(|comparison| {
-                        if comparison.metric != metric.key() {
-                            return Err(crate::control::ControlError::Conflict(
-                                "comparison service returned a different scientific endpoint"
-                                    .into(),
-                            ));
-                        }
-                        Ok(LabWorkflowResponse::Comparison(LabComparison {
-                            experiment_id: comparison.experiment_id,
-                            baseline_variant: comparison.baseline_variant,
-                            challenger_variant: comparison.challenger_variant,
-                            metric,
-                            endpoint_tick: comparison.endpoint_tick,
-                            matched_seeds: comparison.matched_seeds,
-                            mean_difference: comparison.mean_difference,
-                            ci_95: comparison.ci_95,
-                            standardized_effect: comparison.standardized_effect,
-                            p_value: comparison.p_value,
-                            adjusted_p_value: comparison.adjusted_p_value,
-                            descriptive_only: comparison.descriptive_only,
-                            underpowered_reason: comparison.underpowered_reason,
-                            undefined_effect_reason: comparison.undefined_effect_reason,
-                            plan_digest: comparison.plan_digest,
-                            status_generation: comparison.status_generation,
-                        }))
-                    }),
+                    .and_then(|comparison| project_lab_comparison(comparison, metric))
+                    .map(LabWorkflowResponse::Comparison),
+                LabWorkflowRequest::CompareFamily {
+                    experiment_id,
+                    baseline_variant,
+                    challenger_variants,
+                    metrics,
+                } => {
+                    let challengers = challenger_variants
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>();
+                    let metric_keys = metrics.iter().map(|metric| metric.key()).collect::<Vec<_>>();
+                    control
+                        .compare_experiment_family(
+                            &experiment_id,
+                            &baseline_variant,
+                            &challengers,
+                            &metric_keys,
+                        )
+                        .and_then(project_lab_comparison_family)
+                        .map(LabWorkflowResponse::ComparisonFamily)
+                }
                 LabWorkflowRequest::ListCheckpoints { cursor } => control
                     .list_checkpoints(Some(LAB_PAGE_SIZE), cursor.as_deref())
                     .map(|page| {
@@ -4280,6 +4471,18 @@ pub mod renderer {
                         snapshot,
                     }),
                 LabWorkflowRequest::ReviewEvent { event } => review_lab_event(&control, event),
+                LabWorkflowRequest::ReplayCapabilities => control.read_snapshot().map(|source| {
+                    LabWorkflowResponse::ReplayCapabilities(LabReplayCapabilities {
+                        session_id: source.session_id,
+                        observed_tick: source.world.tick,
+                        max_verification_ticks: crate::control::MAX_EVENT_REVIEW_TICKS,
+                    })
+                }),
+                LabWorkflowRequest::ReviewReplay {
+                    session_id,
+                    checkpoint,
+                    target_tick,
+                } => review_lab_replay(&control, session_id, checkpoint, target_tick),
             };
             result.map_err(|error| error.to_string())
         })
@@ -4301,6 +4504,72 @@ pub mod renderer {
             .retry_failed_experiment(experiment_id, expected_generation)
             .and_then(project_lab_experiment)
             .map(scriptbots_runtime::lab_workflows::LabWorkflowResponse::Experiment)
+    }
+
+    pub(crate) fn project_lab_checkpoint(
+        checkpoint: crate::control::CheckpointMetadataDto,
+    ) -> scriptbots_runtime::lab_workflows::LabCheckpoint {
+        scriptbots_runtime::lab_workflows::LabCheckpoint {
+            checkpoint_id: checkpoint.checkpoint_id,
+            tick: checkpoint.tick,
+            agent_count: checkpoint.agent_count,
+            byte_size: checkpoint.byte_size,
+            world_digest: checkpoint.world_digest_v1,
+        }
+    }
+
+    fn review_lab_replay(
+        control: &crate::control::ControlHandle,
+        session_id: scriptbots_runtime::HostSessionId,
+        checkpoint: scriptbots_runtime::lab_workflows::LabCheckpoint,
+        target_tick: u64,
+    ) -> Result<scriptbots_runtime::lab_workflows::LabWorkflowResponse, crate::control::ControlError>
+    {
+        use scriptbots_runtime::lab_workflows::{
+            LabReplayReview, LabReplaySummary, LabReplayVerification, LabWorkflowResponse,
+        };
+
+        // The selected saved cut is part of the request. A newer checkpoint
+        // cannot silently replace the source while this worker is running.
+        let review = control.replay_canvas_from_checkpoint(session_id, &checkpoint, target_tick)?;
+        let current = control.read_snapshot()?;
+        let retained = project_lab_checkpoint(control.get_checkpoint(&checkpoint.checkpoint_id)?);
+        let verification_matches = match &review.verification {
+            LabReplayVerification::SavedCut => target_tick == checkpoint.tick,
+            LabReplayVerification::CapturedInterval {
+                verified_through_tick,
+                ..
+            } => {
+                target_tick > checkpoint.tick
+                    && *verified_through_tick >= target_tick
+                    && *verified_through_tick <= current.world.tick
+                    && verified_through_tick
+                        .checked_sub(checkpoint.tick)
+                        .is_some_and(|span| span <= crate::control::MAX_EVENT_REVIEW_TICKS)
+            }
+        };
+        if current.session_id != session_id
+            || retained != checkpoint
+            || review.checkpoint_id != checkpoint.checkpoint_id
+            || review.base_tick != checkpoint.tick
+            || review.snapshot.session_id != session_id
+            || review.snapshot.world.tick != target_tick
+            || !verification_matches
+        {
+            return Err(crate::control::ControlError::Conflict(
+                "replay review changed its source, selected checkpoint, target or verification boundary"
+                    .into(),
+            ));
+        }
+        Ok(LabWorkflowResponse::ReplayFrame(LabReplayReview {
+            summary: LabReplaySummary {
+                session_id,
+                checkpoint,
+                target_tick,
+                verification: review.verification,
+            },
+            snapshot: review.snapshot,
+        }))
     }
 
     fn retained_lab_event(
@@ -4372,21 +4641,25 @@ pub mod renderer {
     }
 
     fn project_lab_checkpoint_branch(
+        control: &crate::control::ControlHandle,
         branch: crate::control::CheckpointBranchStatusDto,
-    ) -> scriptbots_runtime::lab_workflows::LabCheckpointBranch {
-        scriptbots_runtime::lab_workflows::LabCheckpointBranch {
+    ) -> Result<scriptbots_runtime::lab_workflows::LabCheckpointBranch, crate::control::ControlError>
+    {
+        let intervention_tick = control.checkpoint_branch_intervention_tick(&branch.branch_id)?;
+        Ok(scriptbots_runtime::lab_workflows::LabCheckpointBranch {
             branch_id: branch.branch_id,
             checkpoint_id: branch.checkpoint_id,
             branch_name: branch.branch_name,
             status: branch.status,
             source_tick: branch.source_tick,
             target_tick: branch.target_tick,
+            intervention_tick,
             world_digest: branch.world_digest_v1,
             artifact_id: branch.artifact_id,
             error_reason: branch
                 .error_reason
                 .map(|reason| reason.chars().take(512).collect()),
-        }
+        })
     }
 
     fn create_lab_checkpoint_branch(
@@ -4420,9 +4693,12 @@ pub mod renderer {
             LabBranchTreatment::Unchanged => None,
             LabBranchTreatment::Drought => Some(StudyIntervention::Drought {
                 region: None,
-                duration_ticks: u32::try_from(draft.ticks).map_err(|_| {
-                    ControlError::BadRequest("drought duration exceeds the core tick range".into())
-                })?,
+                duration_ticks: u32::try_from(draft.ticks - draft.intervention_delay_ticks)
+                    .map_err(|_| {
+                        ControlError::BadRequest(
+                            "drought duration exceeds the core tick range".into(),
+                        )
+                    })?,
                 growth_scale: 0.0,
             }),
             LabBranchTreatment::FoodBloom => Some(StudyIntervention::ResourceShock {
@@ -4468,6 +4744,7 @@ pub mod renderer {
             branch_name: draft.treatment.key().into(),
             ticks: draft.ticks,
             intervention,
+            intervention_delay_ticks: draft.intervention_delay_ticks,
             idempotency_key,
         })?;
         if control.read_snapshot()?.session_id != session_id
@@ -4477,6 +4754,8 @@ pub mod renderer {
             || branch.source_tick != draft.checkpoint.tick
             || branch.world_digest_v1 != draft.checkpoint.world_digest
             || draft.checkpoint.tick.checked_add(draft.ticks) != Some(branch.target_tick)
+            || control.checkpoint_branch_intervention_tick(&branch.branch_id)?
+                != draft.intervention_tick()
         {
             return Err(ControlError::Conflict(
                 "admitted checkpoint study does not match its source session and frozen request"
@@ -4486,7 +4765,7 @@ pub mod renderer {
         Ok(LabWorkflowResponse::CheckpointBranchCreated {
             request_id,
             session_id,
-            branch: project_lab_checkpoint_branch(branch),
+            branch: project_lab_checkpoint_branch(control, branch)?,
         })
     }
 
@@ -4500,6 +4779,7 @@ pub mod renderer {
     fn project_lab_branch_outcome(
         outcome: crate::branch_study::BranchOutcomeReport,
         status: &crate::control::CheckpointBranchStatusDto,
+        intervention_tick: Option<u64>,
         is_control: bool,
     ) -> Result<scriptbots_runtime::lab_workflows::LabBranchOutcome, crate::control::ControlError>
     {
@@ -4507,8 +4787,10 @@ pub mod renderer {
         use scriptbots_runtime::lab_workflows::{LabBranchDivergence, LabBranchOutcome};
 
         let sample = outcome.terminal_sample;
-        let expected_command = (!is_control).then_some(status.source_tick);
+        let expected_command = if is_control { None } else { intervention_tick };
+        let baseline_tick = expected_command.unwrap_or(status.source_tick);
         if sample.tick != status.target_tick
+            || (!is_control && expected_command.is_none())
             || outcome.command_applied_tick != expected_command
             || !outcome.bundle_verified
             || outcome.final_digest != sample.digest_overall
@@ -4518,7 +4800,7 @@ pub mod renderer {
             || !sample.average_health.is_finite()
             || outcome.extinction.final_population != sample.population
             || outcome.recovery.final_population != sample.population
-            || outcome.recovery.baseline_tick != status.source_tick
+            || outcome.recovery.baseline_tick != baseline_tick
             || outcome.extinction.min_population > sample.population
             || !outcome.recovery.recovery_ratio.is_finite()
             || outcome.recovery.recovery_ratio < 0.0
@@ -4526,7 +4808,7 @@ pub mod renderer {
             || outcome
                 .extinction
                 .extinction_tick
-                .is_some_and(|tick| tick < status.source_tick || tick > status.target_tick)
+                .is_some_and(|tick| tick < baseline_tick || tick > status.target_tick)
             || (is_control && outcome.first_divergence.is_some())
         {
             return Err(ControlError::Conflict(
@@ -4538,7 +4820,7 @@ pub mod renderer {
             .first_divergence
             .map(|divergence| {
                 if divergence.branch_id != outcome.branch_id
-                    || divergence.tick < status.source_tick
+                    || divergence.tick <= baseline_tick
                     || divergence.tick > status.target_tick
                     || Some(divergence.command_applied_tick) != expected_command
                     || divergence.stage.is_empty()
@@ -4575,6 +4857,7 @@ pub mod renderer {
             command_applied_tick: outcome.command_applied_tick,
             minimum_population: outcome.extinction.min_population,
             extinction_tick: outcome.extinction.extinction_tick,
+            baseline_tick,
             baseline_population: outcome.recovery.pre_intervention_population,
             recovery_ratio: (outcome.recovery.pre_intervention_population > 0)
                 .then_some(outcome.recovery.recovery_ratio),
@@ -4584,6 +4867,7 @@ pub mod renderer {
 
     fn project_lab_branch_report(
         status: &crate::control::CheckpointBranchStatusDto,
+        intervention_tick: Option<u64>,
         metadata: crate::control::ArtifactMetadataDto,
         report: crate::branch_study::BranchStudyReport,
     ) -> Result<scriptbots_runtime::lab_workflows::LabBranchReport, crate::control::ControlError>
@@ -4613,7 +4897,9 @@ pub mod renderer {
             )
             || !report.pre_intervention_digest_verified_for_all_branches
             || report.control_branch_id != "control"
-            || !(1..=2).contains(&report.branch_reports.len())
+            || report.branch_reports.len() != 1 + usize::from(intervention_tick.is_some())
+            || intervention_tick
+                .is_some_and(|tick| tick < status.source_tick || tick >= status.target_tick)
         {
             return Err(ControlError::Conflict(
                 "checkpoint study report does not match its verified artifact and saved-source receipt"
@@ -4643,9 +4929,19 @@ pub mod renderer {
         let mut treatment = None;
         for outcome in report.branch_reports {
             if outcome.branch_id == "control" && control.is_none() {
-                control = Some(project_lab_branch_outcome(outcome, status, true)?);
+                control = Some(project_lab_branch_outcome(
+                    outcome,
+                    status,
+                    intervention_tick,
+                    true,
+                )?);
             } else if outcome.branch_id == "treatment" && treatment.is_none() {
-                treatment = Some(project_lab_branch_outcome(outcome, status, false)?);
+                treatment = Some(project_lab_branch_outcome(
+                    outcome,
+                    status,
+                    intervention_tick,
+                    false,
+                )?);
             } else {
                 return Err(ControlError::Conflict(
                     "checkpoint study report contains duplicate or unrequested branches".into(),
@@ -4655,9 +4951,11 @@ pub mod renderer {
         let control = control.ok_or_else(|| {
             ControlError::Conflict("checkpoint study report has no unchanged control".into())
         })?;
-        if treatment.as_ref().is_some_and(|outcome| {
-            outcome.final_digest != control.final_digest && outcome.first_divergence.is_none()
-        }) {
+        if treatment.is_some() != intervention_tick.is_some()
+            || treatment.as_ref().is_some_and(|outcome| {
+                outcome.final_digest != control.final_digest && outcome.first_divergence.is_none()
+            })
+        {
             return Err(ControlError::Conflict(
                 "checkpoint study has differing terminal digests without divergence evidence"
                     .into(),
@@ -4689,6 +4987,7 @@ pub mod renderer {
         use scriptbots_runtime::lab_workflows::LAB_MAX_BRANCH_REPORT_BYTES;
 
         let status = control.get_checkpoint_branch(branch_id)?;
+        let intervention_tick = control.checkpoint_branch_intervention_tick(branch_id)?;
         let artifact_id = status
             .artifact_id
             .as_deref()
@@ -4715,7 +5014,8 @@ pub mod renderer {
         }
         let report = serde_json::from_slice(&bytes)
             .map_err(|error| ControlError::Serialization(error.to_string()))?;
-        let projected = project_lab_branch_report(&status, verified_metadata, report)?;
+        let projected =
+            project_lab_branch_report(&status, intervention_tick, verified_metadata, report)?;
         if control.get_checkpoint_branch(branch_id)? != status {
             return Err(ControlError::Conflict(
                 "study receipt changed while its report was being read".into(),
@@ -4989,6 +5289,96 @@ pub mod renderer {
         })
     }
 
+    fn project_lab_comparison(
+        comparison: crate::control::ExperimentComparisonDto,
+        metric: scriptbots_runtime::lab_workflows::LabMetric,
+    ) -> Result<scriptbots_runtime::lab_workflows::LabComparison, crate::control::ControlError> {
+        use scriptbots_runtime::lab_workflows::LabComparison;
+
+        if comparison.metric != metric.key() {
+            return Err(crate::control::ControlError::Conflict(
+                "comparison service returned a different scientific endpoint".into(),
+            ));
+        }
+        Ok(LabComparison {
+            experiment_id: comparison.experiment_id,
+            baseline_variant: comparison.baseline_variant,
+            challenger_variant: comparison.challenger_variant,
+            metric,
+            endpoint_tick: comparison.endpoint_tick,
+            matched_seeds: comparison.matched_seeds,
+            mean_difference: comparison.mean_difference,
+            ci_95: comparison.ci_95,
+            standardized_effect: comparison.standardized_effect,
+            p_value: comparison.p_value,
+            adjusted_p_value: comparison.adjusted_p_value,
+            descriptive_only: comparison.descriptive_only,
+            underpowered_reason: comparison.underpowered_reason,
+            undefined_effect_reason: comparison.undefined_effect_reason,
+            plan_digest: comparison.plan_digest,
+            status_generation: comparison.status_generation,
+        })
+    }
+
+    fn project_lab_comparison_family(
+        family: crate::control::ExperimentComparisonFamilyDto,
+    ) -> Result<scriptbots_runtime::lab_workflows::LabComparisonFamily, crate::control::ControlError> {
+        use scriptbots_runtime::lab_workflows::{
+            LabComparisonFamily, LabComparisonInference, LabMetric,
+        };
+
+        let metric_for_key = |key: &str| {
+            LabMetric::ALL
+                .into_iter()
+                .find(|metric| metric.key() == key)
+                .ok_or_else(|| {
+                    crate::control::ControlError::Conflict(
+                        "comparison family contains an unsupported scientific endpoint".into(),
+                    )
+                })
+        };
+        let metrics = family
+            .metrics
+            .iter()
+            .map(|key| metric_for_key(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let comparisons = family
+            .comparisons
+            .into_iter()
+            .map(|comparison| {
+                let metric = metric_for_key(&comparison.metric)?;
+                project_lab_comparison(comparison, metric)
+            })
+            .collect::<Result<Vec<_>, crate::control::ControlError>>()?;
+        Ok(LabComparisonFamily {
+            schema_version: family.schema_version,
+            experiment_id: family.experiment_id,
+            baseline_variant: family.baseline_variant,
+            challenger_variants: family.challenger_variants,
+            metrics,
+            endpoint_tick: family.endpoint_tick,
+            matched_seeds: family.matched_seeds,
+            plan_digest: family.plan_digest,
+            status_generation: family.status_generation,
+            correction: family.params.correction.as_str().into(),
+            alpha: family.params.alpha,
+            alternative: family.params.alternative.as_str().into(),
+            bootstrap_iterations: family.params.bootstrap_iterations,
+            permutation_iterations: family.params.permutation_iterations,
+            resampling_seed: family.params.resampling_seed,
+            recommended_pairs: family.params.recommended_pairs,
+            inference: family.inference.map(|inference| LabComparisonInference {
+                p_value_procedure: inference.p_value_procedure.as_str().into(),
+                sign_assignments_evaluated: inference.sign_assignments_evaluated,
+                confidence_interval_procedure: inference
+                    .confidence_interval_procedure
+                    .as_str()
+                    .into(),
+            }),
+            comparisons,
+        })
+    }
+
     fn project_lab_experiment(
         batch: crate::control::ExperimentBatchStatusDto,
     ) -> Result<scriptbots_runtime::lab_workflows::LabExperiment, crate::control::ControlError>
@@ -5088,6 +5478,497 @@ pub mod renderer {
             None
         }
 
+        fn native_lab_replay_fixture() -> (
+            TestHost,
+            crate::control::ControlHandle,
+            scriptbots_runtime::lab_workflows::LabCheckpoint,
+            std::path::PathBuf,
+        ) {
+            let directory = tempfile::Builder::new()
+                .prefix("native-lab-replay-")
+                .tempdir()
+                .unwrap()
+                .keep()
+                .canonicalize()
+                .unwrap();
+            let mut world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+                rng_seed: Some(42),
+                world_width: 120,
+                world_height: 120,
+                food_cell_size: 20,
+                population_minimum: 0,
+                population_spawn_interval: 0,
+                persistence_interval: 0,
+                topography_enabled: false,
+                metabolism_drain: 0.0,
+                movement_drain: 0.0,
+                reproduction_energy_threshold: f32::MAX,
+                closed: true,
+                ..ScriptBotsConfig::default()
+            })
+            .unwrap();
+            let brains = crate::install_brains(&mut world, crate::BrainPreset::Mlp).unwrap();
+            for _ in 0..2 {
+                let agent = world
+                    .try_spawn_agent(scriptbots_core::AgentData::default())
+                    .unwrap();
+                assert!(
+                    world
+                        .bind_agent_brain(agent, brains.population()[0])
+                        .unwrap()
+                );
+            }
+            let host = TestHost::spawn(world);
+            let handle = host.handle().with_artifacts_dir(directory.clone()).unwrap();
+            let checkpoint = project_lab_checkpoint(
+                handle
+                    .create_checkpoint(crate::control::CheckpointCreateRequest::default())
+                    .unwrap(),
+            );
+            assert_eq!(checkpoint.agent_count, 2);
+            (host, handle, checkpoint, directory)
+        }
+
+        #[test]
+        fn native_lab_replay_provider_uses_selected_cut_and_exact_non_event_target() {
+            use scriptbots_runtime::lab_workflows::{
+                LabReplayVerification, LabWorkflowRequest as Request,
+                LabWorkflowResponse as Response,
+            };
+
+            let (host, handle, checkpoint, _) = native_lab_replay_fixture();
+            for _ in 0..2 {
+                host.wait_applied(&handle.step().unwrap());
+            }
+            let target = handle.read_snapshot().unwrap();
+            assert_eq!(target.world.tick, 2);
+            assert!(!target.world.agents.is_empty());
+            assert!(
+                target
+                    .narrative_events
+                    .iter()
+                    .all(|event| event.tick.0 != target.world.tick),
+                "this target must be reachable without a narrative event selection"
+            );
+            let newer = handle
+                .create_checkpoint(crate::control::CheckpointCreateRequest::default())
+                .unwrap();
+            assert_eq!(newer.tick, target.world.tick);
+            for _ in 0..3 {
+                host.wait_applied(&handle.step().unwrap());
+            }
+            let live = handle.read_snapshot().unwrap();
+            let live_digest = host.port.scientific_digest_v1().unwrap();
+            let provider = lab_workflow_submit(handle.clone());
+            let Response::ReplayCapabilities(capabilities) =
+                provider(Request::ReplayCapabilities).unwrap()
+            else {
+                panic!("expected actual replay capabilities");
+            };
+            assert_eq!(capabilities.session_id, live.session_id);
+            assert_eq!(capabilities.observed_tick, live.world.tick);
+            assert_eq!(
+                capabilities.max_verification_ticks,
+                crate::control::MAX_EVENT_REVIEW_TICKS
+            );
+
+            let Response::ReplayFrame(review) = provider(Request::ReviewReplay {
+                session_id: live.session_id,
+                checkpoint: checkpoint.clone(),
+                target_tick: target.world.tick,
+            })
+            .unwrap() else {
+                panic!("expected the selected checkpoint's replay frame");
+            };
+            assert_eq!(review.summary.session_id, live.session_id);
+            assert_eq!(review.summary.checkpoint, checkpoint);
+            assert_ne!(review.summary.checkpoint.checkpoint_id, newer.checkpoint_id);
+            assert_eq!(review.summary.target_tick, target.world.tick);
+            assert_eq!(
+                review.summary.verification,
+                LabReplayVerification::CapturedInterval {
+                    verified_through_tick: live.world.tick,
+                    captured_current_digest: live_digest.overall.clone(),
+                }
+            );
+            assert_eq!(review.snapshot.session_id, live.session_id);
+            assert_eq!(review.snapshot.world.tick, target.world.tick);
+            assert_eq!(review.snapshot.world.world, target.world.world);
+            assert_eq!(review.snapshot.layers.food, target.layers.food);
+            assert!(review.snapshot.agent_visuals_complete());
+            // Arena handles belong to each reconstructed presentation; stable
+            // agent identities and every other published field must agree.
+            let logical_agents = |snapshot: &scriptbots_runtime::RenderSnapshot| {
+                let mut agents = serde_json::to_value(&snapshot.world.agents).unwrap();
+                for agent in agents.as_array_mut().unwrap() {
+                    agent.as_object_mut().unwrap().remove("id");
+                }
+                agents
+            };
+            assert_eq!(logical_agents(&review.snapshot), logical_agents(&target));
+
+            let Response::ReplayFrame(saved) = provider(Request::ReviewReplay {
+                session_id: live.session_id,
+                checkpoint: checkpoint.clone(),
+                target_tick: checkpoint.tick,
+            })
+            .unwrap() else {
+                panic!("expected the exact saved cut");
+            };
+            assert_eq!(saved.summary.verification, LabReplayVerification::SavedCut);
+            assert_eq!(saved.summary.checkpoint, checkpoint);
+            assert_eq!(saved.snapshot.world.tick, checkpoint.tick);
+
+            for field in [
+                "checkpoint_id",
+                "tick",
+                "agent_count",
+                "byte_size",
+                "world_digest",
+            ] {
+                let mut stale = checkpoint.clone();
+                match field {
+                    "checkpoint_id" => stale.checkpoint_id = "missing-replay-cut".into(),
+                    "tick" => stale.tick += 1,
+                    "agent_count" => stale.agent_count += 1,
+                    "byte_size" => stale.byte_size += 1,
+                    "world_digest" => {
+                        stale.world_digest.replace_range(
+                            ..1,
+                            if checkpoint.world_digest.starts_with('0') {
+                                "1"
+                            } else {
+                                "0"
+                            },
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(
+                    provider(Request::ReviewReplay {
+                        session_id: live.session_id,
+                        checkpoint: stale,
+                        target_tick: target.world.tick,
+                    })
+                    .is_err(),
+                    "changed selected checkpoint field was accepted: {field}"
+                );
+            }
+            assert!(
+                provider(Request::ReviewReplay {
+                    session_id: scriptbots_runtime::HostSessionId::new(live.session_id.get() + 1),
+                    checkpoint: checkpoint.clone(),
+                    target_tick: target.world.tick,
+                })
+                .is_err()
+            );
+            assert!(
+                provider(Request::ReviewReplay {
+                    session_id: live.session_id,
+                    checkpoint,
+                    target_tick: live.world.tick + 1,
+                })
+                .is_err()
+            );
+            assert_eq!(host.port.scientific_digest_v1().unwrap(), live_digest);
+            assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &live));
+        }
+
+        #[test]
+        fn native_lab_replay_provider_keeps_recovered_cuts_inspectable_without_inventing_history() {
+            use scriptbots_runtime::lab_workflows::{
+                LabReplayVerification, LabWorkflowRequest as Request,
+                LabWorkflowResponse as Response,
+            };
+
+            let (checkpoint, directory, original_session) = {
+                let (host, handle, checkpoint, directory) = native_lab_replay_fixture();
+                let original_session = handle.session_id();
+                drop(handle);
+                drop(host);
+                (checkpoint, directory, original_session)
+            };
+            let host = TestHost::spawn_with_identity(
+                scriptbots_core::WorldState::new(ScriptBotsConfig {
+                    rng_seed: Some(91),
+                    world_width: 120,
+                    world_height: 120,
+                    food_cell_size: 20,
+                    population_minimum: 0,
+                    population_spawn_interval: 0,
+                    persistence_interval: 0,
+                    closed: true,
+                    ..ScriptBotsConfig::default()
+                })
+                .unwrap(),
+                None,
+                scriptbots_runtime::HostSessionId::new(original_session.get() + 1),
+            );
+            let handle = host.handle().with_artifacts_dir(directory).unwrap();
+            let live = handle.read_snapshot().unwrap();
+            assert_ne!(live.session_id, original_session);
+            let digest = host.port.scientific_digest_v1().unwrap();
+            let provider = lab_workflow_submit(handle.clone());
+            let Response::ReplayFrame(saved) = provider(Request::ReviewReplay {
+                session_id: live.session_id,
+                checkpoint: checkpoint.clone(),
+                target_tick: checkpoint.tick,
+            })
+            .unwrap() else {
+                panic!("a verified recovered cut remains inspectable");
+            };
+            assert_eq!(saved.summary.verification, LabReplayVerification::SavedCut);
+            assert_eq!(saved.summary.checkpoint, checkpoint);
+            assert_eq!(saved.snapshot.world.agents.len(), checkpoint.agent_count);
+
+            // Advancing this new owner does not supply the old owner's input history.
+            host.wait_applied(&handle.step().unwrap());
+            let advanced = handle.read_snapshot().unwrap();
+            let advanced_digest = host.port.scientific_digest_v1().unwrap();
+            assert!(
+                provider(Request::ReviewReplay {
+                    session_id: live.session_id,
+                    checkpoint,
+                    target_tick: 1,
+                })
+                .is_err()
+            );
+            assert_ne!(advanced_digest, digest);
+            assert_eq!(host.port.scientific_digest_v1().unwrap(), advanced_digest);
+            assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &advanced));
+        }
+
+        #[test]
+        fn native_lab_export_directory_resolution_is_explicit_and_side_effect_free() {
+            use std::ffi::OsStr;
+
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path().canonicalize().unwrap();
+            let default = resolve_lab_export_directory(&root, None).unwrap();
+            assert_eq!(std::path::Path::new(&default), root.join("exports"));
+            assert!(!root.join("exports").exists());
+            let nested = root.join("chosen").join("files");
+            let explicit = resolve_lab_export_directory(&root, Some(nested.as_os_str())).unwrap();
+            assert_eq!(std::path::Path::new(&explicit), nested);
+            assert!(!nested.exists());
+            let relative =
+                resolve_lab_export_directory(&root, Some(OsStr::new("./chosen/files"))).unwrap();
+            assert_eq!(relative, explicit);
+            for invalid in ["", "../outside", "chosen/../outside", "line\nbreak"] {
+                assert!(
+                    resolve_lab_export_directory(&root, Some(OsStr::new(invalid))).is_err(),
+                    "invalid export configuration accepted: {invalid:?}"
+                );
+            }
+            assert!(
+                resolve_lab_export_directory(&root, Some(OsStr::new(&"x".repeat(4097)))).is_err()
+            );
+            assert!(resolve_lab_export_directory(std::path::Path::new("relative"), None).is_err());
+        }
+
+        #[test]
+        fn native_lab_artifact_provider_exports_real_checkpoint_and_experiment_bytes() {
+            use scriptbots_runtime::lab_workflows::{
+                LAB_PAGE_SIZE, LabWorkflowRequest as Request, LabWorkflowResponse as Response,
+            };
+
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path().canonicalize().unwrap();
+            let destination = root.join("exports");
+            let destination_text = destination.to_str().unwrap().to_owned();
+            let mut world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+                rng_seed: Some(42),
+                world_width: 120,
+                world_height: 120,
+                food_cell_size: 20,
+                population_minimum: 0,
+                population_spawn_interval: 0,
+                persistence_interval: 0,
+                closed: true,
+                ..ScriptBotsConfig::default()
+            })
+            .unwrap();
+            let brains = crate::install_brains(&mut world, crate::BrainPreset::Mlp)
+                .unwrap()
+                .population;
+            crate::seed_founders(&mut world, &brains, crate::FounderRecipe::Spread).unwrap();
+            let host = TestHost::spawn(world);
+            let handle = host.handle().with_artifacts_dir(root.clone()).unwrap();
+            let checkpoint = handle
+                .create_checkpoint(crate::control::CheckpointCreateRequest::default())
+                .unwrap();
+            assert!(checkpoint.agent_count > 0);
+            let runner = crate::control::tests::comparison_catalog_runner(
+                &root,
+                "native-artifact-export",
+                vec![7],
+                0.0,
+            );
+            runner
+                .execute_batch(&runner.output_dir.join("status.json"))
+                .unwrap();
+            let before = handle.read_snapshot().unwrap();
+            let digest = host.port.scientific_digest_v1().unwrap();
+            let provider = lab_workflow_submit_with_export_directory(
+                handle.clone(),
+                Ok(destination_text.clone()),
+            );
+            let mut cursor = None;
+            let mut offset = 0;
+            let mut artifacts = std::collections::BTreeMap::new();
+            loop {
+                let Response::Artifacts(page) =
+                    provider(Request::ListArtifacts { cursor }).unwrap()
+                else {
+                    panic!("expected the actual artifact catalog");
+                };
+                assert_eq!(page.export_directory, destination_text);
+                assert_eq!(page.offset, offset);
+                assert!(page.items.len() <= LAB_PAGE_SIZE);
+                offset += page.items.len();
+                for artifact in page.items {
+                    assert!(
+                        artifacts
+                            .insert(artifact.artifact_id.clone(), artifact)
+                            .is_none()
+                    );
+                }
+                if page.next_cursor.is_none() {
+                    assert_eq!(artifacts.len(), page.total);
+                    break;
+                }
+                assert!(offset < page.total);
+                cursor = page.next_cursor;
+            }
+            assert!(
+                !destination.exists(),
+                "catalog reads must not create export files"
+            );
+            let saved = artifacts.get(&checkpoint.checkpoint_id).unwrap().clone();
+            let experiment = artifacts
+                .values()
+                .find(|artifact| artifact.artifact_id != checkpoint.checkpoint_id)
+                .expect("the completed experiment exposes a verified artifact")
+                .clone();
+            let redirected = root.join("not-displayed");
+            let refusal = provider(Request::ExportArtifact {
+                request_id: "redirected-export".into(),
+                session_id: before.session_id,
+                artifact: saved.clone(),
+                export_directory: redirected.to_str().unwrap().into(),
+            })
+            .err()
+            .expect("a changed destination must be refused");
+            assert!(refusal.contains("destination changed"));
+            assert!(!redirected.exists());
+            assert!(!destination.exists());
+
+            for (index, artifact) in [saved, experiment].into_iter().enumerate() {
+                let request_id = format!("native-export-{index}");
+                let (metadata, expected) =
+                    handle.read_artifact_bytes(&artifact.artifact_id).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&artifact).unwrap(),
+                    serde_json::to_value(metadata).unwrap()
+                );
+                let request = Request::ExportArtifact {
+                    request_id: request_id.clone(),
+                    session_id: before.session_id,
+                    artifact: artifact.clone(),
+                    export_directory: destination_text.clone(),
+                };
+                let Response::ArtifactExported(receipt) = provider(request.clone()).unwrap() else {
+                    panic!("only a completed file export may return this receipt");
+                };
+                assert_eq!(receipt.request_id, request_id);
+                assert_eq!(receipt.session_id, before.session_id);
+                assert_eq!(receipt.artifact, artifact);
+                assert_eq!(receipt.export_directory, destination_text);
+                let expected_path = destination.join(&request_id).join(&artifact.filename);
+                assert_eq!(std::path::Path::new(&receipt.output_path), expected_path);
+                assert_eq!(
+                    std::path::Path::new(&receipt.manifest_path),
+                    destination.join(&request_id).join("export-manifest.json")
+                );
+                let written = std::fs::read(&receipt.output_path).unwrap();
+                assert_eq!(written, expected);
+                assert_eq!(
+                    crate::control::compute_blake3(&written),
+                    artifact.checksum_blake3
+                );
+                assert_eq!(
+                    crate::control::compute_sha256(&written),
+                    artifact.checksum_sha256
+                );
+                let manifest_bytes = std::fs::read(&receipt.manifest_path).unwrap();
+                let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+                assert_eq!(manifest["schema"], "scriptbots.native-artifact-export.v1");
+                assert_eq!(manifest["request_id"], request_id);
+                assert_eq!(
+                    manifest["source_session_id"],
+                    before.session_id.get().to_string()
+                );
+                assert_eq!(
+                    manifest["artifact"],
+                    serde_json::to_value(&artifact).unwrap()
+                );
+                assert_eq!(manifest["output_path"], receipt.output_path);
+                assert_eq!(manifest["manifest_path"], receipt.manifest_path);
+                assert!(
+                    provider(request).is_err(),
+                    "repeated export must preserve the existing operation directory"
+                );
+                assert_eq!(std::fs::read(&receipt.output_path).unwrap(), expected);
+                assert_eq!(
+                    std::fs::read(&receipt.manifest_path).unwrap(),
+                    manifest_bytes
+                );
+            }
+            assert_eq!(host.port.scientific_digest_v1().unwrap(), digest);
+            assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &before));
+            handle.data_services().shutdown_experiments().unwrap();
+        }
+
+        #[test]
+        fn native_lab_export_configuration_failure_keeps_other_services_available() {
+            use scriptbots_runtime::lab_workflows::{
+                LabWorkflowRequest as Request, LabWorkflowResponse as Response,
+            };
+
+            let temporary = tempfile::tempdir().unwrap();
+            let world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+                rng_seed: Some(17),
+                world_width: 120,
+                world_height: 120,
+                food_cell_size: 20,
+                population_minimum: 0,
+                population_spawn_interval: 0,
+                persistence_interval: 0,
+                closed: true,
+                ..ScriptBotsConfig::default()
+            })
+            .unwrap();
+            let host = TestHost::spawn(world);
+            let handle = host
+                .handle()
+                .with_artifacts_dir(temporary.path().to_path_buf())
+                .unwrap();
+            let provider = lab_workflow_submit_with_export_directory(
+                handle,
+                Err("Export directory configuration is invalid.".into()),
+            );
+            let refusal = provider(Request::ListArtifacts { cursor: None })
+                .err()
+                .expect("export configuration failure remains visible");
+            assert!(refusal.contains("Export directory configuration is invalid."));
+            let Response::Checkpoints(page) =
+                provider(Request::ListCheckpoints { cursor: None }).unwrap()
+            else {
+                panic!("an unavailable export directory must not disable checkpoint inspection");
+            };
+            assert_eq!(page.total, 0);
+        }
+
         #[test]
         fn native_lab_failed_run_retry_uses_real_generation_guard_and_retains_completed_results() {
             use crate::experiment_runner::RunState;
@@ -5149,14 +6030,14 @@ pub mod renderer {
                 expected_generation,
             };
             let foreign = scriptbots_runtime::HostSessionId::new(source.get().wrapping_add(1));
-            assert!(matches!(
-                provider(request(foreign, failed.generation)),
-                Err(error) if error.contains("owner session")
-            ));
-            assert!(matches!(
-                provider(request(source, failed.generation + 1)),
-                Err(error) if error.contains("generation changed")
-            ));
+            assert!(
+                provider(request(foreign, failed.generation))
+                    .is_err_and(|error| error.contains("owner session"))
+            );
+            assert!(
+                provider(request(source, failed.generation + 1))
+                    .is_err_and(|error| error.contains("generation changed"))
+            );
             assert_eq!(std::fs::read(&state_file).unwrap(), original_status);
             let Response::Experiment(admitted) =
                 provider(request(source, failed.generation)).unwrap()
@@ -5190,6 +6071,115 @@ pub mod renderer {
             assert_eq!(retained.runs[1].final_digest, completed[1].final_digest);
             assert!(directory.join("status.json.retries").is_dir());
             assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
+        }
+
+        #[test]
+        fn native_lab_family_preserves_joint_correction_and_exact_source_without_advancing_owner() {
+            use scriptbots_runtime::lab_workflows::{
+                LabMetric, LabWorkflowRequest as Request, LabWorkflowResponse as Response,
+            };
+
+            let root = tempfile::tempdir().unwrap();
+            let world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+                rng_seed: Some(42),
+                world_width: 120,
+                world_height: 120,
+                food_cell_size: 20,
+                population_minimum: 0,
+                persistence_interval: 0,
+                closed: true,
+                ..ScriptBotsConfig::default()
+            })
+            .unwrap();
+            let host = TestHost::spawn(world);
+            let handle = host
+                .handle()
+                .with_artifacts_dir(root.path().to_path_buf())
+                .unwrap();
+            let runner = crate::control::tests::comparison_catalog_family_runner(
+                root.path(),
+                "native-family",
+                vec![29, 7, 11],
+                0.0,
+                &[("baseline", 0.0), ("food", 10.0), ("null", 0.0)],
+            );
+            let status_path = runner.output_dir.join("status.json");
+            let completed = runner.execute_batch(&status_path).unwrap();
+            assert_eq!(completed.completed_runs, 9);
+            let saved_status = std::fs::read(&status_path).unwrap();
+            let live_digest = host.port.scientific_digest_v1().unwrap();
+            let provider = lab_workflow_submit(handle.clone());
+            let Response::ComparisonFamily(family) = provider(Request::CompareFamily {
+                experiment_id: "native-family".into(),
+                baseline_variant: "baseline".into(),
+                challenger_variants: vec!["food".into(), "null".into()],
+                metrics: vec![LabMetric::TotalFood, LabMetric::AliveAgents],
+            })
+            .unwrap() else {
+                panic!("expected one complete comparison family");
+            };
+            assert_eq!(family.schema_version, 1);
+            assert_eq!(family.challenger_variants, ["food", "null"]);
+            assert_eq!(family.metrics, [LabMetric::TotalFood, LabMetric::AliveAgents]);
+            assert_eq!(family.matched_seeds, [7, 11, 29]);
+            assert_eq!(family.endpoint_tick, 2);
+            assert_eq!(family.plan_digest, completed.plan_digest);
+            assert_eq!(family.status_generation, completed.generation);
+            assert_eq!(family.correction, "benjamini_hochberg");
+            assert_eq!(family.alternative, "two_sided");
+            assert_eq!(family.alpha, 0.05);
+            let inference = family.inference.as_ref().unwrap();
+            assert_eq!(inference.p_value_procedure, "paired_sign_flip_exact");
+            assert_eq!(inference.sign_assignments_evaluated, 8);
+            assert_eq!(inference.confidence_interval_procedure, "percentile_bootstrap");
+            assert_eq!(family.comparisons.len(), 4);
+            assert_eq!(
+                family.comparisons.iter().map(|row| {
+                    (row.challenger_variant.as_str(), row.metric)
+                }).collect::<Vec<_>>(),
+                [
+                    ("food", LabMetric::TotalFood),
+                    ("food", LabMetric::AliveAgents),
+                    ("null", LabMetric::TotalFood),
+                    ("null", LabMetric::AliveAgents),
+                ]
+            );
+            // The real food contrast has p=2/8; the other three cells are null.
+            // Correcting four cells together yields 1, rather than the 0.25
+            // produced by separately requesting just this pair and endpoint.
+            assert!(family.comparisons[0].mean_difference > 0.0);
+            assert_eq!(family.comparisons[0].p_value, Some(0.25));
+            assert_eq!(family.comparisons[0].adjusted_p_value, Some(1.0));
+            assert_eq!(
+                handle.compare_experiment_variants(
+                    "native-family", "baseline", "food", "total_food"
+                ).unwrap().adjusted_p_value,
+                Some(0.25)
+            );
+            for row in &family.comparisons {
+                assert_eq!(row.matched_seeds, family.matched_seeds);
+                assert_eq!(row.endpoint_tick, family.endpoint_tick);
+                assert_eq!(row.plan_digest, family.plan_digest);
+                assert_eq!(row.status_generation, family.status_generation);
+            }
+            for row in &family.comparisons[1..] {
+                assert_eq!(row.mean_difference, 0.0);
+                assert_eq!(row.p_value, Some(1.0));
+            }
+            assert!(provider(Request::CompareFamily {
+                experiment_id: "native-family".into(),
+                baseline_variant: "baseline".into(),
+                challenger_variants: vec!["food".into(), "missing".into()],
+                metrics: vec![LabMetric::TotalFood],
+            }).is_err(), "a missing member must refuse the whole requested matrix");
+            assert!(provider(Request::CompareFamily {
+                experiment_id: "native-family".into(),
+                baseline_variant: "baseline".into(),
+                challenger_variants: vec!["food".into()],
+                metrics: vec![LabMetric::TotalFood, LabMetric::TotalFood],
+            }).is_err(), "duplicate endpoints must not change the correction family");
+            assert_eq!(std::fs::read(&status_path).unwrap(), saved_status);
+            assert_eq!(host.port.scientific_digest_v1().unwrap(), live_digest);
         }
 
         #[test]
@@ -5376,9 +6366,18 @@ pub mod renderer {
         }
 
         #[test]
+        fn native_lab_checkpoint_study_preserves_its_saved_source_and_verified_outcome() {
+            native_lab_checkpoint_study_preserves_timing(0);
+        }
+
+        #[test]
+        fn native_lab_delayed_checkpoint_study_preserves_timing_retries_and_observed_baseline() {
+            native_lab_checkpoint_study_preserves_timing(1);
+        }
+
         // Real saved source, isolated treatment, exact retry and verified outcome reader.
         #[allow(clippy::too_many_lines)]
-        fn native_lab_checkpoint_study_preserves_its_saved_source_and_verified_outcome() {
+        fn native_lab_checkpoint_study_preserves_timing(delay: u64) {
             use scriptbots_runtime::lab_workflows::{
                 LabAction, LabBranchDraft, LabBranchTreatment, LabCheckpointView, LabPanel,
                 LabWorkflowRequest as Request, LabWorkflowResponse as Response, LabWorkflows,
@@ -5465,9 +6464,11 @@ pub mod renderer {
             assert!(finish_native_lab_request(&mut model).is_none());
             model.dispatch(LabAction::BranchTreatment(LabBranchTreatment::FoodBloom));
             model.dispatch(LabAction::BranchTicks(2));
+            model.dispatch(LabAction::BranchDelay(delay));
             let draft = model.branch_draft.as_ref().unwrap().clone();
             assert_eq!(draft.checkpoint.tick, saved.tick);
             assert_eq!(draft.checkpoint.world_digest, saved.world_digest_v1);
+            assert_eq!(draft.intervention_delay_ticks, delay);
             assert!(model.can_create_checkpoint_branch());
 
             assert!(
@@ -5490,6 +6491,15 @@ pub mod renderer {
                 },
                 LabBranchDraft {
                     ticks: crate::control::MAX_CHECKPOINT_BRANCH_TICKS + 1,
+                    ..draft.clone()
+                },
+                LabBranchDraft {
+                    intervention_delay_ticks: draft.ticks,
+                    ..draft.clone()
+                },
+                LabBranchDraft {
+                    treatment: LabBranchTreatment::Unchanged,
+                    intervention_delay_ticks: 1,
                     ..draft.clone()
                 },
             ]
@@ -5518,6 +6528,7 @@ pub mod renderer {
             assert_eq!(admitted.total, 1);
             let branch_id = admitted.items[0].branch_id.clone();
             model.dispatch(LabAction::BranchTicks(10));
+            model.dispatch(LabAction::BranchDelay(1 - delay));
             assert_eq!(model.branch_draft.as_ref(), Some(&draft));
 
             // Retained study identity outlives the original cut's availability.
@@ -5551,6 +6562,26 @@ pub mod renderer {
             .expect("retry must retain the complete scientific request");
             assert!(conflict.contains("different request"), "{conflict}");
 
+            let changed_timing = provider(Request::CreateCheckpointBranch {
+                request_id: model
+                    .latest_branch_creation
+                    .as_ref()
+                    .unwrap()
+                    .request_id
+                    .clone(),
+                session_id: live.session_id,
+                draft: LabBranchDraft {
+                    intervention_delay_ticks: 1 - delay,
+                    ..draft.clone()
+                },
+            })
+            .err()
+            .expect("retry must retain the treatment boundary");
+            assert!(
+                changed_timing.contains("different request"),
+                "{changed_timing}"
+            );
+
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             let completed = loop {
                 let status = handle.get_checkpoint_branch(&branch_id).unwrap();
@@ -5578,6 +6609,16 @@ pub mod renderer {
             assert_eq!(report.target_tick, saved.tick + 2);
             assert_eq!(report.source_world_digest, saved.world_digest_v1);
             let treatment = report.treatment.as_ref().unwrap();
+            let intervention_tick = Some(saved.tick + delay);
+            assert_eq!(treatment.command_applied_tick, intervention_tick);
+            assert_eq!(treatment.baseline_tick, saved.tick + delay);
+            assert_eq!(report.control.baseline_tick, saved.tick);
+            assert_eq!(
+                handle
+                    .checkpoint_branch_intervention_tick(&branch_id)
+                    .unwrap(),
+                intervention_tick
+            );
             assert!(treatment.total_food > report.control.total_food);
             assert!(treatment.first_divergence.is_some());
             assert_eq!(report.control.population, treatment.population);
@@ -5592,32 +6633,41 @@ pub mod renderer {
                 raw.branch_reports[0].terminal_sample.food_total
             );
             assert_eq!(treatment.final_digest, raw.branch_reports[1].final_digest);
+            let project = |report| {
+                project_lab_branch_report(&completed, intervention_tick, metadata.clone(), report)
+            };
             let mut wrong_source = raw.clone();
             wrong_source.checkpoint_tick += 1;
-            assert!(project_lab_branch_report(&completed, metadata.clone(), wrong_source).is_err());
+            assert!(project(wrong_source).is_err());
             let mut duplicate = raw.clone();
             duplicate.branch_reports[1] = duplicate.branch_reports[0].clone();
-            assert!(project_lab_branch_report(&completed, metadata.clone(), duplicate).is_err());
+            assert!(project(duplicate).is_err());
             let mut invalid_metric = raw.clone();
             invalid_metric.branch_reports[1].terminal_sample.food_total = f64::NAN;
-            assert!(
-                project_lab_branch_report(&completed, metadata.clone(), invalid_metric).is_err()
-            );
+            assert!(project(invalid_metric).is_err());
             let mut untraced_difference = raw.clone();
             assert_ne!(
                 untraced_difference.branch_reports[0].final_digest,
                 untraced_difference.branch_reports[1].final_digest
             );
             untraced_difference.branch_reports[1].first_divergence = None;
-            assert!(
-                project_lab_branch_report(&completed, metadata.clone(), untraced_difference)
-                    .is_err()
-            );
+            assert!(project(untraced_difference).is_err());
+            let mut wrong_timing = raw.clone();
+            wrong_timing.branch_reports[1].command_applied_tick = Some(saved.tick + 1 - delay);
+            assert!(project(wrong_timing).is_err());
+            let mut premature_divergence = raw.clone();
+            premature_divergence.branch_reports[1]
+                .first_divergence
+                .as_mut()
+                .unwrap()
+                .tick = saved.tick + delay;
+            assert!(project(premature_divergence).is_err());
+            let mut wrong_baseline = raw.clone();
+            wrong_baseline.branch_reports[1].recovery.baseline_tick = saved.tick + 1 - delay;
+            assert!(project(wrong_baseline).is_err());
             let mut wrong_boundary = raw;
             wrong_boundary.branch_reports[1].terminal_sample.tick += 1;
-            assert!(
-                project_lab_branch_report(&completed, metadata.clone(), wrong_boundary).is_err()
-            );
+            assert!(project(wrong_boundary).is_err());
 
             model.dispatch(LabAction::CheckpointBranchesPage(None));
             assert!(finish_native_lab_request(&mut model).is_none());

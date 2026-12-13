@@ -3,15 +3,16 @@
 //! `FrankenSQLite`-backed persistence layer for `ScriptBots`.
 
 mod journal;
+pub mod footprint;
 
 pub mod async_lane;
 pub mod bundle;
 pub mod export_pipeline;
 
 pub use bundle::{
-    BundleError, RUN_BUNDLE_SCHEMA_VERSION, RunBundleArtifactEntry, RunBundleDigests, RunBundleV1,
-    RunBundleVerificationResult, create_run_bundle, create_run_bundle_from_artifacts,
-    verify_run_bundle,
+    BundleError, RUN_BUNDLE_REPLAY_EVENTS_FORMAT, RUN_BUNDLE_SCHEMA_VERSION,
+    RunBundleArtifactEntry, RunBundleDigests, RunBundleV1, RunBundleVerificationResult,
+    create_run_bundle, create_run_bundle_from_artifacts, verify_run_bundle,
 };
 
 pub use export_pipeline::{
@@ -159,6 +160,18 @@ impl Connection {
         params: &[SqliteValue],
     ) -> Result<Vec<Row>, FrankenError> {
         let fut = self.inner.query_with_params(sql, params);
+        block_on_inline(Box::pin(fut))
+    }
+
+    /// Visit query rows without collecting another complete result in this facade.
+    /// The engine may still buffer an ordered query or a fallback execution path.
+    fn query_with_params_for_each(
+        &self,
+        sql: &str,
+        params: &[SqliteValue],
+        visitor: impl FnMut(&Row) -> Result<(), FrankenError>,
+    ) -> Result<(), FrankenError> {
+        let fut = self.inner.query_with_params_for_each(sql, params, visitor);
         block_on_inline(Box::pin(fut))
     }
 
@@ -547,7 +560,7 @@ use scriptbots_runtime::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{self, Value, json};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -576,6 +589,7 @@ const DEFAULT_SHUTDOWN_ACK_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_STORAGE_WAIT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_TRANSACTION_ATTEMPTS: u8 = 4;
 const MAX_STORAGE_QUERY_PAGE: usize = 4_096;
+const MAX_MIGRATION_RULE_BYTES: usize = 64;
 const MAX_NARRATIVE_QUERY_BYTES: usize = 1_024;
 /// Largest single host-journal archive and largest accepted journal-page byte limit.
 ///
@@ -601,6 +615,7 @@ pub const INTERACTION_REPLAY_SEQ_BASE: u64 = 1 << 62;
 /// the replay-events primary key.
 pub const NARRATIVE_INPUT_REPLAY_SEQ: u64 = 1 << 61;
 const NARRATIVE_INPUT_EVENT_TYPE: &str = "narrative_input_v1";
+const ISLAND_SPARKLINE_CAPACITY: usize = 32;
 const NARRATIVE_INPUT_SCOPE: &str = "world:narrative";
 
 #[cfg(test)]
@@ -2728,6 +2743,17 @@ fn canonical_schema_objects_at(version: i64) -> Result<Vec<SchemaObject>, Storag
     Ok(objects)
 }
 
+/// The current binary has one canonical schema, independent of the database being opened.
+/// Publish only a successful build so a transient engine failure remains retryable.
+fn current_schema_objects() -> Result<&'static [SchemaObject], StorageError> {
+    static EXPECTED: OnceLock<Vec<SchemaObject>> = OnceLock::new();
+    if let Some(objects) = EXPECTED.get() {
+        return Ok(objects);
+    }
+    let objects = canonical_schema_objects_at(SCRIPTBOTS_SCHEMA_VERSION)?;
+    Ok(EXPECTED.get_or_init(|| objects))
+}
+
 #[cfg(test)]
 fn canonical_schema_objects() -> Result<Vec<SchemaObject>, StorageError> {
     canonical_schema_objects_at(SCRIPTBOTS_SCHEMA_VERSION)
@@ -2782,6 +2808,8 @@ const AGENT_COLUMNS: &[&str] = &[
 
 /// Working-set budget for one multi-row scientific INSERT, not the engine's maximum.
 const MAX_SCIENCE_INSERT_BINDINGS: usize = 1_024;
+/// Maximum island-local organism identities per persisted ancestry lookup.
+const ANCESTRY_LOOKUP_PAGE: usize = 128;
 const DOMAIN_EVENT_INSERT_WIDTH: usize = 10;
 const BIRTH_INSERT_WIDTH: usize = 16;
 const DEATH_INSERT_WIDTH: usize = 19;
@@ -4588,6 +4616,22 @@ pub enum NarrativeInputStreamError {
         /// Run named by the cursor.
         actual: RunId,
     },
+    /// An explicit island selection has no unique, valid construction record.
+    #[error("narrative input island {island:?} is unavailable: {reason}")]
+    IslandUnavailable {
+        /// Requested island.
+        island: IslandId,
+        /// Missing or inconsistent construction evidence.
+        reason: String,
+    },
+    /// The cursor belongs to another island or another construction record.
+    #[error("narrative cursor does not match island {island:?} at tick {tick}")]
+    CursorIslandMismatch {
+        /// Explicitly selected island.
+        island: IslandId,
+        /// Cursor tick.
+        tick: u64,
+    },
     /// The cursor's configuration digest disagrees with the selected run.
     #[error("narrative cursor config digest does not match the selected run at tick {tick}")]
     CursorConfigDigestMismatch {
@@ -4736,9 +4780,57 @@ pub struct NarrativeInputPageV1 {
     pub next_after: Option<NarrativeInputCursorV1>,
 }
 
+/// Complete detector-input provenance for one explicitly selected archipelago island.
+///
+/// The inner binding retains the enclosing run's manifest/configuration identity. The
+/// separate island digest binds the exact effective construction configuration; it must
+/// never be substituted for the enclosing run's configuration digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IslandNarrativeInputBindingV1 {
+    /// Explicitly selected island, including island zero in an archipelago.
+    pub island_id: IslandId,
+    /// Original FNV-1a64 construction hash, checked against canonical configuration bytes.
+    pub island_config_hash: u64,
+    /// BLAKE3 of the canonical effective island configuration.
+    pub island_config_digest: String,
+    /// Run provenance, detector contract, and this island's complete tick boundary.
+    pub stream: NarrativeInputBindingV1,
+}
+
+/// Forward-page token bound to one run, island, construction configuration and input row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IslandNarrativeInputCursorV1 {
+    /// Complete immutable source binding.
+    pub binding: IslandNarrativeInputBindingV1,
+    /// Exact row and policy at the last delivered tick.
+    pub input: NarrativeInputCursorV1,
+}
+
+/// One bounded page from a selected island's complete detector-input stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IslandNarrativeInputPageV1 {
+    /// Validated selected-island provenance and continuity.
+    pub binding: IslandNarrativeInputBindingV1,
+    /// Complete, consecutive input records in ascending tick order.
+    pub inputs: Vec<NarrativeInputRecordV1>,
+    /// Exclusive cursor, absent only when this island's complete stream is exhausted.
+    pub next_after: Option<IslandNarrativeInputCursorV1>,
+}
+
 /// Storage error wrapper.
 #[derive(Debug, Error)]
 pub enum StorageError {
+    /// A reader requested a run that the database does not contain.
+    #[error("run {0} does not exist")]
+    RunNotFound(RunId),
+
+    /// A reader must choose a run when a database contains more than one.
+    #[error("database contains multiple runs; select one with open_for_run")]
+    RunSelectionRequired,
+
     /// A checkpoint would exceed retention limits; existing checkpoints remain intact.
     #[error(
         "checkpoint retention exhausted for {scope}: retained {count} rows / {bytes} bytes, requested {requested_bytes} bytes, limits {max_count} rows / {max_bytes} bytes; existing checkpoints are preserved"
@@ -4879,6 +4971,9 @@ pub enum StorageError {
     /// A complete persisted narrative-input contract was refused.
     #[error(transparent)]
     NarrativeInputStream(#[from] NarrativeInputStreamError),
+    /// A complete persisted narrative-event page contract was refused.
+    #[error(transparent)]
+    RunEventStream(#[from] RunEventStreamError),
     /// A narrative event failed its versioned typed persistence contract.
     #[error(transparent)]
     RunEvent(#[from] RunEventDecodeError),
@@ -5833,6 +5928,46 @@ pub struct PersistedMetric {
     pub value: f64,
 }
 
+/// Bounded chronological metric rows from exactly one run and island.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentMetricPage {
+    /// Selected run identity shared by every returned row; not a durability claim.
+    pub run_id: RunId,
+    /// Island identity shared by every returned row.
+    pub island_id: IslandId,
+    /// Requested maximum number of metric rows, not a number of complete ticks.
+    pub row_limit: usize,
+    /// True only when an additional older row was observed beyond this page.
+    pub truncated: bool,
+    /// Rows ordered by ascending (tick, name) within the selected island.
+    pub readings: Vec<PersistedMetric>,
+}
+
+/// Complete exact-tick metrics from one population in a leased finished run.
+///
+/// A missing endpoint is empty rather than replaced with a nearby observation. The
+/// terminal tick belongs to this island alone. Configuration, when retained, is the
+/// validated construction configuration; it does not describe subsequent interventions
+/// or establish independent experimental replication between islands.
+#[derive(Debug, Clone)]
+pub struct MetricEndpoint {
+    /// Selected run shared by all endpoint evidence.
+    pub run_id: RunId,
+    /// Selected island shared by all endpoint evidence.
+    pub island_id: IslandId,
+    /// Last retained tick summary for this island, not the longest neighboring island.
+    pub terminal_tick: Option<u64>,
+    /// Complete bounded metric set in ascending name order.
+    pub readings: Vec<PersistedMetric>,
+    /// Canonical retained island construction configuration, if available.
+    pub island_config: Option<scriptbots_core::ScriptBotsConfig>,
+    /// BLAKE3 identity of the canonical retained construction bytes.
+    pub island_config_digest: Option<String>,
+    /// True only when no island configuration exists, the run is entirely island zero,
+    /// and its revalidated attributed manifest supplies the launch configuration.
+    pub uses_run_configuration: bool,
+}
+
 /// Canonical identity of one narrative event within a run and island.
 ///
 /// The enclosing [`StorageReader`] supplies the run identity. Island identity is required
@@ -5849,11 +5984,17 @@ impl RunEventIdentity {
     /// Build the identity for a record from a single-world (island zero) run.
     #[must_use]
     pub fn from_record(record: &EventRecord) -> Self {
+        Self::from_island_record(record, IslandId(0))
+    }
+
+    /// Build the identity for a record emitted by one explicitly identified island.
+    #[must_use]
+    pub fn from_island_record(record: &EventRecord, island: IslandId) -> Self {
         Self {
             tick: record.tick,
             kind: record.kind,
             metric: record.metric.clone(),
-            island: IslandId(0),
+            island,
         }
     }
 
@@ -5939,6 +6080,174 @@ impl PersistedRunEvent {
     }
 }
 
+/// Provenance binding shared by every page of one finished run's narrative events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunEventBindingV1 {
+    /// Explicitly selected durable run identity.
+    pub run_id: RunId,
+    /// Normalized configuration digest from the validated run manifest.
+    pub config_digest: String,
+    /// Digest of the complete validated run manifest, including build provenance.
+    pub manifest_digest: String,
+}
+
+/// Exclusive forward cursor naming an exact, validated persisted narrative event.
+///
+/// Resumption revalidates both the run binding and every field of the named row. The
+/// digest includes floating-point bit patterns, so a changed payload cannot silently
+/// become an accepted cursor merely because its primary-key identity was retained.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunEventCursorV1 {
+    /// Run, configuration, and manifest to which the cursor belongs.
+    pub binding: RunEventBindingV1,
+    /// Exact persisted identity after which the next page begins.
+    pub identity: RunEventIdentity,
+    /// Length-framed BLAKE3 digest of the complete named event.
+    pub event_digest: String,
+}
+
+/// Optional selection applied before navigation and row limits on a saved timeline.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunEventSelection {
+    /// First included tick, or the start of the run.
+    pub from_tick: Option<u64>,
+    /// First excluded tick, or the end of the run.
+    pub to_tick: Option<u64>,
+    /// Source island, or all islands in the selected run.
+    pub island_id: Option<IslandId>,
+}
+
+impl RunEventSelection {
+    fn sql(self) -> Result<String, StorageError> {
+        use std::fmt::Write as _;
+
+        if let (Some(start), Some(end)) = (self.from_tick, self.to_tick)
+            && start >= end
+        {
+            return Err(NarrativeQueryError::InvalidTickRange { start, end }.into());
+        }
+        // Only checked integer values enter these optional predicates. Omitting
+        // unused predicates preserves the planner's indexed tick-range query.
+        let mut clause = String::new();
+        if let Some(start) = self.from_tick {
+            let tick = checked_narrative_tick("from_tick", start)?;
+            let _ = write!(clause, " AND tick >= {tick}");
+        }
+        if let Some(end) = self.to_tick {
+            let tick = checked_narrative_tick("to_tick", end)?;
+            let _ = write!(clause, " AND tick < {tick}");
+        }
+        if let Some(id) = self.island_id {
+            let _ = write!(clause, " AND island_id = {}", id.0);
+        }
+        Ok(clause)
+    }
+}
+
+/// One bounded chronological page of complete narrative events, across all islands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunEventPageV1 {
+    /// Validated provenance shared by every event in this page.
+    pub binding: RunEventBindingV1,
+    /// Complete events in strict [`RunEventIdentity`] order.
+    pub events: Vec<PersistedRunEvent>,
+    /// Exclusive continuation cursor, absent only when the stream has ended.
+    pub next_after: Option<RunEventCursorV1>,
+}
+
+/// Typed refusals at the complete narrative-event paging boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RunEventStreamError {
+    /// The caller requested an empty or unbounded page.
+    #[error("narrative event page size {limit} is outside 1..={max}")]
+    InvalidPageSize {
+        /// Requested event count.
+        limit: usize,
+        /// Maximum permitted event count.
+        max: usize,
+    },
+    /// Complete traversal requires an immutable finished-run lease.
+    #[error("narrative event paging requires a finished storage reader")]
+    FinishedReaderRequired,
+    /// A cursor belongs to another selected run.
+    #[error("narrative event cursor belongs to run {actual}, expected {expected}")]
+    CursorRunMismatch {
+        /// Run selected by the reader.
+        expected: RunId,
+        /// Run named by the cursor.
+        actual: RunId,
+    },
+    /// A cursor was produced under a different configuration.
+    #[error("narrative event cursor configuration digest does not match the selected run")]
+    CursorConfigDigestMismatch,
+    /// A cursor was produced under different manifest or build provenance.
+    #[error("narrative event cursor manifest digest does not match the selected run")]
+    CursorManifestDigestMismatch,
+    /// A cursor cannot identify a valid persisted row.
+    #[error("invalid narrative event cursor: {reason}")]
+    InvalidCursor {
+        /// Why the identity cannot be used for a storage lookup.
+        reason: String,
+    },
+    /// A cursor's complete identity does not exist in the selected run.
+    #[error("narrative event cursor identity {identity} is not persisted")]
+    CursorNotFound {
+        /// Missing exact event identity.
+        identity: RunEventIdentity,
+    },
+    /// The cursor's identity exists but its exact payload has changed.
+    #[error("narrative event cursor payload digest does not match {identity}")]
+    CursorEvidenceMismatch {
+        /// Identity whose payload differs from the cursor.
+        identity: RunEventIdentity,
+    },
+    /// Returned identities do not strictly advance in the canonical order.
+    #[error("narrative event identity {actual} does not follow {previous}")]
+    IdentityOrder {
+        /// Last accepted identity, including the supplied cursor when present.
+        previous: RunEventIdentity,
+        /// Non-advancing identity found in storage.
+        actual: RunEventIdentity,
+    },
+}
+
+fn run_event_cursor_digest(event: &PersistedRunEvent) -> String {
+    fn string(hasher: &mut blake3::Hasher, value: &str) {
+        hasher.update(&(value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+
+    let record = event.record();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"scriptbots.run-event-cursor.v1\0");
+    hasher.update(&event.identity().island().0.to_le_bytes());
+    hasher.update(&record.schema_version.to_le_bytes());
+    hasher.update(&record.tick.0.to_le_bytes());
+    string(&mut hasher, record.kind.as_str());
+    string(&mut hasher, &record.metric);
+    hasher.update(&record.severity.to_bits().to_le_bytes());
+    for value in [record.magnitude, record.before, record.after, record.score] {
+        hasher.update(&value.to_bits().to_le_bytes());
+    }
+    hasher.update(&record.window.0.to_le_bytes());
+    hasher.update(&record.window.1.to_le_bytes());
+    match &record.subject {
+        Some(subject) => {
+            hasher.update(&[1]);
+            string(&mut hasher, &subject.to_db_string());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+    string(&mut hasher, &record.human_text);
+    format!("blake3:{}", hasher.finalize().to_hex())
+}
+
 /// One run-scoped narrative search result.
 ///
 /// Full-text searches always carry a finite BM25 score. A chronological
@@ -6018,13 +6327,97 @@ pub struct PersistedTick {
     pub average_health: f64,
 }
 
+/// Bounded tick summaries from exactly one run and island, optionally ending at a past tick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentTickPage {
+    /// Selected run shared by every row; not a durability claim.
+    pub run_id: RunId,
+    /// Selected island shared by every row.
+    pub island_id: IslandId,
+    /// Maximum number of recorded summaries, not elapsed simulation ticks.
+    pub row_limit: usize,
+    /// True only when an additional older summary was observed.
+    pub truncated: bool,
+    /// Recorded summary rows in ascending tick order; cadence gaps are preserved.
+    pub ticks: Vec<PersistedTick>,
+}
+
+/// Maximum number of island entries returned by one discovery page.
+pub const MAX_ISLAND_CATALOG_PAGE: usize = scriptbots_runtime::MAX_ISLANDS;
+/// Maximum UTF-8 bytes retained for a configured island's display label.
+pub const MAX_ISLAND_CATALOG_LABEL_BYTES: usize = 512;
+
+/// Narrow retained evidence for one discoverable island; no configuration payload is loaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IslandCatalogEntry {
+    /// Island identity scoped to the page's selected run.
+    pub island_id: IslandId,
+    /// Exact configured label, absent when only scientific rows establish the island.
+    pub label: Option<String>,
+    /// Whether retained island-construction metadata exists.
+    pub configured: bool,
+    /// Count of retained summary rows, not elapsed scientific ticks.
+    pub tick_count: u64,
+    /// Count of retained scalar metric rows.
+    pub metric_count: u64,
+    /// Count of retained narrated event rows.
+    pub narrative_count: u64,
+    /// Earliest retained tick across summary, metric and narrated event rows.
+    pub first_tick: Option<u64>,
+    /// Latest retained tick across summary, metric and narrated event rows.
+    pub last_tick: Option<u64>,
+}
+
+/// A bounded current-view page of islands recorded in one selected run.
+///
+/// The continuation is an exclusive island-ID position. Each page has its own read transaction;
+/// live writes can change evidence between pages, so this is not a frozen multi-page snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IslandCatalogPage {
+    /// Selected run identity shared by every entry.
+    pub run_id: RunId,
+    /// Narrow entries in strictly ascending island-ID order.
+    pub islands: Vec<IslandCatalogEntry>,
+    /// Last returned island when an additional later island was actually observed.
+    pub next_after_island_id: Option<IslandId>,
+    /// Whether a lookahead island was omitted from this page.
+    pub truncated: bool,
+}
+
+/// Whole retained lifecycle ledger for one identified island within a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IslandLedgerSummary {
+    /// Run containing the selected island.
+    pub run_id: RunId,
+    /// Island whose records are counted.
+    pub island_id: IslandId,
+    /// Number of retained tick summaries, independent of any recent-page limit.
+    pub tick_count: u64,
+    /// Biological reproduction records (`origin = 'born'`); excludes founders and arrivals.
+    pub birth_records: u64,
+    /// Number of retained death records.
+    pub death_records: u64,
+    /// Recorded migrations into this island; not biological births.
+    pub immigration_records: u64,
+    /// Recorded migrations out of this island; not deaths.
+    pub emigration_records: u64,
+}
+
+mod audio_timeline;
+pub mod evidence_output;
+
 /// Versioned canonical audio timeline record for deterministic soundtrack rendering (`bd-16g.14.2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioTimeline {
-    /// Schema version (1).
+    /// Schema version (1 for legacy data, 2 for explicit island scope).
     pub schema_version: u32,
     /// Associated run identifier.
     pub run_id: RunId,
+    /// Explicit island in schema 2. Legacy schema 1 identifies an unambiguous island-zero run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub island_id: Option<u32>,
     /// Run seed for deterministic PRNG mixing.
     pub run_seed: u64,
     /// Configured simulation tick rate in ticks per second.
@@ -6352,36 +6745,6 @@ impl AnalyticsSnapshotProvider {
         });
     }
 
-    /// Atomically publish an archipelago barrier snapshot containing per-island and migration telemetry.
-    pub fn publish_barrier_snapshot(
-        &self,
-        islands: &[IslandSnapshot],
-        migration_arcs: &[MigrationSnapshotArc],
-        barrier_epoch: Option<u64>,
-        tick: u64,
-        total_agent_count: usize,
-    ) {
-        self.inner.rcu(|current| {
-            if current.stopped {
-                return Arc::clone(current);
-            }
-            Arc::new(AnalyticsSnapshot {
-                run_id: current.run_id,
-                revision: current.revision.saturating_add(1),
-                committed_tick: Some(tick),
-                committed_agent_count: Some(total_agent_count),
-                watermarks: current.watermarks,
-                readings: Arc::clone(&current.readings),
-                islands: Arc::from(islands),
-                migration_arcs: Arc::from(migration_arcs),
-                barrier_epoch,
-                last_error: None,
-                last_failure: None,
-                stopped: false,
-            })
-        });
-    }
-
     fn publish_worker_error(&self, error: &StorageWorkerError, stopped: bool) {
         let _ = self.publish_worker_error_bounded(error, stopped, usize::MAX);
     }
@@ -6582,66 +6945,215 @@ fn fallible_string_with_capacity(
 /// Global statistics for preparation cleanup handoffs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CleanupHandoffStats {
-    /// Total number of payloads handed off to background cleanup.
+    /// Total number of payloads submitted for cleanup, including inline fallbacks.
     pub handed_off_count: u64,
-    /// Total number of payloads whose cleanup was completed.
+    /// Total number of payloads whose destructor returned successfully.
     pub completed_count: u64,
+    /// Total number of payloads whose destructor panicked during cleanup.
+    pub failed_count: u64,
+    /// Payload cleanups attempted on their submitting thread after bounded handoff failed.
+    pub inline_fallback_count: u64,
     /// Current number of payloads actively queued or being cleaned up.
     pub active_count: usize,
 }
 
-static CLEANUP_STATS: Mutex<CleanupHandoffStats> = Mutex::new(CleanupHandoffStats {
-    handed_off_count: 0,
-    completed_count: 0,
-    active_count: 0,
-});
+const CLEANUP_QUEUE_CAPACITY: usize = 4096;
+const MAX_CLEANUP_OVERFLOW_WORKERS: usize = 4;
 
-static CLEANUP_CHANNEL: OnceLock<std::sync::mpsc::SyncSender<Box<dyn Any + Send + 'static>>> =
-    OnceLock::new();
+#[derive(Default)]
+struct CleanupAccounting {
+    stats: Mutex<CleanupHandoffStats>,
+    overflow_workers: AtomicUsize,
+}
 
-fn cleanup_channel() -> &'static std::sync::mpsc::SyncSender<Box<dyn Any + Send + 'static>> {
+static CLEANUP_ACCOUNTING: OnceLock<Arc<CleanupAccounting>> = OnceLock::new();
+static CLEANUP_CHANNEL: OnceLock<std::sync::mpsc::SyncSender<CleanupTask>> = OnceLock::new();
+
+fn cleanup_accounting() -> &'static Arc<CleanupAccounting> {
+    CLEANUP_ACCOUNTING.get_or_init(|| Arc::new(CleanupAccounting::default()))
+}
+
+struct CleanupOverflowSlot {
+    accounting: Arc<CleanupAccounting>,
+}
+
+impl Drop for CleanupOverflowSlot {
+    fn drop(&mut self) {
+        self.accounting
+            .overflow_workers
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Own both destruction and its accounting, including when a failed thread spawn drops
+/// the captured closure on the caller. Scheduling a thread is never cleanup completion.
+struct CleanupTask {
+    value: Option<Box<dyn Any + Send + 'static>>,
+    accounting: Arc<CleanupAccounting>,
+    submitted_on: thread::ThreadId,
+    background: bool,
+    // Drop the permit after the payload's complete destruction path, including unwinding.
+    overflow_slot: Option<CleanupOverflowSlot>,
+}
+
+impl CleanupTask {
+    fn new<T: Send + 'static>(value: T, accounting: Arc<CleanupAccounting>) -> Self {
+        let value = Box::new(value);
+        {
+            let mut stats = accounting
+                .stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            stats.handed_off_count = stats.handed_off_count.saturating_add(1);
+            stats.active_count = stats.active_count.saturating_add(1);
+        }
+        Self {
+            value: Some(value),
+            accounting,
+            submitted_on: thread::current().id(),
+            background: false,
+            overflow_slot: None,
+        }
+    }
+
+    fn reserve_overflow_slot(&mut self) -> bool {
+        if self.overflow_slot.is_some() {
+            return true;
+        }
+        let workers = &self.accounting.overflow_workers;
+        let mut active = workers.load(Ordering::Acquire);
+        loop {
+            if active >= MAX_CLEANUP_OVERFLOW_WORKERS {
+                return false;
+            }
+            match workers.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => active = observed,
+            }
+        }
+        self.overflow_slot = Some(CleanupOverflowSlot {
+            accounting: Arc::clone(&self.accounting),
+        });
+        true
+    }
+}
+
+impl Drop for CleanupTask {
+    fn drop(&mut self) {
+        let value = self.value.take();
+        let inline = !self.background && thread::current().id() == self.submitted_on;
+        // Catch an unwinding payload panic so the shared worker can process its next item.
+        // The failed payload is never used again. Abort-profile panics and a panic while
+        // destroying the panic payload itself retain their ordinary Rust behavior.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value)));
+        {
+            let mut stats = self
+                .accounting
+                .stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if outcome.is_ok() {
+                stats.completed_count = stats.completed_count.saturating_add(1);
+            } else {
+                stats.failed_count = stats.failed_count.saturating_add(1);
+            }
+            if inline {
+                stats.inline_fallback_count = stats.inline_fallback_count.saturating_add(1);
+            }
+            stats.active_count = stats.active_count.saturating_sub(1);
+        }
+        if inline {
+            warn!(
+                overflow_slot = self.overflow_slot.is_some(),
+                "storage cleanup handoff unavailable; payload cleanup ran on its submitting thread"
+            );
+        }
+        if outcome.is_err() {
+            warn!("storage cleanup payload destructor panicked; cleanup did not complete");
+        }
+    }
+}
+
+fn run_cleanup_worker(rx: std::sync::mpsc::Receiver<CleanupTask>) {
+    while let Ok(mut item) = rx.recv() {
+        // A destructor may submit another payload from this same worker. Executing its
+        // later queued handoff is background work, not a synchronous caller fallback.
+        item.background = true;
+        drop(item);
+    }
+}
+
+fn start_cleanup_channel(
+    spawn: impl FnOnce(std::sync::mpsc::Receiver<CleanupTask>) -> std::io::Result<()>,
+) -> std::sync::mpsc::SyncSender<CleanupTask> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(CLEANUP_QUEUE_CAPACITY);
+    if let Err(error) = spawn(rx) {
+        warn!(%error, "storage cleanup worker failed to start; using bounded overflow handoff");
+    }
+    tx
+}
+
+fn cleanup_channel() -> &'static std::sync::mpsc::SyncSender<CleanupTask> {
     CLEANUP_CHANNEL.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Box<dyn Any + Send + 'static>>(4096);
-        let _ = thread::Builder::new()
-            .name("storage-cleanup-worker".to_string())
-            .spawn(move || {
-                while let Ok(item) = rx.recv() {
-                    drop(item);
-                    if let Ok(mut stats) = CLEANUP_STATS.lock() {
-                        stats.completed_count = stats.completed_count.saturating_add(1);
-                        stats.active_count = stats.active_count.saturating_sub(1);
-                    }
-                }
-            });
-        tx
+        start_cleanup_channel(|rx| {
+            thread::Builder::new()
+                .name("storage-cleanup-worker".to_owned())
+                .spawn(move || run_cleanup_worker(rx))
+                .map(|_worker| ())
+        })
     })
 }
 
-/// Hands off cleanup of an arbitrarily large allocated payload to the background cleanup
-/// worker so the caller thread does not stall performing deallocations after a timeout or refusal.
+fn dispatch_cleanup_task(
+    sender: &std::sync::mpsc::SyncSender<CleanupTask>,
+    task: CleanupTask,
+    spawn: impl FnOnce(CleanupTask) -> std::io::Result<()>,
+) {
+    let Err(
+        std::sync::mpsc::TrySendError::Full(mut task)
+        | std::sync::mpsc::TrySendError::Disconnected(mut task),
+    ) = sender.try_send(task)
+    else {
+        return;
+    };
+    if !task.reserve_overflow_slot() {
+        // There is no unbounded emergency queue or thread-per-refusal escape hatch.
+        // When all bounded workers are occupied, ownership still requires destruction.
+        drop(task);
+        return;
+    }
+    if let Err(error) = spawn(task) {
+        // Thread creation drops its captured task on failure. CleanupTask accounts for
+        // that actual inline destruction and releases the reserved overflow slot.
+        warn!(%error, "storage cleanup overflow worker failed to start");
+    }
+}
+
+/// Submit an allocated payload for background destruction after a timeout or refusal.
+///
+/// A full or disconnected 4096-item queue uses at most four overflow workers. If those
+/// workers are occupied or the OS refuses thread creation, destruction falls back to the
+/// submitting thread and is logged and counted; this exceptional path has no latency bound.
 pub fn handoff_cleanup<T: Send + 'static>(value: T) {
-    let boxed: Box<dyn Any + Send + 'static> = Box::new(value);
-    if let Ok(mut stats) = CLEANUP_STATS.lock() {
-        stats.handed_off_count = stats.handed_off_count.saturating_add(1);
-        stats.active_count = stats.active_count.saturating_add(1);
-    }
-    let sender = cleanup_channel();
-    if sender.try_send(boxed).is_err() {
-        let _ = thread::Builder::new()
-            .name("storage-cleanup-overflow".to_string())
-            .spawn(move || {
-                if let Ok(mut stats) = CLEANUP_STATS.lock() {
-                    stats.completed_count = stats.completed_count.saturating_add(1);
-                    stats.active_count = stats.active_count.saturating_sub(1);
-                }
-            });
-    }
+    let task = CleanupTask::new(value, Arc::clone(cleanup_accounting()));
+    dispatch_cleanup_task(cleanup_channel(), task, |task| {
+        thread::Builder::new()
+            .name("storage-cleanup-overflow".to_owned())
+            .spawn(move || drop(task))
+            .map(|_worker| ())
+    });
 }
 
 /// Snapshot of current cleanup handoff statistics.
 #[must_use]
 pub fn cleanup_handoff_stats() -> CleanupHandoffStats {
-    *CLEANUP_STATS
+    *cleanup_accounting()
+        .stats
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -6651,10 +7163,399 @@ pub fn drain_cleanup_handoffs_for_test() {
     let started = Instant::now();
     while Instant::now().duration_since(started) < Duration::from_secs(2) {
         let stats = cleanup_handoff_stats();
-        if stats.active_count == 0 && stats.completed_count >= stats.handed_off_count {
+        if stats.active_count == 0
+            && stats.completed_count.saturating_add(stats.failed_count) >= stats.handed_off_count
+        {
             return;
         }
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+mod cleanup_handoff_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    struct DropProbe {
+        tag: usize,
+        entered: mpsc::Sender<(usize, thread::ThreadId)>,
+        release: Option<mpsc::Receiver<()>>,
+        panics: bool,
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            let _ = self.entered.send((self.tag, thread::current().id()));
+            if let Some(release) = self.release.as_ref() {
+                // Disconnect also releases the probe if an assertion fails, so a negative
+                // control cannot leave a permanently blocked test thread.
+                let _ = release.recv();
+            }
+            assert!(!self.panics, "injected cleanup destructor panic");
+        }
+    }
+
+    fn receive<T>(receiver: &mpsc::Receiver<T>) -> T {
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("cleanup ownership observation")
+    }
+
+    fn stats(accounting: &CleanupAccounting) -> CleanupHandoffStats {
+        *accounting
+            .stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn assert_overflow_owns_payload(disconnected: bool) {
+        let accounting = Arc::new(CleanupAccounting::default());
+        // A live rendezvous receiver that is not waiting deterministically returns Full.
+        let (sender, receiver) = mpsc::sync_channel(0);
+        let _receiver_guard = if disconnected {
+            drop(receiver);
+            None
+        } else {
+            Some(receiver)
+        };
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (caller_tx, caller_rx) = mpsc::channel();
+        let (returned_tx, returned_rx) = mpsc::channel();
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let caller_accounting = Arc::clone(&accounting);
+        let caller = thread::spawn(move || {
+            caller_tx
+                .send(thread::current().id())
+                .expect("record submitting thread");
+            let task = CleanupTask::new(
+                DropProbe {
+                    tag: 0,
+                    entered: entered_tx,
+                    release: Some(release_rx),
+                    panics: false,
+                },
+                caller_accounting,
+            );
+            dispatch_cleanup_task(&sender, task, |task| {
+                let worker = thread::Builder::new().spawn(move || drop(task))?;
+                worker_tx.send(worker).expect("retain overflow worker");
+                Ok(())
+            });
+            returned_tx.send(()).expect("record handoff return");
+        });
+
+        let submitted_on = receive(&caller_rx);
+        let (tag, destroyed_on) = receive(&entered_rx);
+        assert_eq!(tag, 0);
+        assert_ne!(
+            destroyed_on, submitted_on,
+            "the send error must transfer its exact payload to the overflow worker"
+        );
+        receive(&returned_rx);
+        assert_eq!(
+            stats(&accounting),
+            CleanupHandoffStats {
+                handed_off_count: 1,
+                active_count: 1,
+                ..CleanupHandoffStats::default()
+            },
+            "a blocked destructor has not completed merely because handoff returned"
+        );
+        assert_eq!(accounting.overflow_workers.load(Ordering::Acquire), 1);
+        release_tx.send(()).expect("release destructor");
+        receive(&worker_rx).join().expect("overflow cleanup");
+        caller.join().expect("submitting thread");
+        assert_eq!(
+            stats(&accounting),
+            CleanupHandoffStats {
+                handed_off_count: 1,
+                completed_count: 1,
+                ..CleanupHandoffStats::default()
+            }
+        );
+        assert_eq!(accounting.overflow_workers.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cleanup_full_queue_transfers_the_payload_off_the_submitting_thread() {
+        assert_overflow_owns_payload(false);
+    }
+
+    #[test]
+    fn cleanup_disconnected_queue_transfers_the_payload_off_the_submitting_thread() {
+        assert_overflow_owns_payload(true);
+    }
+
+    #[test]
+    fn cleanup_spawn_failures_destroy_inline_and_release_accounting() {
+        let accounting = Arc::new(CleanupAccounting::default());
+        let sender = start_cleanup_channel(|receiver| {
+            drop(receiver);
+            Err(std::io::Error::other(
+                "injected shared-worker startup failure",
+            ))
+        });
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (caller_tx, caller_rx) = mpsc::channel();
+        let caller_accounting = Arc::clone(&accounting);
+        let caller = thread::spawn(move || {
+            caller_tx
+                .send(thread::current().id())
+                .expect("record submitting thread");
+            let task = CleanupTask::new(
+                DropProbe {
+                    tag: 0,
+                    entered: entered_tx,
+                    release: Some(release_rx),
+                    panics: false,
+                },
+                caller_accounting,
+            );
+            dispatch_cleanup_task(&sender, task, |task| {
+                // A failed Builder::spawn drops its captured task on this thread.
+                drop(task);
+                Err(std::io::Error::other(
+                    "injected overflow-worker startup failure",
+                ))
+            });
+        });
+
+        assert_eq!(receive(&entered_rx).1, receive(&caller_rx));
+        assert_eq!(stats(&accounting).completed_count, 0);
+        assert_eq!(stats(&accounting).active_count, 1);
+        assert_eq!(accounting.overflow_workers.load(Ordering::Acquire), 1);
+        release_tx.send(()).expect("release inline destructor");
+        caller.join().expect("failed-spawn caller");
+        assert_eq!(
+            stats(&accounting),
+            CleanupHandoffStats {
+                handed_off_count: 1,
+                completed_count: 1,
+                inline_fallback_count: 1,
+                ..CleanupHandoffStats::default()
+            }
+        );
+        assert_eq!(accounting.overflow_workers.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cleanup_overflow_cap_falls_back_inline_without_starting_another_worker() {
+        let accounting = Arc::new(CleanupAccounting::default());
+        let (sender, receiver) = mpsc::sync_channel(0);
+        drop(receiver);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let mut releases = Vec::new();
+        let mut workers = Vec::new();
+        for tag in 0..MAX_CLEANUP_OVERFLOW_WORKERS {
+            let (release_tx, release_rx) = mpsc::channel();
+            releases.push(release_tx);
+            let task = CleanupTask::new(
+                DropProbe {
+                    tag,
+                    entered: entered_tx.clone(),
+                    release: Some(release_rx),
+                    panics: false,
+                },
+                Arc::clone(&accounting),
+            );
+            dispatch_cleanup_task(&sender, task, |task| {
+                workers.push(thread::Builder::new().spawn(move || drop(task))?);
+                Ok(())
+            });
+            let (observed_tag, worker) = receive(&entered_rx);
+            assert_eq!(observed_tag, tag);
+            assert_ne!(worker, thread::current().id());
+        }
+        let (release_tx, release_rx) = mpsc::channel();
+        let (caller_tx, caller_rx) = mpsc::channel();
+        let caller_accounting = Arc::clone(&accounting);
+        let caller = thread::spawn(move || {
+            caller_tx
+                .send(thread::current().id())
+                .expect("record saturated submitting thread");
+            let task = CleanupTask::new(
+                DropProbe {
+                    tag: MAX_CLEANUP_OVERFLOW_WORKERS,
+                    entered: entered_tx,
+                    release: Some(release_rx),
+                    panics: false,
+                },
+                caller_accounting,
+            );
+            dispatch_cleanup_task(&sender, task, |_task| {
+                panic!("overflow cap must refuse another worker");
+            });
+        });
+        let (tag, destroyed_on) = receive(&entered_rx);
+        assert_eq!(tag, MAX_CLEANUP_OVERFLOW_WORKERS);
+        assert_eq!(destroyed_on, receive(&caller_rx));
+        assert_eq!(
+            stats(&accounting).active_count,
+            MAX_CLEANUP_OVERFLOW_WORKERS + 1
+        );
+        assert_eq!(stats(&accounting).completed_count, 0);
+        assert_eq!(
+            accounting.overflow_workers.load(Ordering::Acquire),
+            MAX_CLEANUP_OVERFLOW_WORKERS
+        );
+        release_tx
+            .send(())
+            .expect("release saturated inline cleanup");
+        caller.join().expect("saturated submitting thread");
+        for release in releases {
+            release.send(()).expect("release bounded overflow cleanup");
+        }
+        for worker in workers {
+            worker.join().expect("bounded overflow worker");
+        }
+        assert_eq!(
+            stats(&accounting),
+            CleanupHandoffStats {
+                handed_off_count: (MAX_CLEANUP_OVERFLOW_WORKERS + 1) as u64,
+                completed_count: (MAX_CLEANUP_OVERFLOW_WORKERS + 1) as u64,
+                inline_fallback_count: 1,
+                ..CleanupHandoffStats::default()
+            }
+        );
+        assert_eq!(accounting.overflow_workers.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cleanup_reentrant_handoff_is_queued_background_work_on_the_same_worker() {
+        struct OnDrop(Option<Box<dyn FnOnce() + Send>>);
+
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                if let Some(action) = self.0.take() {
+                    action();
+                }
+            }
+        }
+
+        let accounting = Arc::new(CleanupAccounting::default());
+        let mut worker = None;
+        let sender = start_cleanup_channel(|receiver| {
+            worker = Some(thread::Builder::new().spawn(move || run_cleanup_worker(receiver))?);
+            Ok(())
+        });
+        let (observed_tx, observed_rx) = mpsc::channel();
+        let nested_sender = sender.clone();
+        let nested_accounting = Arc::clone(&accounting);
+        let task = CleanupTask::new(
+            OnDrop(Some(Box::new(move || {
+                let submitted_on = thread::current().id();
+                let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let observed_returned = Arc::clone(&returned);
+                let nested_task = CleanupTask::new(
+                    OnDrop(Some(Box::new(move || {
+                        let _ = observed_tx.send((
+                            observed_returned.load(Ordering::Acquire),
+                            submitted_on,
+                            thread::current().id(),
+                        ));
+                    }))),
+                    nested_accounting,
+                );
+                dispatch_cleanup_task(&nested_sender, nested_task, |_task| {
+                    panic!("the shared worker's nested handoff must fit in its queue");
+                });
+                returned.store(true, Ordering::Release);
+            }))),
+            Arc::clone(&accounting),
+        );
+        dispatch_cleanup_task(&sender, task, |_task| {
+            panic!("empty shared queue must accept the outer task");
+        });
+        let (returned_before_drop, submitted_on, destroyed_on) = receive(&observed_rx);
+        assert!(
+            returned_before_drop,
+            "nested handoff must return before destruction"
+        );
+        assert_eq!(submitted_on, destroyed_on);
+        assert_ne!(destroyed_on, thread::current().id());
+        drop(sender);
+        worker
+            .expect("shared worker started")
+            .join()
+            .expect("shared worker completed the nested cleanup");
+        assert_eq!(
+            stats(&accounting),
+            CleanupHandoffStats {
+                handed_off_count: 2,
+                completed_count: 2,
+                ..CleanupHandoffStats::default()
+            },
+            "later queued work is not an inline fallback even when its submitter is the worker"
+        );
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn cleanup_worker_counts_panicking_drop_as_failure_and_continues() {
+        let accounting = Arc::new(CleanupAccounting::default());
+        let mut worker = None;
+        let sender = start_cleanup_channel(|receiver| {
+            worker = Some(thread::Builder::new().spawn(move || run_cleanup_worker(receiver))?);
+            Ok(())
+        });
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let panic_task = CleanupTask::new(
+            DropProbe {
+                tag: 0,
+                entered: entered_tx.clone(),
+                release: None,
+                panics: true,
+            },
+            Arc::clone(&accounting),
+        );
+        dispatch_cleanup_task(&sender, panic_task, |_task| {
+            panic!("empty shared queue must accept the first task");
+        });
+        let next_task = CleanupTask::new(
+            DropProbe {
+                tag: 1,
+                entered: entered_tx,
+                release: Some(release_rx),
+                panics: false,
+            },
+            Arc::clone(&accounting),
+        );
+        dispatch_cleanup_task(&sender, next_task, |_task| {
+            panic!("shared queue must remain connected after a payload panic");
+        });
+        let (first_tag, first_worker) = receive(&entered_rx);
+        let (next_tag, next_worker) = receive(&entered_rx);
+        assert_eq!((first_tag, next_tag), (0, 1));
+        assert_eq!(first_worker, next_worker);
+        assert_ne!(next_worker, thread::current().id());
+        assert_eq!(
+            stats(&accounting),
+            CleanupHandoffStats {
+                handed_off_count: 2,
+                failed_count: 1,
+                active_count: 1,
+                ..CleanupHandoffStats::default()
+            }
+        );
+        release_tx.send(()).expect("release next destructor");
+        drop(sender);
+        worker
+            .expect("shared worker started")
+            .join()
+            .expect("shared cleanup worker survives unwinding payload panic");
+        assert_eq!(
+            stats(&accounting),
+            CleanupHandoffStats {
+                handed_off_count: 2,
+                completed_count: 1,
+                failed_count: 1,
+                ..CleanupHandoffStats::default()
+            }
+        );
     }
 }
 
@@ -7077,6 +7978,9 @@ pub struct IslandConservationBreach {
     pub recorded_population: i64,
     /// Biological births recorded at this tick (origin = 'born').
     pub births: i64,
+    /// Local non-migrant injections counted in this interval.
+    #[serde(default)]
+    pub local_injections: i64,
     /// Deaths recorded at this tick.
     pub deaths: i64,
     /// Immigrations arriving at this island before this tick.
@@ -7085,15 +7989,68 @@ pub struct IslandConservationBreach {
     pub emigrations: i64,
 }
 
+/// Retained summary coverage for one island. An interval needs two observed endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IslandConservationCoverage {
+    /// Stable island identity within the selected run.
+    pub island_id: u32,
+    /// Number of retained population summaries.
+    pub summary_count: usize,
+    /// Earliest and latest observed summaries, absent on an empty island.
+    pub first_tick: Option<u64>,
+    /// Last observed summary tick.
+    pub last_tick: Option<u64>,
+    /// Reasons this island cannot contribute a complete verification.
+    pub gaps: Vec<ConservationCoverageGap>,
+}
+
+/// Missing evidence is distinct from a measured population discrepancy.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConservationCoverageGap {
+    /// Fewer than two summaries establish no measurable interval.
+    NoInterval,
+    /// This island lacks a retained configuration from a configured archipelago.
+    MissingConfiguration,
+    /// Evidence claims an island absent from the recorder's declared roster.
+    UndeclaredIsland,
+    /// A per-tick recorder failed to retain its promised 1..=terminal sequence.
+    IncompleteRecordedTicks,
+}
+
+#[derive(Deserialize)]
+struct ConservationRecording {
+    schema: String,
+    barrier_interval: u64,
+    ticks: u64,
+    science_storage: String,
+    island_count: usize,
+    islands: Vec<ConservationRecordingIsland>,
+}
+
+#[derive(Deserialize)]
+struct ConservationRecordingIsland {
+    id: IslandId,
+}
+
 /// Result of auditing population conservation across every island and barrier (bd-16g.5.5.5).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArchipelagoConservationAudit {
-    /// True if conservation held for all islands across all checked ticks.
+    /// True when every expected island has sufficient coverage and every measured interval closes.
     pub passed: bool,
-    /// Total distinct islands verified.
+    /// Distinct islands with at least one measured interval.
     pub total_islands_checked: usize,
+    /// Required per-tick horizon only when the original recorder declared this contract.
+    #[serde(default)]
+    pub required_terminal_tick: Option<u64>,
+    /// Per-island coverage, including configured islands with no recorded summaries.
+    #[serde(default)]
+    pub coverage: Vec<IslandConservationCoverage>,
     /// Total barrier / summary steps verified.
     pub total_ticks_checked: usize,
+    /// Local injections counted across all audited intervals (baseline excluded).
+    #[serde(default)]
+    pub local_injections: i64,
     /// Any conservation breaches detected.
     pub breaches: Vec<IslandConservationBreach>,
 }
@@ -7165,6 +8122,25 @@ pub struct PersistedAncestryDeath {
     pub agent_uid: AgentUid,
     /// The exact cause recorded by the live run.
     pub cause: DeathCause,
+}
+
+/// Complete retained ancestry inputs for one population in a finished run.
+///
+/// Agent identities and parent edges are local to `island_id`. This ledger never combines
+/// bare agent UIDs across islands. A retained migration involving the selected island is
+/// refused: births and deaths alone cannot establish the fate or ancestry of migrants.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PersistedAncestryLedger {
+    /// Selected run shared by all returned evidence.
+    pub run_id: RunId,
+    /// Selected population shared by all returned agent and parent identities.
+    pub island_id: IslandId,
+    /// Last retained summary or lifecycle tick in this island; zero for an empty ledger.
+    pub latest_tick: u64,
+    /// All retained arrivals, ordered by `(tick, agent_uid)`.
+    pub births: Vec<PersistedAncestryBirth>,
+    /// All retained deaths, ordered by `(tick, agent_uid)`.
+    pub deaths: Vec<PersistedAncestryDeath>,
 }
 
 /// Rebuild an ancestry graph from a run database alone.
@@ -7250,10 +8226,53 @@ pub fn trace_locus<C: BrainFamilyCodec>(
 pub struct PersistedReplayEvent {
     /// Simulation tick of the event.
     pub tick: u64,
-    /// Sequence within the tick.
+    /// Island that emitted the event. Agent identities are local to this island.
+    ///
+    /// This comes from the persisted row, not from the agent UID or payload. It is
+    /// required on decode because an omitted island cannot be inferred safely.
+    pub island_id: IslandId,
+    /// Sequence within this island's tick.
     pub seq: u64,
     /// Complete decoded replay event.
     pub event: ReplayEvent,
+}
+
+/// Resume a replay timeline at a verified row in the finished run and selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayTimelineCursor {
+    /// Original tick window and island selection.
+    pub selection: RunEventSelection,
+    /// Tick of the last returned row.
+    pub tick: u64,
+    /// Island of the last returned row.
+    pub island_id: IslandId,
+    /// Per-tick, per-island sequence of the last returned row.
+    pub seq: u64,
+    /// BLAKE3 of the manifest digest, selection and complete decoded row.
+    pub evidence_digest: String,
+}
+
+impl ReplayTimelineCursor {
+    fn for_event(
+        selection: RunEventSelection,
+        manifest_digest: &str,
+        event: &PersistedReplayEvent,
+    ) -> Result<Self, StorageError> {
+        let bytes = serde_json::to_vec(&(manifest_digest, selection, event)).map_err(|error| {
+            StorageError::InvalidData {
+                context: "replay_timeline.cursor",
+                reason: error.to_string(),
+            }
+        })?;
+        Ok(Self {
+            selection,
+            tick: event.tick,
+            island_id: event.island_id,
+            seq: event.seq,
+            evidence_digest: blake3::hash(&bytes).to_hex().to_string(),
+        })
+    }
 }
 
 /// One directed interaction edge: who did what to whom, and where.
@@ -7468,6 +8487,14 @@ pub struct CheckpointRetentionUsage {
     pub count: u64,
     /// Retained UTF-8 bytes across checkpoint fields.
     pub bytes: u64,
+}
+
+/// Immutable checkpoint rows have a single leased writer. Keep both quota scopes
+/// together so every producer and capacity report observes the same committed totals.
+#[derive(Clone, Copy)]
+struct RetainedCheckpointTotals {
+    run: CheckpointRetentionUsage,
+    database: CheckpointRetentionUsage,
 }
 
 impl PersistedCheckpointRecord {
@@ -7975,6 +9002,82 @@ struct StorageBuffer {
     archive_spaces: Vec<ArchiveSpaceRow>,
     #[serde(default)]
     archive_cells: Vec<ArchiveCellRow>,
+}
+
+/// Immutable science rows for a transaction. An apply can retry against the same
+/// owner-held rows until its commit succeeds and the owner drains that prefix.
+#[derive(Clone, Copy)]
+struct StorageBufferRows<'a> {
+    ticks: &'a [TickRow],
+    metrics: &'a [MetricRow],
+    events: &'a [EventRow],
+    agents: &'a [AgentRow],
+    births: &'a [BirthRow],
+    deaths: &'a [DeathRow],
+    replay_events: &'a [ReplayEventRow],
+    run_events: &'a [RunEventRow],
+    genomes: &'a [GenomeRow],
+    migrations: &'a [MigrationRow],
+    archive_spaces: &'a [ArchiveSpaceRow],
+    archive_cells: &'a [ArchiveCellRow],
+}
+
+impl<'a> From<&'a StorageBuffer> for StorageBufferRows<'a> {
+    fn from(buffer: &'a StorageBuffer) -> Self {
+        Self {
+            ticks: &buffer.ticks,
+            metrics: &buffer.metrics,
+            events: &buffer.events,
+            agents: &buffer.agents,
+            births: &buffer.births,
+            deaths: &buffer.deaths,
+            replay_events: &buffer.replay_events,
+            run_events: &buffer.run_events,
+            genomes: &buffer.genomes,
+            migrations: &buffer.migrations,
+            archive_spaces: &buffer.archive_spaces,
+            archive_cells: &buffer.archive_cells,
+        }
+    }
+}
+
+impl StorageBufferRows<'_> {
+    fn prefix(self, span: BufferedBatchSpan) -> Self {
+        Self {
+            ticks: &self.ticks[..span.ticks],
+            metrics: &self.metrics[..span.metrics],
+            events: &self.events[..span.events],
+            agents: &self.agents[..span.agents],
+            births: &self.births[..span.births],
+            deaths: &self.deaths[..span.deaths],
+            replay_events: &self.replay_events[..span.replay_events],
+            run_events: &self.run_events[..span.run_events],
+            genomes: &self.genomes[..span.genomes],
+            migrations: &self.migrations[..span.migrations],
+            archive_spaces: &self.archive_spaces[..span.archive_spaces],
+            archive_cells: &self.archive_cells[..span.archive_cells],
+        }
+    }
+
+    fn row_count(&self) -> usize {
+        self.ticks.len()
+            + self.metrics.len()
+            + self.events.len()
+            + self.agents.len()
+            + self.births.len()
+            + self.deaths.len()
+            + self.replay_events.len()
+            + self
+                .replay_events
+                .iter()
+                .filter(|event| event.agent_uid.is_some() && event.counterpart.is_some())
+                .count()
+            + self.run_events.len()
+            + self.genomes.len()
+            + self.migrations.len()
+            + self.archive_spaces.len()
+            + self.archive_cells.len()
+    }
 }
 
 /// Per-batch row counts inside [`StorageBuffer`], enabling one-batch
@@ -8635,15 +9738,6 @@ mod outbox_encoding {
 }
 
 #[derive(Debug)]
-struct RecoveredOutboxBatch {
-    run_id: RunId,
-    batch_id: PersistenceBatchId,
-    tick: u64,
-    payload_digest: String,
-    storage: StorageBuffer,
-}
-
-#[derive(Debug)]
 struct FlushAttemptError {
     source: FrankenError,
     commit_state: FailureCommitState,
@@ -8745,23 +9839,7 @@ impl StorageBuffer {
 
     /// Total buffered rows across every table, for degraded-close reporting.
     fn row_count(&self) -> usize {
-        self.ticks.len()
-            + self.metrics.len()
-            + self.events.len()
-            + self.agents.len()
-            + self.births.len()
-            + self.deaths.len()
-            + self.replay_events.len()
-            + self
-                .replay_events
-                .iter()
-                .filter(|event| event.agent_uid.is_some() && event.counterpart.is_some())
-                .count()
-            + self.run_events.len()
-            + self.genomes.len()
-            + self.migrations.len()
-            + self.archive_spaces.len()
-            + self.archive_cells.len()
+        StorageBufferRows::from(self).row_count()
     }
 
     fn clear(&mut self) {
@@ -10285,6 +11363,113 @@ fn require_island_zero_science_for_run(
     Ok(())
 }
 
+/// Resolve scientific scope inside a read transaction or finished-run lease.
+fn select_science_island_for_run(
+    connection: &Connection,
+    run_id: RunId,
+    island: Option<IslandId>,
+    context: &'static str,
+) -> Result<IslandId, StorageError> {
+    let Some(island_id) = island else {
+        require_island_zero_science_for_run(connection, run_id, context)?;
+        return Ok(IslandId(0));
+    };
+    let evidence = connection.query_with_params(
+        "SELECT island_id FROM islands WHERE run_id = ?1 AND island_id = ?2
+         UNION SELECT island_id FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2
+         UNION SELECT island_id FROM metrics WHERE run_id = ?1 AND island_id = ?2
+         UNION SELECT island_id FROM run_events WHERE run_id = ?1 AND island_id = ?2
+         LIMIT 1",
+        &[sqlite_run_id(run_id), i64::from(island_id.0).into()],
+    )?;
+    if evidence.is_empty() {
+        return Err(StorageError::InvalidData {
+            context,
+            reason: format!(
+                "island {} has no retained configuration or metric/tick/narrative evidence in run {run_id}",
+                island_id.0,
+            ),
+        });
+    }
+    Ok(island_id)
+}
+
+fn max_tick_for_run_island(
+    connection: &Connection,
+    run_id: RunId,
+    island: IslandId,
+) -> Result<Option<u64>, StorageError> {
+    let row = connection.query_row_with_params(
+        "SELECT MAX(tick) FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2",
+        &[sqlite_run_id(run_id), i64::from(island.0).into()],
+    )?;
+    decode::<Option<i64>>(&row, 0, "tick_summaries.max_tick")?
+        .map(|tick| checked_u64("tick_summaries.max_tick", tick))
+        .transpose()
+}
+
+/// The caller holds a finished-run lease, so metadata and payload cannot change between reads.
+fn metric_endpoint_configuration(
+    connection: &Connection,
+    run_id: RunId,
+    island: IslandId,
+) -> Result<Option<(scriptbots_core::ScriptBotsConfig, String)>, StorageError> {
+    const MAX_CONFIG_BYTES: i64 = 1_048_576;
+    let invalid = |reason: String| StorageError::InvalidData {
+        context: "metric_endpoint.island_configuration",
+        reason,
+    };
+    let metadata = connection.query_with_params(
+        "SELECT length(CAST(config_hash AS BLOB)), length(CAST(config_json AS BLOB)) FROM islands
+         WHERE run_id = ?1 AND island_id = ?2 LIMIT 2",
+        &[sqlite_run_id(run_id), i64::from(island.0).into()],
+    )?;
+    if metadata.is_empty() {
+        return Ok(None);
+    }
+    let [row] = metadata.as_slice() else {
+        return Err(invalid("expected one retained construction record".to_owned()));
+    };
+    let size: i64 = decode(row, 1, "islands.config_json.bytes")?;
+    if !(1..=MAX_CONFIG_BYTES).contains(&size) {
+        return Err(invalid(format!(
+            "construction configuration has {size} bytes; expected 1..={MAX_CONFIG_BYTES}"
+        )));
+    }
+    let hash_size: i64 = decode(row, 0, "islands.config_hash.bytes")?;
+    let expected_hash_size = i64::from(u64::BITS / u8::BITS);
+    if hash_size != expected_hash_size {
+        return Err(invalid(format!(
+            "construction hash has {hash_size} bytes; expected {expected_hash_size}"
+        )));
+    }
+    let payload = connection.query_row_with_params(
+        "SELECT config_hash, config_json FROM islands WHERE run_id = ?1 AND island_id = ?2",
+        &[sqlite_run_id(run_id), i64::from(island.0).into()],
+    )?;
+    let hash: Vec<u8> = decode(&payload, 0, "islands.config_hash")?;
+    let hash: [u8; 8] = hash.try_into().map_err(|_| {
+        invalid("construction hash differs from its admitted byte length".to_owned())
+    })?;
+    let json: String = decode(&payload, 1, "islands.config_json")?;
+    let config: scriptbots_core::ScriptBotsConfig =
+        serde_json::from_str(&json).map_err(|error| invalid(error.to_string()))?;
+    config.validate().map_err(|error| invalid(error.to_string()))?;
+    let canonical = serde_json::to_vec(&config).map_err(|error| invalid(error.to_string()))?;
+    let computed = canonical
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    if computed != u64::from_be_bytes(hash) || canonical != json.as_bytes() {
+        return Err(invalid(
+            "effective configuration is noncanonical or disagrees with its construction hash"
+                .to_owned(),
+        ));
+    }
+    Ok(Some((config, blake3::hash(&canonical).to_hex().to_string())))
+}
+
 fn metrics_at_tick_for_run(
     connection: &Connection,
     run_id: RunId,
@@ -10352,6 +11537,72 @@ pub struct StorageReader {
     _finished_run_lease: Option<FinishedRunReaderLease>,
 }
 
+/// Borrowed, explicitly island-scoped detector-input reader over one finished run.
+///
+/// Construction validates the selected island's retained configuration. The first page
+/// validates its complete stream and caches that immutable binding; later pages retain
+/// bounded result allocation without rescanning the whole history. Other islands are
+/// never merged into this stream. Database execution time remains unbounded.
+pub struct FinishedIslandNarrativeInputs<'reader> {
+    reader: &'reader StorageReader,
+    island_id: IslandId,
+    island_config_hash: u64,
+    island_config_digest: String,
+    binding: OnceLock<NarrativeInputBindingV1>,
+}
+
+impl FinishedIslandNarrativeInputs<'_> {
+    /// Read the next bounded page, refusing cursors from another island or source cut.
+    pub fn page_v1(
+        &self,
+        after: Option<&IslandNarrativeInputCursorV1>,
+        record_limit: usize,
+        required_complete_history: u64,
+    ) -> Result<IslandNarrativeInputPageV1, StorageError> {
+        if record_limit == 0 || record_limit > MAX_STORAGE_QUERY_PAGE {
+            return Err(NarrativeInputStreamError::InvalidPageSize {
+                limit: record_limit,
+                max: MAX_STORAGE_QUERY_PAGE,
+            }
+            .into());
+        }
+        let stream = self.reader.narrative_input_binding_for_scope(
+            required_complete_history,
+            Some(self.island_id),
+            &self.binding,
+        )?;
+        let binding = IslandNarrativeInputBindingV1 {
+            island_id: self.island_id,
+            island_config_hash: self.island_config_hash,
+            island_config_digest: self.island_config_digest.clone(),
+            stream,
+        };
+        if let Some(cursor) = after
+            && cursor.binding != binding
+        {
+            return Err(NarrativeInputStreamError::CursorIslandMismatch {
+                island: self.island_id,
+                tick: cursor.input.tick,
+            }
+            .into());
+        }
+        let page = self.reader.narrative_input_page_for_scope(
+            after.map(|cursor| &cursor.input),
+            record_limit,
+            binding.stream.clone(),
+            Some(self.island_id),
+        )?;
+        Ok(IslandNarrativeInputPageV1 {
+            next_after: page.next_after.map(|input| IslandNarrativeInputCursorV1 {
+                binding: binding.clone(),
+                input,
+            }),
+            binding,
+            inputs: page.inputs,
+        })
+    }
+}
+
 /// A run-scoped endpoint view borrowing one finished reader's connection and file lease.
 ///
 /// Select it with [`StorageReader::select_finished_run`]. Several views can inspect different
@@ -10376,9 +11627,176 @@ impl FinishedRunView<'_> {
         load_run_manifest(self.connection, self.run_id)
     }
 
+    /// Newest samples of one named metric in one population, returned chronologically.
+    /// Filtering precedes the sample limit. A lookahead row identifies older retained samples.
+    pub fn named_metric_history(
+        &self,
+        name: &str,
+        island: Option<IslandId>,
+        limit: usize,
+    ) -> Result<RecentMetricPage, StorageError> {
+        let bound = checked_query_limit("metric_history.limit", limit)?;
+        if limit == 0 {
+            return Err(StorageError::InvalidData {
+                context: "metric_history.limit",
+                reason: "a history requires a positive sample limit".to_owned(),
+            });
+        }
+        let island_id = select_science_island_for_run(
+            self.connection,
+            self.run_id,
+            island,
+            "metric_history.island_scope",
+        )?;
+        let rows = self.connection.query_with_params(
+            "SELECT tick, value FROM metrics WHERE run_id = ?1 AND island_id = ?2 AND name = ?3
+             ORDER BY tick DESC LIMIT ?4",
+            &[
+                sqlite_run_id(self.run_id),
+                i64::from(island_id.0).into(),
+                name.into(),
+                (bound + 1).into(),
+            ],
+        )?;
+        let truncated = rows.len() > limit;
+        let mut readings = Vec::with_capacity(rows.len().min(limit));
+        for row in rows.into_iter().take(limit) {
+            let tick = checked_u64("metrics.tick", decode(&row, 0, "metrics.tick")?)?;
+            let value: f64 = decode(&row, 1, "metrics.value")?;
+            if !value.is_finite() {
+                return Err(StorageError::InvalidData {
+                    context: "metrics.value",
+                    reason: format!("metric {name:?} at tick {tick} is not finite"),
+                });
+            }
+            readings.push(PersistedMetric {
+                tick,
+                name: name.to_owned(),
+                value,
+            });
+        }
+        readings.reverse();
+        Ok(RecentMetricPage {
+            run_id: self.run_id,
+            island_id,
+            row_limit: limit,
+            truncated,
+            readings,
+        })
+    }
+
     /// Return the maximum durable tick in this run.
     pub fn max_tick(&self) -> Result<Option<u64>, StorageError> {
         max_tick_for_run(self.connection, self.run_id)
+    }
+
+    /// Last retained summary tick for one explicit island, or for an island-zero-only run.
+    ///
+    /// An unknown explicit island is refused. A known island with no summaries returns
+    /// `None`; the terminal tick of another population never substitutes for it.
+    pub fn max_tick_for_island(
+        &self,
+        island: Option<IslandId>,
+    ) -> Result<Option<u64>, StorageError> {
+        let island = select_science_island_for_run(
+            self.connection,
+            self.run_id,
+            island,
+            "metric_endpoint.island_scope",
+        )?;
+        max_tick_for_run_island(self.connection, self.run_id, island)
+    }
+
+    /// Read a complete, bounded metric endpoint with explicit population provenance.
+    ///
+    /// An omitted island keeps the scalar reader's complete-run island-zero guard.
+    /// Explicit selection, including zero, requires retained evidence in this exact run.
+    /// Filtering precedes the row cap and a lookahead row refuses incomplete endpoints.
+    /// The finished-run lease binds scope, terminal tick, configuration and metric rows
+    /// to one immutable database; no additional connection or reader lease is acquired.
+    /// This bounds returned rows and configuration bytes, not SQL execution time.
+    pub fn metric_endpoint(
+        &self,
+        tick: u64,
+        limit: usize,
+        island: Option<IslandId>,
+    ) -> Result<MetricEndpoint, StorageError> {
+        let tick_sql = encode_u64("metric_endpoint.tick", tick)?;
+        let limit_sql = checked_query_limit("metric_endpoint.limit", limit)?;
+        if limit == 0 {
+            return Err(StorageError::InvalidData {
+                context: "metric_endpoint.limit",
+                reason: "a complete endpoint requires a positive row limit".to_owned(),
+            });
+        }
+        let island_id = select_science_island_for_run(
+            self.connection,
+            self.run_id,
+            island,
+            "metric_endpoint.island_scope",
+        )?;
+        let rows = self.connection.query_with_params(
+            "SELECT name, value FROM metrics
+             WHERE run_id = ?1 AND island_id = ?2 AND tick = ?3
+             ORDER BY name ASC LIMIT ?4",
+            &[
+                sqlite_run_id(self.run_id),
+                i64::from(island_id.0).into(),
+                tick_sql.into(),
+                (limit_sql + 1).into(),
+            ],
+        )?;
+        if rows.len() > limit {
+            return Err(StorageError::InvalidData {
+                context: "metric_endpoint.limit",
+                reason: format!(
+                    "island {} at tick {tick} contains more than {limit} metrics; refusing an incomplete endpoint",
+                    island_id.0,
+                ),
+            });
+        }
+        let readings = rows
+            .into_iter()
+            .map(|row| {
+                let name: String = decode(&row, 0, "metrics.name")?;
+                let value: f64 = decode(&row, 1, "metrics.value")?;
+                if !value.is_finite() {
+                    return Err(StorageError::InvalidData {
+                        context: "metrics.value",
+                        reason: format!("metric {name:?} at tick {tick} is not finite"),
+                    });
+                }
+                Ok(PersistedMetric { tick, name, value })
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        let configuration = metric_endpoint_configuration(self.connection, self.run_id, island_id)?;
+        let uses_run_configuration = if configuration.is_none() && island_id == IslandId(0) {
+            match require_island_zero_science_for_run(
+                self.connection,
+                self.run_id,
+                "metric_endpoint.configuration_scope",
+            ) {
+                Ok(()) => load_run_manifest(self.connection, self.run_id)?.manifest_schema_version != 0,
+                Err(StorageError::InvalidData {
+                    context: "metric_endpoint.configuration_scope",
+                    ..
+                }) => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        let (island_config, island_config_digest) = configuration
+            .map_or((None, None), |(config, digest)| (Some(config), Some(digest)));
+        Ok(MetricEndpoint {
+            run_id: self.run_id,
+            island_id,
+            terminal_tick: max_tick_for_run_island(self.connection, self.run_id, island_id)?,
+            readings,
+            island_config,
+            island_config_digest,
+            uses_run_configuration,
+        })
     }
 
     /// Read a complete exact-tick metric set, preserving the island and row-limit refusals of
@@ -10400,11 +11818,45 @@ impl FinishedRunView<'_> {
     }
 }
 
+fn run_catalog_entries(
+    connection: &Connection,
+    rows: &[Row],
+) -> Result<Vec<RunCatalogEntry>, StorageError> {
+    rows.iter()
+        .map(|row| {
+            let run_id = decode_run_id(row, 0, "runs.run_id")?;
+            let progress_run_id: Option<String> = decode(row, 1, "storage_progress.run_id")?;
+            let progress_singleton: Option<i64> = decode(row, 2, "storage_progress.singleton")?;
+            let run_id_text = run_id.to_string();
+            if progress_run_id.as_deref() != Some(run_id_text.as_str())
+                || progress_singleton != Some(1)
+            {
+                return Err(StorageError::InvalidData {
+                    context: "storage_progress",
+                    reason: format!("run {run_id} lacks a canonical singleton progress row"),
+                });
+            }
+            let manifest = load_run_manifest(connection, run_id)?;
+            Ok(RunCatalogEntry {
+                run_id,
+                manifest_schema_version: manifest.manifest_schema_version,
+                experiment_id: manifest.experiment_id,
+                variant_id: manifest.variant_id,
+                scenario_id: manifest.scenario_id,
+                scenario_version: manifest.scenario_version,
+                started_at_unix_ms: manifest.started_at_unix_ms,
+                reproducible: manifest.reproducible,
+            })
+        })
+        .collect()
+}
+
 impl StorageReader {
     /// Read one result-bounded page of validated run identities, newest launch first.
     ///
-    /// This catalog is the discovery path for multi-run frontends. Callers then bind every
-    /// scientific query through [`Self::open_for_run`]. Page sizes share the storage-wide 4096-row
+    /// The catalog reads all supported schema versions without upgrading the database. Callers
+    /// can select a run for recovery or bind scientific queries on a current database through
+    /// [`Self::open_for_run`]. Page sizes share the storage-wide 4096-row
     /// ceiling, so browsing cannot materialize an arbitrarily large experiment database.
     /// That ceiling does not bound database execution time.
     pub fn catalog_page(
@@ -10423,7 +11875,7 @@ impl StorageReader {
         })?;
         let connection = open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let result = (|| {
-            Storage::validate_existing_scriptbots_schema(&connection)?;
+            Storage::validate_supported_existing_scriptbots_schema(&connection)?;
             let rows = connection.query_with_params(
                 "SELECT runs.run_id, storage_progress.run_id, storage_progress.singleton
                  FROM runs
@@ -10432,42 +11884,82 @@ impl StorageReader {
                  LIMIT ?1 OFFSET ?2",
                 &[limit.into(), offset.into()],
             )?;
-            rows.iter()
-                .map(|row| {
-                    let run_id = decode_run_id(row, 0, "runs.run_id")?;
-                    let progress_run_id: Option<String> =
-                        decode(row, 1, "storage_progress.run_id")?;
-                    let progress_singleton: Option<i64> =
-                        decode(row, 2, "storage_progress.singleton")?;
-                    let run_id_text = run_id.to_string();
-                    if progress_run_id.as_deref() != Some(run_id_text.as_str())
-                        || progress_singleton != Some(1)
-                    {
-                        return Err(StorageError::InvalidData {
-                            context: "storage_progress",
-                            reason: format!(
-                                "run {run_id} lacks a canonical singleton progress row"
-                            ),
-                        });
-                    }
-                    let manifest = load_run_manifest(&connection, run_id)?;
-                    Ok(RunCatalogEntry {
-                        run_id,
-                        manifest_schema_version: manifest.manifest_schema_version,
-                        experiment_id: manifest.experiment_id,
-                        variant_id: manifest.variant_id,
-                        scenario_id: manifest.scenario_id,
-                        scenario_version: manifest.scenario_version,
-                        started_at_unix_ms: manifest.started_at_unix_ms,
-                        reproducible: manifest.reproducible,
-                    })
-                })
-                .collect::<Result<Vec<_>, StorageError>>()
+            run_catalog_entries(&connection, &rows)
         })();
         let close_result = connection
             .close_without_checkpoint()
             .map_err(StorageError::from);
         let entries = result?;
+        close_result?;
+        Ok(entries)
+    }
+
+    /// Read the next catalog page strictly before a recorded (start time, run ID) key.
+    ///
+    /// Keys use the same descending launch-time/run-ID order as [`Self::catalog_page`].
+    /// Newer launches therefore cannot shift an already-returned row into the next page.
+    /// Each call binds one existing file identity and reads schema, identities and validated
+    /// manifests in one read-only transaction. Separate pages are separate observations;
+    /// this is metadata discovery, not a claim that a run is finished or durable.
+    ///
+    /// The result shares the 4096-row storage ceiling. A caller needing lookahead must
+    /// request that extra row within the ceiling. This bound does not limit database time.
+    pub fn catalog_page_after(
+        path: &str,
+        before: Option<(u64, RunId)>,
+        limit: usize,
+    ) -> Result<Vec<RunCatalogEntry>, StorageError> {
+        validate_durable_storage_path(path)?;
+        let limit = checked_query_limit("run_catalog.limit", limit)?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // A descriptor identity lease permits live readers without acquiring the writer's
+        // exclusive lock. The read transaction supplies this page's consistent observation.
+        let identity = ExistingStorageLease::open(path)?;
+        let connection = open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let result: Result<Vec<RunCatalogEntry>, StorageError> = (|| {
+            identity.bind_connection(&connection, path)?;
+            connection.execute("BEGIN DEFERRED")?;
+            Storage::validate_supported_existing_scriptbots_schema(&connection)?;
+            let rows = if let Some((started_at_unix_ms, run_id)) = before {
+                let started_at_hex = format!("{started_at_unix_ms:016x}");
+                connection.query_with_params(
+                    "SELECT runs.run_id, storage_progress.run_id, storage_progress.singleton
+                     FROM runs
+                     LEFT JOIN storage_progress USING (run_id)
+                     WHERE runs.started_at_unix_ms_hex < ?1
+                        OR (runs.started_at_unix_ms_hex = ?1 AND runs.run_id < ?2)
+                     ORDER BY runs.started_at_unix_ms_hex DESC, runs.run_id DESC
+                     LIMIT ?3",
+                    &[
+                        started_at_hex.as_str().into(),
+                        sqlite_run_id(run_id),
+                        limit.into(),
+                    ],
+                )?
+            } else {
+                connection.query_with_params(
+                    "SELECT runs.run_id, storage_progress.run_id, storage_progress.singleton
+                     FROM runs
+                     LEFT JOIN storage_progress USING (run_id)
+                     ORDER BY runs.started_at_unix_ms_hex DESC, runs.run_id DESC
+                     LIMIT ?1",
+                    &[limit.into()],
+                )?
+            };
+            let entries = run_catalog_entries(&connection, &rows)?;
+            identity.bind_connection(&connection, path)?;
+            Ok(entries)
+        })();
+        // Always release the read transaction and close without checkpointing, including
+        // refusals. Preserve the original validation error if BEGIN or a query failed.
+        let rollback_result = connection.execute("ROLLBACK").map_err(StorageError::from);
+        let close_result = connection
+            .close_without_checkpoint()
+            .map_err(StorageError::from);
+        let entries = result?;
+        rollback_result?;
         close_result?;
         Ok(entries)
     }
@@ -10831,6 +12323,18 @@ impl StorageReader {
             lease,
             run_id,
         })
+    }
+
+    /// Move this finished reader to another retained run while holding the
+    /// same immutable connection and file lease. Validation precedes mutation,
+    /// so an unavailable run leaves the previous selection and cache intact.
+    pub fn switch_finished_run(&mut self, run_id: RunId) -> Result<(), StorageError> {
+        let selected = Self::resolve_run_id(self.finished_connection()?, Some(run_id))?;
+        if selected != self.run_id {
+            self.run_id = selected;
+            let _ = self.narrative_input_binding_v1.take();
+        }
+        Ok(())
     }
 
     pub(crate) fn connection(&self) -> Result<&Connection, StorageError> {
@@ -12125,22 +13629,251 @@ impl StorageReader {
             .transpose()
     }
 
-    /// Load replay events in deterministic tick/sequence order.
+    /// Load replay events in deterministic tick/island/sequence order.
     pub fn load_replay_events(&self) -> Result<Vec<PersistedReplayEvent>, StorageError> {
         let rows = self
             .connection()?
             .query_with_params(REPLAY_EVENT_SELECT_ASCENDING, &[sqlite_run_id(self.run_id)])?;
-        let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            let replay_row = replay_event_row_from_query_row(&row)?;
-            let event = replay_event_from_row(&replay_row)?;
-            events.push(PersistedReplayEvent {
-                tick: checked_u64("replay_events.tick", replay_row.tick)?,
-                seq: checked_u64("replay_events.seq", replay_row.seq)?,
-                event,
-            });
+        rows.iter()
+            .map(persisted_replay_event_from_query_row)
+            .collect()
+    }
+
+    /// Visit a finished run's inclusive tick range in canonical tick/island/sequence order.
+    ///
+    /// Identity and text-byte metadata are read before payloads. Each payload query returns
+    /// at most `record_limit` rows and `page_text_byte_limit` bytes of stored scope, kind and
+    /// payload text. One extra metadata row detects an identity duplicate at a page boundary.
+    /// A single row larger than the byte budget is refused; it is never silently skipped.
+    /// These are query-result and caller-retention bounds, not an engine-memory or time limit.
+    ///
+    /// Every island is retained. Consumers requiring a single world must reject other islands.
+    /// Identity storage classes and integer domains are checked across the selected run before
+    /// range filtering. Only payloads inside the requested range are decoded; pass
+    /// `0..=i64::MAX` to inspect every payload. The immutable finished-run lease remains held.
+    /// A visitor may receive a valid prefix before an error, so callers must defer publishing
+    /// their result until this method succeeds. Visitor errors are returned unchanged.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one leased traversal binds bounded identity metadata to each exact payload page and preserves consumer errors"
+    )]
+    pub fn visit_finished_replay_event_range<E>(
+        &self,
+        first_tick: u64,
+        last_tick: u64,
+        record_limit: usize,
+        page_text_byte_limit: usize,
+        mut visitor: impl FnMut(PersistedReplayEvent) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<StorageError>,
+    {
+        if first_tick > last_tick {
+            return Err(E::from(StorageError::InvalidData {
+                context: "replay_event_range.ticks",
+                reason: "inclusive tick range is reversed".to_owned(),
+            }));
         }
-        Ok(events)
+        if record_limit == 0 || record_limit > MAX_STORAGE_QUERY_PAGE {
+            return Err(E::from(StorageError::InvalidData {
+                context: "replay_event_range.record_limit",
+                reason: format!("record limit must be in 1..={MAX_STORAGE_QUERY_PAGE}"),
+            }));
+        }
+        if page_text_byte_limit == 0 {
+            return Err(E::from(StorageError::InvalidData {
+                context: "replay_event_range.page_text_byte_limit",
+                reason: "page text byte limit must be nonzero".to_owned(),
+            }));
+        }
+        checked_i64(
+            "replay_event_range.page_text_byte_limit",
+            page_text_byte_limit,
+        )
+        .map_err(E::from)?;
+        let first = encode_u64("replay_event_range.first_tick", first_tick).map_err(E::from)?;
+        let last = encode_u64("replay_event_range.last_tick", last_tick).map_err(E::from)?;
+        let lookahead =
+            checked_i64("replay_event_range.lookahead", record_limit + 1).map_err(E::from)?;
+        let connection = self.finished_connection().map_err(E::from)?;
+        // SQLite affinity and CHECK(tick >= 0) alone do not prove an INTEGER storage
+        // class. Refuse malformed identities before range predicates can exclude them.
+        let invalid_identity = connection
+            .query_with_params(
+                "SELECT 1 FROM replay_events
+                 WHERE run_id = ?1 AND (
+                     typeof(tick) <> 'integer' OR tick < 0
+                     OR typeof(island_id) <> 'integer' OR island_id < 0 OR island_id > 4294967295
+                     OR typeof(seq) <> 'integer' OR seq < 0
+                 ) LIMIT 1",
+                &[sqlite_run_id(self.run_id)],
+            )
+            .map_err(StorageError::from)
+            .map_err(E::from)?;
+        if !invalid_identity.is_empty() {
+            return Err(E::from(StorageError::InvalidData {
+                context: "replay_event_range.identity",
+                reason: "selected run contains a replay identity outside its integer domain"
+                    .to_owned(),
+            }));
+        }
+        let mut after = (first - 1, 0_i64, 0_i64);
+        loop {
+            let rows = connection
+                .query_with_params(
+                    REPLAY_EVENT_RANGE_METADATA,
+                    &[
+                        sqlite_run_id(self.run_id),
+                        first.into(),
+                        last.into(),
+                        after.0.into(),
+                        after.1.into(),
+                        after.2.into(),
+                        lookahead.into(),
+                    ],
+                )
+                .map_err(StorageError::from)
+                .map_err(E::from)?;
+            let metadata =
+                replay_event_page_metadata(&rows, after, first, last).map_err(E::from)?;
+            if metadata.is_empty() {
+                return Ok(());
+            }
+            let mut admitted = 0_usize;
+            let mut bytes = 0_usize;
+            for row in metadata.iter().take(record_limit) {
+                if row.text_bytes > page_text_byte_limit - bytes {
+                    if admitted == 0 {
+                        return Err(E::from(StorageError::InvalidData {
+                            context: "replay_event_range.page_text_byte_limit",
+                            reason: format!(
+                                "event {:?} needs {} text bytes, exceeding the {page_text_byte_limit}-byte page budget",
+                                row.identity(),
+                                row.text_bytes
+                            ),
+                        }));
+                    }
+                    break;
+                }
+                bytes += row.text_bytes;
+                admitted += 1;
+            }
+            let end = metadata[admitted - 1].identity();
+            let bound = checked_i64("replay_event_range.admitted", admitted).map_err(E::from)?;
+            let mut observed = 0_usize;
+            self.visit_finished_rows_with_params(
+                REPLAY_EVENT_RANGE_PAYLOADS,
+                &[
+                    sqlite_run_id(self.run_id),
+                    first.into(),
+                    last.into(),
+                    after.0.into(),
+                    after.1.into(),
+                    after.2.into(),
+                    end.0.into(),
+                    end.1.into(),
+                    end.2.into(),
+                    bound.into(),
+                ],
+                |row| {
+                    let identity = (
+                        decode::<i64>(row, 0, "replay_events.tick")?,
+                        decode::<i64>(row, 11, "replay_events.island_id")?,
+                        decode::<i64>(row, 1, "replay_events.seq")?,
+                    );
+                    let text_bytes = checked_usize(
+                        "replay_event_range.text_bytes",
+                        decode(row, 12, "replay_event_range.text_bytes")?,
+                    )?;
+                    if observed >= admitted
+                        || metadata[observed].identity() != identity
+                        || metadata[observed].text_bytes != text_bytes
+                    {
+                        return Err(StorageError::InvalidData {
+                            context: "replay_event_range.payload_identity",
+                            reason: format!(
+                                "payload {identity:?} differs from its admitted metadata"
+                            ),
+                        });
+                    }
+                    let event = persisted_replay_event_from_query_row(row)?;
+                    observed += 1;
+                    Ok(event)
+                },
+                &mut visitor,
+            )?;
+            if observed != admitted {
+                return Err(E::from(StorageError::InvalidData {
+                    context: "replay_event_range.payload_identity",
+                    reason: format!("admitted {admitted} identities but read {observed} payloads"),
+                }));
+            }
+            after = end;
+        }
+    }
+
+    /// Traverse a leased finished run without retaining the complete decoded history.
+    fn visit_finished_replay_events<E>(
+        &self,
+        visitor: impl FnMut(PersistedReplayEvent) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<StorageError>,
+    {
+        self.visit_finished_rows(
+            REPLAY_EVENT_SELECT_ASCENDING,
+            persisted_replay_event_from_query_row,
+            visitor,
+        )
+    }
+
+    fn visit_finished_rows<T, E>(
+        &self,
+        sql: &str,
+        decode_row: impl Fn(&Row) -> Result<T, StorageError>,
+        visitor: impl FnMut(T) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<StorageError>,
+    {
+        self.visit_finished_rows_with_params(
+            sql,
+            &[sqlite_run_id(self.run_id)],
+            decode_row,
+            visitor,
+        )
+    }
+
+    fn visit_finished_rows_with_params<T, E>(
+        &self,
+        sql: &str,
+        params: &[SqliteValue],
+        mut decode_row: impl FnMut(&Row) -> Result<T, StorageError>,
+        mut visitor: impl FnMut(T) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<StorageError>,
+    {
+        let mut callback_error = None;
+        let result = self
+            .finished_connection()
+            .map_err(E::from)?
+            .query_with_params_for_each(sql, params, |row| {
+                match decode_row(row).map_err(E::from).and_then(&mut visitor) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        callback_error = Some(error);
+                        Err(FrankenError::Abort)
+                    }
+                }
+            });
+        // Restore the original decode/consumer error only for our callback abort.
+        // A separate engine failure (including read cleanup) must remain visible.
+        match (result, callback_error) {
+            (Err(FrankenError::Abort) | Ok(()), Some(error)) => Err(error),
+            (Err(error), _) => Err(E::from(StorageError::from(error))),
+            (Ok(()), None) => Ok(()),
+        }
     }
 
     /// Load a bounded page of the newest replay events in deterministic chronological order.
@@ -12148,44 +13881,197 @@ impl StorageReader {
         &self,
         limit: usize,
     ) -> Result<Vec<PersistedReplayEvent>, StorageError> {
+        self.recent_selected_replay_events(limit, RunEventSelection::default())
+    }
+
+    /// Load the newest matching events, applying tick and island bounds before the limit.
+    pub fn recent_selected_replay_events(
+        &self,
+        limit: usize,
+        selection: RunEventSelection,
+    ) -> Result<Vec<PersistedReplayEvent>, StorageError> {
+        let clause = selection.sql()?;
         if limit == 0 {
             return Ok(Vec::new());
         }
         let bound = checked_query_limit("recent_replay_events.limit", limit)?;
         let rows = self.connection()?.query_with_params(
-            REPLAY_EVENT_SELECT_DESCENDING_BOUNDED,
+            &format!("{REPLAY_EVENT_SELECT_FOR_RUN} {clause} ORDER BY tick DESC, island_id DESC, seq DESC LIMIT ?2"),
             &[sqlite_run_id(self.run_id), bound.into()],
         )?;
-        let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            let replay_row = replay_event_row_from_query_row(&row)?;
-            events.push(PersistedReplayEvent {
-                tick: checked_u64("replay_events.tick", replay_row.tick)?,
-                seq: checked_u64("replay_events.seq", replay_row.seq)?,
-                event: replay_event_from_row(&replay_row)?,
-            });
-        }
+        let mut events = rows
+            .iter()
+            .map(persisted_replay_event_from_query_row)
+            .collect::<Result<Vec<_>, _>>()?;
         events.reverse();
         Ok(events)
+    }
+
+    /// Page forward from the oldest matching replay row. A continuation rechecks
+    /// the exact previous event, manifest and selection on the finished-reader lease.
+    pub fn replay_timeline_page(
+        &self,
+        limit: usize,
+        selection: RunEventSelection,
+        after: Option<&ReplayTimelineCursor>,
+    ) -> Result<(Vec<PersistedReplayEvent>, Option<ReplayTimelineCursor>), StorageError> {
+        let bound = checked_query_limit("replay_timeline.limit", limit)?;
+        if limit == 0 {
+            return Err(StorageError::InvalidData {
+                context: "replay_timeline.limit",
+                reason: "forward pages require at least one row".to_owned(),
+            });
+        }
+        let mut clause = selection.sql()?;
+        let connection = self.finished_connection()?;
+        let manifest_digest = self.run_manifest()?.manifest_digest()?;
+        let cursor_error = || StorageError::InvalidData {
+            context: "replay_timeline.cursor",
+            reason: "the continuation does not match a retained row in this run and selection"
+                .to_owned(),
+        };
+        if let Some(cursor) = after {
+            if cursor.selection != selection {
+                return Err(cursor_error());
+            }
+            let tick = encode_u64("replay_timeline.tick", cursor.tick)?;
+            let seq = encode_u64("replay_timeline.seq", cursor.seq)?;
+            let island = cursor.island_id.0;
+            use std::fmt::Write as _;
+            // Include the cursor itself so a changed or missing anchor is visible.
+            let _ = write!(
+                clause,
+                " AND (tick > {tick} OR (tick = {tick} AND island_id > {island}) OR (tick = {tick} AND island_id = {island} AND seq >= {seq}))"
+            );
+        }
+        let rows = connection.query_with_params(
+            &format!(
+                "{REPLAY_EVENT_SELECT_FOR_RUN} {clause} ORDER BY tick, island_id, seq LIMIT ?2"
+            ),
+            &[
+                sqlite_run_id(self.run_id),
+                (bound + 1 + i64::from(after.is_some())).into(),
+            ],
+        )?;
+        let mut decoded = rows.iter().map(persisted_replay_event_from_query_row);
+        if let Some(expected) = after {
+            let previous = decoded.next().transpose()?.ok_or_else(cursor_error)?;
+            if &ReplayTimelineCursor::for_event(selection, &manifest_digest, &previous)? != expected
+            {
+                return Err(cursor_error());
+            }
+        }
+        let mut events = decoded.collect::<Result<Vec<_>, _>>()?;
+        let next = if events.len() > limit {
+            events.truncate(limit);
+            events
+                .last()
+                .map(|row| ReplayTimelineCursor::for_event(selection, &manifest_digest, row))
+                .transpose()?
+        } else {
+            None
+        };
+        Ok((events, next))
+    }
+
+/// Select one configured island's complete narrative inputs without reopening the file.
+    ///
+    /// The selection requires the finished-run lease and an exact retained construction
+    /// record. Missing metadata, malformed configurations and hash disagreements refuse;
+    /// an arbitrary island number never aliases the single-world stream.
+    pub fn island_narrative_inputs(
+        &self,
+        island: IslandId,
+    ) -> Result<FinishedIslandNarrativeInputs<'_>, StorageError> {
+        if self._finished_run_lease.is_none() {
+            return Err(NarrativeInputStreamError::FinishedReaderRequired.into());
+        }
+        let unavailable = |reason: String| {
+            StorageError::NarrativeInputStream(NarrativeInputStreamError::IslandUnavailable {
+                island,
+                reason,
+            })
+        };
+        let rows = self.finished_connection()?.query_with_params(
+            "SELECT config_hash, config_json FROM islands
+             WHERE run_id = ?1 AND island_id = ?2 LIMIT 2",
+            &[sqlite_run_id(self.run_id), i64::from(island.0).into()],
+        )?;
+        let [row] = rows.as_slice() else {
+            return Err(unavailable(
+                "expected one retained construction record".to_owned(),
+            ));
+        };
+        let hash_bytes: Vec<u8> = decode(row, 0, "islands.config_hash")?;
+        let hash_bytes: [u8; 8] = hash_bytes.try_into().map_err(|_| {
+            unavailable("construction hash must contain exactly eight bytes".to_owned())
+        })?;
+        let island_config_hash = u64::from_be_bytes(hash_bytes);
+        let config_json: String = decode(row, 1, "islands.config_json")?;
+        let config: scriptbots_core::ScriptBotsConfig =
+            serde_json::from_str(&config_json).map_err(|error| unavailable(error.to_string()))?;
+        config
+            .validate()
+            .map_err(|error| unavailable(error.to_string()))?;
+        let canonical =
+            serde_json::to_vec(&config).map_err(|error| unavailable(error.to_string()))?;
+        // The archipelago construction record uses this pinned FNV-1a64 byte walk.
+        let actual_hash = canonical
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+            });
+        if actual_hash != island_config_hash || canonical != config_json.as_bytes() {
+            return Err(unavailable(
+                "effective configuration is noncanonical or disagrees with its construction hash"
+                    .to_owned(),
+            ));
+        }
+        Ok(FinishedIslandNarrativeInputs {
+            reader: self,
+            island_id: island,
+            island_config_hash,
+            island_config_digest: blake3::hash(&canonical).to_hex().to_string(),
+            binding: OnceLock::new(),
+        })
     }
 
     fn narrative_input_binding_v1(
         &self,
         required_complete_history: u64,
     ) -> Result<NarrativeInputBindingV1, StorageError> {
+        self.narrative_input_binding_for_scope(
+            required_complete_history,
+            None,
+            &self.narrative_input_binding_v1,
+        )
+    }
+
+    fn narrative_input_binding_for_scope(
+        &self,
+        required_complete_history: u64,
+        island: Option<IslandId>,
+        cache: &OnceLock<NarrativeInputBindingV1>,
+    ) -> Result<NarrativeInputBindingV1, StorageError> {
         if self._finished_run_lease.is_none() {
             return Err(NarrativeInputStreamError::FinishedReaderRequired.into());
         }
-        if let Some(binding) = self.narrative_input_binding_v1.get() {
+        if let Some(binding) = cache.get() {
             Self::require_narrative_history(binding, required_complete_history)?;
             return Ok(binding.clone());
         }
         let connection = self.finished_connection()?;
         Storage::validate_narrative_input_reserved_identities(connection, self.run_id)?;
-        let terminal_row = connection.query_row_with_params(
-            "SELECT MAX(tick) FROM tick_summaries WHERE run_id = ?1",
-            &[sqlite_run_id(self.run_id)],
-        )?;
+        let terminal_row = match island {
+            Some(island) => connection.query_row_with_params(
+                "SELECT MAX(tick) FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2",
+                &[sqlite_run_id(self.run_id), i64::from(island.0).into()],
+            )?,
+            None => connection.query_row_with_params(
+                "SELECT MAX(tick) FROM tick_summaries WHERE run_id = ?1",
+                &[sqlite_run_id(self.run_id)],
+            )?,
+        };
         let terminal_tick =
             decode::<Option<i64>>(&terminal_row, 0, "narrative_input.tick_summaries.max_tick")?
                 .map(|tick| checked_u64("narrative_input.tick_summaries.max_tick", tick))
@@ -12210,27 +14096,32 @@ impl StorageReader {
         let mut first_contract = None;
         let mut minimum_history_capacity = u64::MAX;
         loop {
-            let rows = connection.query_with_params(
-                NARRATIVE_INPUT_SELECT_AFTER,
-                &[
-                    sqlite_run_id(self.run_id),
-                    NARRATIVE_INPUT_EVENT_TYPE.into(),
-                    encode_u64("narrative_input.coverage.after_tick", after_tick)?.into(),
-                    page_limit.into(),
-                ],
-            )?;
+            let mut parameters = vec![
+                sqlite_run_id(self.run_id),
+                NARRATIVE_INPUT_EVENT_TYPE.into(),
+                encode_u64("narrative_input.coverage.after_tick", after_tick)?.into(),
+                page_limit.into(),
+            ];
+            let query = if let Some(island) = island {
+                parameters.push(i64::from(island.0).into());
+                NARRATIVE_INPUT_SELECT_AFTER_FOR_ISLAND
+            } else {
+                NARRATIVE_INPUT_SELECT_AFTER
+            };
+            let rows = connection.query_with_params(query, &parameters)?;
             if rows.is_empty() {
                 break;
             }
             for row in &rows {
                 let replay_row = replay_event_row_from_query_row(row)?;
                 let row_tick = checked_u64("narrative_input.tick", replay_row.tick)?;
-                if replay_row.island_id != 0 {
+                let expected_island = island.map_or(0, |selected| i64::from(selected.0));
+                if replay_row.island_id != expected_island {
                     return Err(NarrativeInputStreamError::InvalidRecord {
                         tick: row_tick,
                         reason: format!(
-                            "single-world narrative input stream requires island 0, found island {}",
-                            replay_row.island_id
+                            "narrative input stream requires island {expected_island}, found island {}",
+                            replay_row.island_id,
                         ),
                     }
                     .into());
@@ -12349,7 +14240,7 @@ impl StorageReader {
             terminal_tick,
             input_count: count,
         };
-        let _ = self.narrative_input_binding_v1.set(binding.clone());
+        let _ = cache.set(binding.clone());
         Self::require_narrative_history(&binding, required_complete_history)?;
         Ok(binding)
     }
@@ -12381,10 +14272,6 @@ impl StorageReader {
     /// history requirement. That binding is cached for the immutable reader lease, so later pages
     /// perform only their bounded row query. A cursor must name an exact retained row and repeat
     /// the selected run's configuration and build/manifest bindings.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "the public scientific page boundary validates global continuity, provenance-bound cursor identity, and every returned typed record"
-    )]
     pub fn narrative_input_page_v1(
         &self,
         after: Option<&NarrativeInputCursorV1>,
@@ -12398,8 +14285,22 @@ impl StorageReader {
             }
             .into());
         }
-        let query_limit = checked_query_limit("narrative_input.record_limit", record_limit)?;
         let binding = self.narrative_input_binding_v1(required_complete_history)?;
+        self.narrative_input_page_for_scope(after, record_limit, binding, None)
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "shared single-world and island page validation keeps provenance-bound cursor checks and exact input decoding in one boundary"
+    )]
+    fn narrative_input_page_for_scope(
+        &self,
+        after: Option<&NarrativeInputCursorV1>,
+        record_limit: usize,
+        binding: NarrativeInputBindingV1,
+        island: Option<IslandId>,
+    ) -> Result<NarrativeInputPageV1, StorageError> {
+        let query_limit = checked_query_limit("narrative_input.record_limit", record_limit)?;
         let after_tick = match after {
             None => 0,
             Some(cursor) => {
@@ -12432,22 +14333,33 @@ impl StorageReader {
                     }
                     .into());
                 }
-                let rows = self.finished_connection()?.query_with_params(
-                    NARRATIVE_INPUT_SELECT_EXACT,
-                    &[
-                        sqlite_run_id(self.run_id),
-                        NARRATIVE_INPUT_EVENT_TYPE.into(),
-                        encode_u64("narrative_input.cursor.tick", cursor.tick)?.into(),
-                        encode_u64("narrative_input.cursor.seq", NARRATIVE_INPUT_REPLAY_SEQ)?
-                            .into(),
-                    ],
-                )?;
+                let mut parameters = vec![
+                    sqlite_run_id(self.run_id),
+                    NARRATIVE_INPUT_EVENT_TYPE.into(),
+                    encode_u64("narrative_input.cursor.tick", cursor.tick)?.into(),
+                    encode_u64("narrative_input.cursor.seq", NARRATIVE_INPUT_REPLAY_SEQ)?.into(),
+                ];
+                let query = if let Some(island) = island {
+                    parameters.push(i64::from(island.0).into());
+                    NARRATIVE_INPUT_SELECT_EXACT_FOR_ISLAND
+                } else {
+                    NARRATIVE_INPUT_SELECT_EXACT
+                };
+                let rows = self
+                    .finished_connection()?
+                    .query_with_params(query, &parameters)?;
                 let [row] = rows.as_slice() else {
                     return Err(
                         NarrativeInputStreamError::CursorNotFound { tick: cursor.tick }.into(),
                     );
                 };
                 let replay_row = replay_event_row_from_query_row(row)?;
+                if replay_row.island_id != island.map_or(0, |selected| i64::from(selected.0)) {
+                    return Err(NarrativeInputStreamError::CursorContractMismatch {
+                        tick: cursor.tick,
+                    }
+                    .into());
+                }
                 let event = replay_event_from_row(&replay_row)?;
                 let ReplayEventKind::NarrativeInputV1 { record } = event.kind else {
                     return Err(
@@ -12469,19 +14381,32 @@ impl StorageReader {
             }
         };
 
-        let rows = self.finished_connection()?.query_with_params(
-            NARRATIVE_INPUT_SELECT_AFTER,
-            &[
-                sqlite_run_id(self.run_id),
-                NARRATIVE_INPUT_EVENT_TYPE.into(),
-                encode_u64("narrative_input.after_tick", after_tick)?.into(),
-                query_limit.into(),
-            ],
-        )?;
+        let mut parameters = vec![
+            sqlite_run_id(self.run_id),
+            NARRATIVE_INPUT_EVENT_TYPE.into(),
+            encode_u64("narrative_input.after_tick", after_tick)?.into(),
+            query_limit.into(),
+        ];
+        let query = if let Some(island) = island {
+            parameters.push(i64::from(island.0).into());
+            NARRATIVE_INPUT_SELECT_AFTER_FOR_ISLAND
+        } else {
+            NARRATIVE_INPUT_SELECT_AFTER
+        };
+        let rows = self
+            .finished_connection()?
+            .query_with_params(query, &parameters)?;
         let mut inputs = Vec::with_capacity(rows.len());
         let mut previous = after_tick;
         for row in &rows {
             let replay_row = replay_event_row_from_query_row(row)?;
+            if replay_row.island_id != island.map_or(0, |selected| i64::from(selected.0)) {
+                return Err(NarrativeInputStreamError::InvalidRecord {
+                    tick: checked_u64("narrative_input.tick", replay_row.tick)?,
+                    reason: "row does not belong to the selected island".to_owned(),
+                }
+                .into());
+            }
             let event = replay_event_from_row(&replay_row)?;
             let ReplayEventKind::NarrativeInputV1 { record } = event.kind else {
                 unreachable!("narrative query decoded to another replay variant");
@@ -12533,6 +14458,7 @@ impl StorageReader {
         start_tick: u64,
         end_tick: u64,
     ) -> Result<Vec<PersistedAgentObservation>, StorageError> {
+        self.require_island_zero_science("agents.island_scope")?;
         let (start, end) = checked_tick_window("agents.analysis_window", start_tick, end_tick)?;
         let rows = self.finished_connection()?.query_with_params(
             "SELECT tick, agent_uid, velocity_x, velocity_y, herbivore_tendency,
@@ -12577,6 +14503,15 @@ impl StorageReader {
 
     fn require_island_zero_science(&self, context: &'static str) -> Result<(), StorageError> {
         require_island_zero_science_for_run(self.connection()?, self.run_id, context)
+    }
+
+    /// Resolve scientific scope inside the caller's read transaction.
+    fn select_science_island(
+        &self,
+        island: Option<IslandId>,
+        context: &'static str,
+    ) -> Result<IslandId, StorageError> {
+        select_science_island_for_run(self.connection()?, self.run_id, island, context)
     }
 
     /// Load every directed interaction edge in a complete half-open tick window.
@@ -12812,30 +14747,55 @@ impl StorageReader {
 
     /// Load checkpoints in tick/ordinal order.
     pub fn load_checkpoints(&self) -> Result<Vec<PersistedCheckpointRecord>, StorageError> {
+        let rows = self
+            .connection()?
+            .query_with_params(CHECKPOINT_SELECT_ASCENDING, &[sqlite_run_id(self.run_id)])?;
+        rows.iter()
+            .map(persisted_checkpoint_from_query_row)
+            .collect()
+    }
+
+    /// Load one exact checkpoint from this reader's selected run.
+    ///
+    /// Other checkpoint payloads are not selected or decoded. The selected row
+    /// still passes the same format, checksum, metadata and checkpoint envelope
+    /// validation as a complete checkpoint inventory; corruption never causes a
+    /// fallback to another identity.
+    pub fn load_checkpoint(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<Option<PersistedCheckpointRecord>, StorageError> {
         let rows = self.connection()?.query_with_params(
             "SELECT checkpoint_id, tick, checkpoint_ordinal, format, payload, payload_digest, metadata_json
              FROM checkpoints
-             WHERE run_id = ?1
-             ORDER BY tick ASC, checkpoint_ordinal ASC",
-            &[sqlite_run_id(self.run_id)],
+             WHERE run_id = ?1 AND checkpoint_id = ?2
+             LIMIT 2",
+            &[sqlite_run_id(self.run_id), checkpoint_id.into()],
         )?;
-        let mut checkpoints = Vec::with_capacity(rows.len());
-        for row in rows {
-            let tick_val: i64 = decode(&row, 1, "checkpoints.tick")?;
-            let ord_val: i64 = decode(&row, 2, "checkpoints.checkpoint_ordinal")?;
-            let checkpoint = PersistedCheckpointRecord {
-                checkpoint_id: decode(&row, 0, "checkpoints.checkpoint_id")?,
-                tick: checked_u64("checkpoints.tick", tick_val)?,
-                checkpoint_ordinal: checked_u64("checkpoints.checkpoint_ordinal", ord_val)?,
-                format: decode(&row, 3, "checkpoints.format")?,
-                payload: decode(&row, 4, "checkpoints.payload")?,
-                payload_digest: decode(&row, 5, "checkpoints.payload_digest")?,
-                metadata_json: decode(&row, 6, "checkpoints.metadata_json")?,
-            };
-            checkpoint.world_checkpoint()?;
-            checkpoints.push(checkpoint);
+        if rows.len() > 1 {
+            return Err(StorageError::InvalidData {
+                context: "checkpoints.identity",
+                reason: "selected run contains duplicate checkpoint identities".to_owned(),
+            });
         }
-        Ok(checkpoints)
+        rows.first()
+            .map(persisted_checkpoint_from_query_row)
+            .transpose()
+    }
+
+    /// Validate and visit one checkpoint at a time while retaining the finished-run lease.
+    fn visit_finished_checkpoints<E>(
+        &self,
+        visitor: impl FnMut(PersistedCheckpointRecord) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<StorageError>,
+    {
+        self.visit_finished_rows(
+            CHECKPOINT_SELECT_ASCENDING,
+            persisted_checkpoint_from_query_row,
+            visitor,
+        )
     }
 
     /// Load the latest checkpoint in tick/ordinal order.
@@ -12843,29 +14803,88 @@ impl StorageReader {
         &self,
     ) -> Result<Option<PersistedCheckpointRecord>, StorageError> {
         let rows = self.connection()?.query_with_params(
-            "SELECT checkpoint_id, tick, checkpoint_ordinal, format, payload, payload_digest, metadata_json
+            "SELECT checkpoint_id, tick, checkpoint_ordinal
              FROM checkpoints
              WHERE run_id = ?1
              ORDER BY tick DESC, checkpoint_ordinal DESC
              LIMIT 1",
             &[sqlite_run_id(self.run_id)],
         )?;
-        if rows.is_empty() {
-            return Ok(None);
-        }
-        let row = &rows[0];
-        let tick_val: i64 = decode(row, 1, "checkpoints.tick")?;
-        let ord_val: i64 = decode(row, 2, "checkpoints.checkpoint_ordinal")?;
-        let checkpoint = PersistedCheckpointRecord {
-            checkpoint_id: decode(row, 0, "checkpoints.checkpoint_id")?,
-            tick: checked_u64("checkpoints.tick", tick_val)?,
-            checkpoint_ordinal: checked_u64("checkpoints.checkpoint_ordinal", ord_val)?,
-            format: decode(row, 3, "checkpoints.format")?,
-            payload: decode(row, 4, "checkpoints.payload")?,
-            payload_digest: decode(row, 5, "checkpoints.payload_digest")?,
-            metadata_json: decode(row, 6, "checkpoints.metadata_json")?,
+        self.load_selected_checkpoint(&rows)
+    }
+
+    /// Load the newest checkpoint strictly before `exclusive_tick`.
+    ///
+    /// Same-tick cuts retain their ordinal ordering. Selection projects only
+    /// identity and ordering fields, so sorting a long history does not carry
+    /// every encoded payload into the query result. Only the selected artifact
+    /// is then loaded and validated. This does not establish a time or memory
+    /// bound for the database engine's index traversal or an individual artifact.
+    pub fn load_latest_checkpoint_before(
+        &self,
+        exclusive_tick: u64,
+    ) -> Result<Option<PersistedCheckpointRecord>, StorageError> {
+        let Ok(exclusive_tick) = i64::try_from(exclusive_tick) else {
+            // Persisted ticks are nonnegative SQLite INTEGERs. Every representable
+            // stored tick is strictly below a larger u64 boundary; never narrow it.
+            return self.load_latest_checkpoint();
         };
-        checkpoint.world_checkpoint()?;
+        let rows = self.connection()?.query_with_params(
+            "SELECT checkpoint_id, tick, checkpoint_ordinal
+             FROM checkpoints
+             WHERE run_id = ?1 AND tick < ?2
+             ORDER BY tick DESC, checkpoint_ordinal DESC
+             LIMIT 1",
+            &[sqlite_run_id(self.run_id), exclusive_tick.into()],
+        )?;
+        self.load_selected_checkpoint(&rows)
+    }
+
+    /// Select the newest full owner checkpoint at or before a historical frame.
+    /// Science-only rows can coexist with these artifacts but lack their command cursor.
+    pub fn load_replay_source_at_or_before(
+        &self,
+        tick: u64,
+    ) -> Result<Option<PersistedCheckpointRecord>, StorageError> {
+        let format = format!("{}+postcard_hex", scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA);
+        let rows = self.connection()?.query_with_params(
+            "SELECT checkpoint_id, tick, checkpoint_ordinal FROM checkpoints
+             WHERE run_id = ?1 AND tick <= ?2 AND format = ?3
+             ORDER BY tick DESC, checkpoint_ordinal DESC LIMIT 1",
+            &[
+                sqlite_run_id(self.run_id),
+                i64::try_from(tick).unwrap_or(i64::MAX).into(),
+                format.into(),
+            ],
+        )?;
+        self.load_selected_checkpoint(&rows)
+    }
+
+    fn load_selected_checkpoint(
+        &self,
+        rows: &[Row],
+    ) -> Result<Option<PersistedCheckpointRecord>, StorageError> {
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let checkpoint_id: String = decode(row, 0, "checkpoints.checkpoint_id")?;
+        let tick = checked_u64("checkpoints.tick", decode(row, 1, "checkpoints.tick")?)?;
+        let ordinal = checked_u64(
+            "checkpoints.checkpoint_ordinal",
+            decode(row, 2, "checkpoints.checkpoint_ordinal")?,
+        )?;
+        let checkpoint =
+            self.load_checkpoint(&checkpoint_id)?
+                .ok_or_else(|| StorageError::InvalidData {
+                    context: "checkpoints.selection",
+                    reason: "selected checkpoint disappeared before payload readback".to_owned(),
+                })?;
+        if checkpoint.tick != tick || checkpoint.checkpoint_ordinal != ordinal {
+            return Err(StorageError::InvalidData {
+                context: "checkpoints.selection",
+                reason: "selected checkpoint ordering changed before payload readback".to_owned(),
+            });
+        }
         Ok(Some(checkpoint))
     }
 
@@ -12888,72 +14907,83 @@ impl StorageReader {
     ///
     /// [`StorageError`] if the connection is unavailable, a row does not decode,
     /// a seeded founder is recorded after tick zero, or an origin carries an
-    /// inconsistent demographic-birth ordinal.
+    /// inconsistent demographic-birth ordinal. This unqualified reader refuses
+    /// foreign-island science and migrations; use [`Self::load_ancestry_ledger`]
+    /// to select a population explicitly in a finished run.
     pub fn load_ancestry_births(&self) -> Result<Vec<PersistedAncestryBirth>, StorageError> {
+        self.read_island_zero_ancestry(
+            "births.island_scope",
+            Self::load_ancestry_births_for_island,
+        )
+    }
+
+    fn load_ancestry_births_for_island(
+        &self,
+        island: IslandId,
+    ) -> Result<Vec<PersistedAncestryBirth>, StorageError> {
         let rows = self.connection()?.query_with_params(
             "SELECT tick, agent_uid, spawn_ordinal, birth_ordinal,
                     parent_a, parent_b, generation, brain_key, is_hybrid, origin
              FROM births
-             WHERE run_id = ?1
+             WHERE run_id = ?1 AND island_id = ?2
              ORDER BY tick ASC, agent_uid ASC",
-            &[sqlite_run_id(self.run_id)],
+            &[sqlite_run_id(self.run_id), i64::from(island.0).into()],
         )?;
-        let mut births = Vec::with_capacity(rows.len());
-        for row in rows {
-            let tick = checked_u64("births.tick", decode::<i64>(&row, 0, "births.tick")?)?;
-            let agent_uid = checked_u64(
-                "births.agent_uid",
-                decode::<i64>(&row, 1, "births.agent_uid")?,
-            )?;
-            let spawn_ordinal: i64 = decode(&row, 2, "births.spawn_ordinal")?;
-            let birth_ordinal: Option<i64> = decode(&row, 3, "births.birth_ordinal")?;
-            let parent_a: Option<i64> = decode(&row, 4, "births.parent_a")?;
-            let parent_b: Option<i64> = decode(&row, 5, "births.parent_b")?;
-            let generation: i64 = decode(&row, 6, "births.generation")?;
-            let brain_key: Option<i64> = decode(&row, 7, "births.brain_key")?;
-            let is_hybrid: i64 = decode(&row, 8, "births.is_hybrid")?;
-            let origin: String = decode(&row, 9, "births.origin")?;
-            let birth_ordinal = birth_ordinal
-                .map(|raw| checked_u64("births.birth_ordinal", raw))
-                .transpose()?;
-            let origin = decode_birth_origin(&origin)?;
-            validate_birth_origin_ordinal(origin, birth_ordinal)?;
-            validate_birth_origin_tick(origin, tick, agent_uid)?;
+        rows.iter().map(persisted_ancestry_birth).collect()
+    }
 
-            births.push(PersistedAncestryBirth {
-                tick: Tick(tick),
-                agent_uid: AgentUid(agent_uid),
-                spawn_ordinal: checked_u64("births.spawn_ordinal", spawn_ordinal)?,
-                birth_ordinal,
-                parent_a: parent_a
-                    .map(|raw| checked_u64("births.parent_a", raw).map(AgentUid))
-                    .transpose()?,
-                parent_b: parent_b
-                    .map(|raw| checked_u64("births.parent_b", raw).map(AgentUid))
-                    .transpose()?,
-                generation: Generation(checked_u32("births.generation", generation)?),
-                brain_key: brain_key
-                    .map(|raw| checked_u64("births.brain_key", raw))
-                    .transpose()?,
-                is_hybrid: is_hybrid != 0,
-                origin,
-            });
+    /// Look up one recorded arrival by its island-qualified identity in a finished run.
+    /// A final-barrier migrant may have only a movement record and no flushed arrival.
+    /// The caller must join movement evidence before interpreting any local parent links.
+    pub fn recorded_arrival(
+        &self,
+        island: IslandId,
+        uid: AgentUid,
+    ) -> Result<Option<PersistedAncestryBirth>, StorageError> {
+        let rows = self.finished_connection()?.query_with_params(
+            "SELECT tick, agent_uid, spawn_ordinal, birth_ordinal,
+                    parent_a, parent_b, generation, brain_key, is_hybrid, origin
+             FROM births WHERE run_id = ?1 AND island_id = ?2 AND agent_uid = ?3 LIMIT 2",
+            &[
+                sqlite_run_id(self.run_id),
+                i64::from(island.0).into(),
+                encode_u64("births.agent_uid", uid.0)?.into(),
+            ],
+        )?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [row] => persisted_ancestry_birth(row).map(Some),
+            _ => Err(StorageError::InvalidData {
+                context: "births.agent_uid",
+                reason: format!("duplicate arrival for island {} uid {}", island.0, uid.0),
+            }),
         }
-        Ok(births)
     }
 
     /// Load every death recorded in this run, ordered to match the arrival replay.
     ///
     /// # Errors
     ///
-    /// [`StorageError`] if the connection is unavailable or a row does not decode.
+    /// [`StorageError`] if the connection is unavailable, a row does not decode,
+    /// foreign-island science is present, or migration makes this bare-UID
+    /// ledger incomplete. Explicit selection uses [`Self::load_ancestry_ledger`].
     pub fn load_ancestry_deaths(&self) -> Result<Vec<PersistedAncestryDeath>, StorageError> {
+        self.read_island_zero_ancestry(
+            "deaths.island_scope",
+            Self::load_ancestry_deaths_for_island,
+        )
+    }
+
+    fn load_ancestry_deaths_for_island(
+        &self,
+        island: IslandId,
+    ) -> Result<Vec<PersistedAncestryDeath>, StorageError> {
         let rows = self.connection()?.query_with_params(
             "SELECT tick, agent_uid, cause
              FROM deaths
-             WHERE run_id = ?1
+             WHERE run_id = ?1 AND island_id = ?2
              ORDER BY tick ASC, agent_uid ASC",
-            &[sqlite_run_id(self.run_id)],
+            &[sqlite_run_id(self.run_id), i64::from(island.0).into()],
         )?;
         let mut deaths = Vec::with_capacity(rows.len());
         for row in rows {
@@ -12967,6 +14997,218 @@ impl StorageReader {
             });
         }
         Ok(deaths)
+    }
+
+    /// Load a complete ancestry ledger from one explicitly selected finished population.
+    ///
+    /// The finished-reader lease binds membership, migration checks, horizon and both
+    /// lifecycle tables to one immutable database. Omitted selection requires an
+    /// island-zero-only run; explicit selection accepts retained island configuration,
+    /// summary, metric, narrative or lifecycle evidence and rejects an unknown island.
+    /// The horizon includes only this island's summaries and arrivals/deaths, never a
+    /// later tick from a neighboring island. This complete offline read has no row or
+    /// execution-time bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] when the reader lacks a finished-run lease, the selected
+    /// scope is unknown or ambiguous, rows are malformed, or a migration involves the
+    /// selected population. Applied migration commands also refuse because their host
+    /// sessions have no retained island attribution. Migratory ancestry needs qualified
+    /// movement evidence; it is not reconstructed by treating departures as deaths or survivors.
+    pub fn load_ancestry_ledger(
+        &self,
+        island: Option<IslandId>,
+    ) -> Result<PersistedAncestryLedger, StorageError> {
+        let connection = self.finished_connection()?;
+        let island_id = if let Some(island_id) = island {
+            let evidence = connection.query_with_params(
+                "SELECT island_id FROM islands WHERE run_id = ?1 AND island_id = ?2
+                 UNION SELECT island_id FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2
+                 UNION SELECT island_id FROM metrics WHERE run_id = ?1 AND island_id = ?2
+                 UNION SELECT island_id FROM run_events WHERE run_id = ?1 AND island_id = ?2
+                 UNION SELECT island_id FROM births WHERE run_id = ?1 AND island_id = ?2
+                 UNION SELECT island_id FROM deaths WHERE run_id = ?1 AND island_id = ?2
+                 LIMIT 1",
+                &[sqlite_run_id(self.run_id), i64::from(island_id.0).into()],
+            )?;
+            if evidence.is_empty() {
+                return Err(StorageError::InvalidData {
+                    context: "ancestry_ledger.island_scope",
+                    reason: format!(
+                        "island {} has no retained configuration, summary, metric, narrative or lifecycle evidence in run {}",
+                        island_id.0, self.run_id,
+                    ),
+                });
+            }
+            island_id
+        } else {
+            self.require_island_zero_science("ancestry_ledger.island_scope")?;
+            IslandId(0)
+        };
+        self.require_nonmigrating_ancestry(island_id)?;
+        let births = self.load_ancestry_births_for_island(island_id)?;
+        let deaths = self.load_ancestry_deaths_for_island(island_id)?;
+        let latest_tick = max_tick_for_run_island(connection, self.run_id, island_id)?
+            .into_iter()
+            .chain(births.iter().map(|birth| birth.tick.0))
+            .chain(deaths.iter().map(|death| death.tick.0))
+            .max()
+            .unwrap_or(0);
+        Ok(PersistedAncestryLedger {
+            run_id: self.run_id,
+            island_id,
+            latest_tick,
+            births,
+            deaths,
+        })
+    }
+
+    fn require_nonmigrating_ancestry(&self, island: IslandId) -> Result<(), StorageError> {
+        let migrations = self.connection()?.query_with_params(
+            "SELECT tick FROM migrations
+             WHERE run_id = ?1 AND (island_id_from = ?2 OR island_id_to = ?2)
+             LIMIT 1",
+            &[sqlite_run_id(self.run_id), i64::from(island.0).into()],
+        )?;
+        if !migrations.is_empty() {
+            return Err(StorageError::InvalidData {
+                context: "ancestry_ledger.migrations",
+                reason: format!(
+                    "island {} has retained migration evidence; a birth/death ancestry ledger cannot establish migrant ancestry or survival",
+                    island.0,
+                ),
+            });
+        }
+        self.require_no_applied_migration_commands(island)
+    }
+
+    /// Standalone hosts can journal migration commands without the archipelago
+    /// migrations projection. Host sessions have no retained island attribution,
+    /// so any applied migration in this run prevents a safe population ledger.
+    /// Page identities and bound each payload before decoding; rejected or failed
+    /// commands have no migration effect and do not trigger this refusal.
+    fn require_no_applied_migration_commands(
+        &self,
+        island: IslandId,
+    ) -> Result<(), StorageError> {
+        let connection = self.connection()?;
+        let mut after_session = String::new();
+        let mut after_sequence = String::new();
+        loop {
+            let rows = connection.query_with_params(
+                "SELECT command.host_session_id, command.journal_sequence, command.command_id
+                 FROM host_command_records AS command
+                 JOIN host_command_application_transitions AS terminal
+                   ON terminal.run_id = command.run_id
+                  AND terminal.host_session_id = command.host_session_id
+                  AND terminal.command_id = command.command_id
+                 WHERE command.run_id = ?1
+                   AND terminal.application_state = 'applied'
+                   AND (command.host_session_id > ?2 OR
+                        (command.host_session_id = ?2 AND command.journal_sequence > ?3))
+                 ORDER BY command.host_session_id ASC, command.journal_sequence ASC
+                 LIMIT ?4",
+                &[
+                    sqlite_run_id(self.run_id),
+                    after_session.as_str().into(),
+                    after_sequence.as_str().into(),
+                    checked_i64("ancestry_ledger.command_page", MAX_STORAGE_QUERY_PAGE)?.into(),
+                ],
+            )?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for row in rows {
+                let session: String = decode(&row, 0, "host_command_records.host_session_id")?;
+                let sequence: String = decode(&row, 1, "host_command_records.journal_sequence")?;
+                let command_id: String = decode(&row, 2, "host_command_records.command_id")?;
+                let payloads = connection.query_with_params(
+                    "SELECT command_payload_postcard_hex FROM host_command_records
+                     WHERE run_id = ?1 AND host_session_id = ?2 AND command_id = ?3
+                       AND length(CAST(command_payload_postcard_hex AS BLOB)) <= ?4",
+                    &[
+                        sqlite_run_id(self.run_id),
+                        session.as_str().into(),
+                        command_id.as_str().into(),
+                        checked_i64(
+                            "ancestry_ledger.command_bytes",
+                            MAX_COMMAND_ENVELOPE_BYTES * 2,
+                        )?
+                        .into(),
+                    ],
+                )?;
+                let [payload] = payloads.as_slice() else {
+                    return Err(StorageError::InvalidData {
+                        context: "ancestry_ledger.command_bytes",
+                        reason: "applied command has no single bounded payload".to_owned(),
+                    });
+                };
+                let encoded: String = decode(
+                    payload,
+                    0,
+                    "host_command_records.command_payload_postcard_hex",
+                )?;
+                let command = decode_host_command_postcard_hex(
+                    "host_command_records.command_payload_postcard_hex",
+                    &encoded,
+                )?;
+                if matches!(
+                    command,
+                    scriptbots_runtime::HostCommand::Emigrate { .. }
+                        | scriptbots_runtime::HostCommand::Immigrate { .. }
+                ) {
+                    return Err(StorageError::InvalidData {
+                        context: "ancestry_ledger.migrations",
+                        reason: format!(
+                            "run {} has applied migration command {command_id} in host session {session} without island attribution; ancestry and survival for island {} cannot be established from birth/death rows",
+                            self.run_id, island.0,
+                        ),
+                    });
+                }
+                after_session = session;
+                after_sequence = sequence;
+            }
+        }
+    }
+
+    fn read_island_zero_ancestry<T>(
+        &self,
+        context: &'static str,
+        read: impl FnOnce(&Self, IslandId) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        self.read_consistent(|reader| {
+            reader.require_island_zero_science(context)?;
+            reader.require_nonmigrating_ancestry(IslandId(0))?;
+            read(reader, IslandId(0))
+        })
+    }
+
+    fn read_consistent<T>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let connection = self.connection()?;
+        // A caller's existing read transaction already binds scope and rows. Never
+        // commit or roll back that caller-owned observation, including on refusal.
+        let owns_transaction = !connection.in_transaction();
+        if owns_transaction {
+            connection.execute("BEGIN DEFERRED")?;
+        }
+        let result = (|| {
+            let records = read(self)?;
+            if owns_transaction {
+                connection.execute("COMMIT")?;
+            }
+            Ok(records)
+        })();
+        if owns_transaction
+            && result.is_err()
+            && let Err(error) = connection.execute("ROLLBACK")
+        {
+            warn!(%error, "failed to roll back refused read transaction");
+        }
+        result
     }
 
     /// Read the exact versioned genome envelope for a specific agent on one island.
@@ -13415,12 +15657,23 @@ impl StorageReader {
 
     /// Return replay-event counts grouped by stable event type.
     pub fn replay_event_counts(&self) -> Result<Vec<ReplayEventCount>, StorageError> {
+        self.selected_replay_event_counts(RunEventSelection::default())
+    }
+
+    /// Count each stable event type across the complete selected island and tick range.
+    pub fn selected_replay_event_counts(
+        &self,
+        selection: RunEventSelection,
+    ) -> Result<Vec<ReplayEventCount>, StorageError> {
+        let clause = selection.sql()?;
         let rows = self.connection()?.query_with_params(
-            "SELECT event_type, COUNT(*) AS total
+            &format!(
+                "SELECT event_type, COUNT(*) AS total
              FROM replay_events
-             WHERE run_id = ?1
+             WHERE run_id = ?1 {clause}
              GROUP BY event_type
-             ORDER BY event_type",
+             ORDER BY event_type"
+            ),
             &[sqlite_run_id(self.run_id)],
         )?;
         let mut counts = Vec::with_capacity(rows.len());
@@ -13466,6 +15719,235 @@ impl StorageReader {
         Ok(stats)
     }
 
+    /// Traverse every persisted narrative event in bounded canonical-order pages.
+    ///
+    /// Unlike [`Self::recent_run_events`], this starts at the oldest event and has no
+    /// whole-stream truncation. The page limit is 1..=4096, with one additional decoded
+    /// lookahead row used to establish whether a continuation exists. An empty event
+    /// stream is valid. Every island is retained in `(tick, kind, metric, island)` order;
+    /// text comparisons explicitly use binary collation to match [`RunEventIdentity`].
+    ///
+    /// The finished-reader lease remains held for the reader's entire lifetime, preventing
+    /// a supported writer from changing the stream between pages. Cursors must repeat the
+    /// selected run's configuration and manifest digests and identify an exact retained
+    /// row with the same complete payload. Result bounds do not impose an execution deadline.
+    pub fn run_event_page_v1(
+        &self,
+        after: Option<&RunEventCursorV1>,
+        record_limit: usize,
+    ) -> Result<RunEventPageV1, StorageError> {
+        self.selected_run_event_page(after, record_limit, RunEventSelection::default())
+    }
+
+    /// Read one island's saved events in canonical order on the finished-run lease.
+    /// A cursor must identify an exact retained event from that same island.
+    pub fn island_run_event_page_v1(
+        &self,
+        island: IslandId,
+        after: Option<&RunEventCursorV1>,
+        record_limit: usize,
+    ) -> Result<RunEventPageV1, StorageError> {
+        self.selected_run_event_page(
+            after,
+            record_limit,
+            RunEventSelection {
+                island_id: Some(island),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Page forward within one tick range and island selection on the finished-run lease.
+    /// The exclusive cursor must identify a retained event inside this selection.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "both scopes share complete cursor validation and typed row decoding"
+    )]
+    pub fn selected_run_event_page(
+        &self,
+        after: Option<&RunEventCursorV1>,
+        record_limit: usize,
+        selection: RunEventSelection,
+    ) -> Result<RunEventPageV1, StorageError> {
+        if record_limit == 0 || record_limit > MAX_STORAGE_QUERY_PAGE {
+            return Err(RunEventStreamError::InvalidPageSize {
+                limit: record_limit,
+                max: MAX_STORAGE_QUERY_PAGE,
+            }
+            .into());
+        }
+        if self._finished_run_lease.is_none() {
+            return Err(RunEventStreamError::FinishedReaderRequired.into());
+        }
+        let connection = self.finished_connection()?;
+        let manifest = self.run_manifest()?;
+        let manifest_digest = manifest.manifest_digest()?;
+        let binding = RunEventBindingV1 {
+            run_id: self.run_id,
+            config_digest: manifest.config_digest,
+            manifest_digest,
+        };
+        let bound = checked_i64("run_event_page_v1.lookahead_limit", record_limit + 1)?;
+        let selection_clause = selection.sql()?;
+        let rows = if let Some(cursor) = after {
+            let tick = cursor.identity.tick().0;
+            if selection
+                .island_id
+                .is_some_and(|id| cursor.identity.island() != id)
+                || selection.from_tick.is_some_and(|start| tick < start)
+                || selection.to_tick.is_some_and(|end| tick >= end)
+            {
+                return Err(RunEventStreamError::InvalidCursor {
+                    reason: "event cursor does not belong to selected island or tick range"
+                        .to_owned(),
+                }
+                .into());
+            }
+            if cursor.binding.run_id != binding.run_id {
+                return Err(RunEventStreamError::CursorRunMismatch {
+                    expected: binding.run_id,
+                    actual: cursor.binding.run_id,
+                }
+                .into());
+            }
+            if cursor.binding.config_digest != binding.config_digest {
+                return Err(RunEventStreamError::CursorConfigDigestMismatch.into());
+            }
+            if cursor.binding.manifest_digest != binding.manifest_digest {
+                return Err(RunEventStreamError::CursorManifestDigestMismatch.into());
+            }
+            let tick = i64::try_from(cursor.identity.tick().0).map_err(|error| {
+                RunEventStreamError::InvalidCursor {
+                    reason: format!(
+                        "tick {} is not a persisted i64: {error}",
+                        cursor.identity.tick()
+                    ),
+                }
+            })?;
+            if cursor.identity.metric().is_empty() {
+                return Err(RunEventStreamError::InvalidCursor {
+                    reason: "metric is empty".to_owned(),
+                }
+                .into());
+            }
+            let kind = cursor.identity.kind().as_str();
+            let metric = cursor.identity.metric();
+            let island = i64::from(cursor.identity.island().0);
+            let exact = connection.query_with_params(
+                "SELECT tick, kind, severity, magnitude, window_start, window_end,
+                        metric, before_value, after_value, score, subject_ref, human_text,
+                        schema_version, island_id
+                 FROM run_events
+                 WHERE run_id = ?1 AND tick = ?2 AND kind COLLATE BINARY = ?3
+                       AND metric COLLATE BINARY = ?4 AND island_id = ?5
+                 LIMIT 2",
+                &[
+                    sqlite_run_id(self.run_id),
+                    tick.into(),
+                    kind.into(),
+                    metric.into(),
+                    island.into(),
+                ],
+            )?;
+            let prior = match exact.as_slice() {
+                [] => {
+                    return Err(RunEventStreamError::CursorNotFound {
+                        identity: cursor.identity.clone(),
+                    }
+                    .into());
+                }
+                [row] => persisted_run_event_from_row(&run_event_row_from_query_row(row)?)?,
+                _ => {
+                    return Err(RunEventDecodeError::DuplicateIdentity {
+                        identity: cursor.identity.clone(),
+                    }
+                    .into());
+                }
+            };
+            if prior.identity() != &cursor.identity
+                || run_event_cursor_digest(&prior) != cursor.event_digest
+            {
+                return Err(RunEventStreamError::CursorEvidenceMismatch {
+                    identity: cursor.identity.clone(),
+                }
+                .into());
+            }
+            connection.query_with_params(
+                &format!(
+                    "SELECT tick, kind, severity, magnitude, window_start, window_end,
+                        metric, before_value, after_value, score, subject_ref, human_text,
+                        schema_version, island_id
+                 FROM run_events
+                 WHERE run_id = ?1 {selection_clause} AND (
+                     tick > ?2
+                     OR (tick = ?2 AND kind COLLATE BINARY > ?3)
+                     OR (tick = ?2 AND kind COLLATE BINARY = ?3
+                         AND metric COLLATE BINARY > ?4)
+                     OR (tick = ?2 AND kind COLLATE BINARY = ?3
+                         AND metric COLLATE BINARY = ?4 AND island_id > ?5))
+                 ORDER BY tick ASC, kind COLLATE BINARY ASC,
+                          metric COLLATE BINARY ASC, island_id ASC
+                 LIMIT ?6"
+                ),
+                &[
+                    sqlite_run_id(self.run_id),
+                    tick.into(),
+                    kind.into(),
+                    metric.into(),
+                    island.into(),
+                    bound.into(),
+                ],
+            )?
+        } else {
+            connection.query_with_params(
+                &format!(
+                    "SELECT tick, kind, severity, magnitude, window_start, window_end,
+                        metric, before_value, after_value, score, subject_ref, human_text,
+                        schema_version, island_id
+                 FROM run_events
+                 WHERE run_id = ?1 {selection_clause}
+                 ORDER BY tick ASC, kind COLLATE BINARY ASC,
+                          metric COLLATE BINARY ASC, island_id ASC
+                 LIMIT ?2"
+                ),
+                &[sqlite_run_id(self.run_id), bound.into()],
+            )?
+        };
+        let mut events: Vec<PersistedRunEvent> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let event = persisted_run_event_from_row(&run_event_row_from_query_row(&row)?)?;
+            let previous = events
+                .last()
+                .map(PersistedRunEvent::identity)
+                .or_else(|| after.map(|cursor| &cursor.identity));
+            if let Some(previous) = previous
+                && previous >= event.identity()
+            {
+                return Err(RunEventStreamError::IdentityOrder {
+                    previous: previous.clone(),
+                    actual: event.identity().clone(),
+                }
+                .into());
+            }
+            events.push(event);
+        }
+        let next_after = if events.len() > record_limit {
+            events.truncate(record_limit);
+            events.last().map(|event| RunEventCursorV1 {
+                binding: binding.clone(),
+                identity: event.identity().clone(),
+                event_digest: run_event_cursor_digest(event),
+            })
+        } else {
+            None
+        };
+        Ok(RunEventPageV1 {
+            binding,
+            events,
+            next_after,
+        })
+    }
+
     /// The most recent `limit` narrative events in canonical identity order.
     ///
     /// The descending inner query selects the newest bounded window; reversing the fully
@@ -13473,18 +15955,31 @@ impl StorageReader {
     /// are validated before any record escapes, including schema, typed kind/subject,
     /// numeric evidence, and strict identity monotonicity.
     pub fn recent_run_events(&self, limit: usize) -> Result<Vec<PersistedRunEvent>, StorageError> {
+        self.recent_selected_run_events(limit, RunEventSelection::default())
+    }
+
+    /// Return the newest matching records in canonical order, applying both tick
+    /// bounds and island identity before selecting the bounded window.
+    pub fn recent_selected_run_events(
+        &self,
+        limit: usize,
+        selection: RunEventSelection,
+    ) -> Result<Vec<PersistedRunEvent>, StorageError> {
+        let selection_clause = selection.sql()?;
         if limit == 0 {
             return Ok(Vec::new());
         }
         let bound = checked_query_limit("recent_run_events.limit", limit)?;
         let rows = self.connection()?.query_with_params(
-            "SELECT tick, kind, severity, magnitude, window_start, window_end,
+            &format!(
+                "SELECT tick, kind, severity, magnitude, window_start, window_end,
                     metric, before_value, after_value, score, subject_ref, human_text,
                     schema_version, island_id
              FROM run_events
-             WHERE run_id = ?1
+             WHERE run_id = ?1 {selection_clause}
              ORDER BY tick DESC, kind DESC, metric DESC, island_id DESC
-             LIMIT ?2",
+             LIMIT ?2"
+            ),
             &[sqlite_run_id(self.run_id), bound.into()],
         )?;
 
@@ -13513,6 +16008,223 @@ impl StorageReader {
             }
         }
         Ok(events)
+    }
+
+    /// Enumerate configured detectors and check that every persisted narrative
+    /// input, tick summary and event belongs to one of them. A missing construction
+    /// row must never silently remove its island's history from a comparison.
+    pub fn finished_narrative_island_ids(&self) -> Result<Vec<IslandId>, StorageError> {
+        let connection = self.finished_connection()?;
+        let limit = checked_query_limit(
+            "archipelago narrative island limit",
+            scriptbots_runtime::MAX_ISLANDS + 1,
+        )?;
+        let configured = connection.query_with_params(
+            "SELECT island_id FROM islands WHERE run_id = ?1 ORDER BY island_id LIMIT ?2",
+            &[sqlite_run_id(self.run_id), limit.into()],
+        )?;
+        if configured.is_empty() || configured.len() > scriptbots_runtime::MAX_ISLANDS {
+            return Err(StorageError::InvalidData {
+                context: "archipelago narrative membership",
+                reason: format!(
+                    "expected between 1 and {} configured islands",
+                    scriptbots_runtime::MAX_ISLANDS
+                ),
+            });
+        }
+        let ids = configured
+            .iter()
+            .map(|row| {
+                checked_u32("islands.island_id", decode(row, 0, "islands.island_id")?).map(IslandId)
+            })
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        let recorded = connection.query_with_params(
+            "SELECT island_id FROM tick_summaries WHERE run_id = ?1
+             UNION SELECT island_id FROM replay_events WHERE run_id = ?1 AND event_type = ?2
+             UNION SELECT island_id FROM run_events WHERE run_id = ?1
+             ORDER BY island_id LIMIT ?3",
+            &[
+                sqlite_run_id(self.run_id),
+                NARRATIVE_INPUT_EVENT_TYPE.into(),
+                limit.into(),
+            ],
+        )?;
+        for row in &recorded {
+            let island = IslandId(checked_u32(
+                "narrative island",
+                decode(row, 0, "island_id")?,
+            )?);
+            if ids.binary_search(&island).is_err() {
+                return Err(NarrativeInputStreamError::IslandUnavailable {
+                    island,
+                    reason: "recorded narrative evidence has no island construction record"
+                        .to_owned(),
+                }
+                .into());
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Discover a bounded page of configured or scientifically observed islands in this run.
+    ///
+    /// The union includes configuration keys, tick summaries, metrics and narrated events.
+    /// Counts and observed tick bounds describe retained rows; configured-only islands remain
+    /// visible with zero counts and absent tick bounds. No full configuration JSON is loaded.
+    /// Scope, lookahead, labels and aggregate evidence share one deferred read transaction.
+    /// Labels are read as bounded BLOB prefixes so embedded NUL cannot conceal later bytes.
+    /// These limits bound returned data, not database execution time or internal engine work.
+    pub fn island_catalog(
+        &self,
+        limit: usize,
+        after_island_id: Option<IslandId>,
+    ) -> Result<IslandCatalogPage, StorageError> {
+        if limit == 0 || limit > MAX_ISLAND_CATALOG_PAGE {
+            return Err(StorageError::InvalidData {
+                context: "island_catalog.limit",
+                reason: format!("island page size must be within 1..={MAX_ISLAND_CATALOG_PAGE}"),
+            });
+        }
+        let bound = checked_query_limit("island_catalog.limit", limit)?;
+        let after = after_island_id.map_or(-1, |id| i64::from(id.0));
+        let label_probe = checked_i64(
+            "island_catalog.label",
+            MAX_ISLAND_CATALOG_LABEL_BYTES + 1,
+        )?;
+        let connection = self.connection()?;
+        connection.execute("BEGIN DEFERRED")?;
+        let result: Result<IslandCatalogPage, StorageError> = (|| {
+            let rows = connection.query_with_params(
+                "SELECT island_id FROM islands WHERE run_id = ?1 AND island_id > ?2
+                 UNION SELECT island_id FROM tick_summaries WHERE run_id = ?1 AND island_id > ?2
+                 UNION SELECT island_id FROM metrics WHERE run_id = ?1 AND island_id > ?2
+                 UNION SELECT island_id FROM run_events WHERE run_id = ?1 AND island_id > ?2
+                 ORDER BY island_id ASC LIMIT ?3",
+                &[sqlite_run_id(self.run_id), after.into(), (bound + 1).into()],
+            )?;
+            let truncated = rows.len() > limit;
+            let mut ids = Vec::with_capacity(rows.len());
+            let mut previous = after;
+            for row in &rows {
+                let raw = decode::<i64>(row, 0, "island_catalog.island_id")?;
+                let id = IslandId(checked_u32("island_catalog.island_id", raw)?);
+                if raw <= previous {
+                    return Err(StorageError::InvalidData {
+                        context: "island_catalog.island_id",
+                        reason: "island keys must be unique, ascending and after the cursor".to_owned(),
+                    });
+                }
+                previous = raw;
+                ids.push(id);
+            }
+
+            let mut islands = Vec::with_capacity(ids.len().min(limit));
+            for island_id in ids.into_iter().take(limit) {
+                let parameters = [sqlite_run_id(self.run_id), i64::from(island_id.0).into()];
+                let labels = connection.query_with_params(
+                    "SELECT typeof(label), SUBSTR(CAST(label AS BLOB), 1, ?3)
+                     FROM islands WHERE run_id = ?1 AND island_id = ?2 LIMIT 2",
+                    &[parameters[0].clone(), parameters[1].clone(), label_probe.into()],
+                )?;
+                if labels.len() > 1 {
+                    return Err(StorageError::InvalidData {
+                        context: "island_catalog.label",
+                        reason: "duplicate island configuration key".to_owned(),
+                    });
+                }
+                let label = labels.first().map(|row| -> Result<String, StorageError> {
+                    let kind: String = decode(row, 0, "island_catalog.label_type")?;
+                    if kind != "text" {
+                        return Err(StorageError::InvalidData {
+                            context: "island_catalog.label",
+                            reason: "configured label is not text".to_owned(),
+                        });
+                    }
+                    let bytes: Vec<u8> = decode(row, 1, "island_catalog.label")?;
+                    if bytes.len() > MAX_ISLAND_CATALOG_LABEL_BYTES {
+                        return Err(StorageError::InvalidData {
+                            context: "island_catalog.label",
+                            reason: format!(
+                                "configured label exceeds {MAX_ISLAND_CATALOG_LABEL_BYTES} UTF-8 bytes"
+                            ),
+                        });
+                    }
+                    let label = String::from_utf8(bytes).map_err(|error| StorageError::InvalidData {
+                        context: "island_catalog.label",
+                        reason: format!("configured label is not UTF-8: {error}"),
+                    })?;
+                    if label.chars().any(char::is_control) {
+                        return Err(StorageError::InvalidData {
+                            context: "island_catalog.label",
+                            reason: "configured label contains a control character".to_owned(),
+                        });
+                    }
+                    Ok(label)
+                }).transpose()?;
+                let evidence = |sql: &str| -> Result<(u64, Option<u64>, Option<u64>), StorageError> {
+                    let row = connection.query_row_with_params(sql, &parameters)?;
+                    let count = checked_u64(
+                        "island_catalog.count",
+                        decode(&row, 0, "island_catalog.count")?,
+                    )?;
+                    let first = decode::<Option<i64>>(&row, 1, "island_catalog.first_tick")?
+                        .map(|tick| checked_u64("island_catalog.first_tick", tick))
+                        .transpose()?;
+                    let last = decode::<Option<i64>>(&row, 2, "island_catalog.last_tick")?
+                        .map(|tick| checked_u64("island_catalog.last_tick", tick))
+                        .transpose()?;
+                    if (count == 0 && (first.is_some() || last.is_some()))
+                        || (count > 0 && (first.is_none() || last.is_none() || first > last))
+                    {
+                        return Err(StorageError::InvalidData {
+                            context: "island_catalog.tick_range",
+                            reason: "retained count and tick bounds disagree".to_owned(),
+                        });
+                    }
+                    Ok((count, first, last))
+                };
+                let ticks = evidence(
+                    "SELECT COUNT(*), MIN(tick), MAX(tick) FROM tick_summaries
+                     WHERE run_id = ?1 AND island_id = ?2",
+                )?;
+                let metrics = evidence(
+                    "SELECT COUNT(*), MIN(tick), MAX(tick) FROM metrics
+                     WHERE run_id = ?1 AND island_id = ?2",
+                )?;
+                let narrative = evidence(
+                    "SELECT COUNT(*), MIN(tick), MAX(tick) FROM run_events
+                     WHERE run_id = ?1 AND island_id = ?2",
+                )?;
+                islands.push(IslandCatalogEntry {
+                    island_id,
+                    configured: label.is_some(),
+                    label,
+                    tick_count: ticks.0,
+                    metric_count: metrics.0,
+                    narrative_count: narrative.0,
+                    first_tick: [ticks.1, metrics.1, narrative.1].into_iter().flatten().min(),
+                    last_tick: [ticks.2, metrics.2, narrative.2].into_iter().flatten().max(),
+                });
+            }
+            let next_after_island_id = if truncated {
+                islands.last().map(|island| island.island_id)
+            } else {
+                None
+            };
+            connection.execute("COMMIT")?;
+            Ok(IslandCatalogPage {
+                run_id: self.run_id,
+                islands,
+                next_after_island_id,
+                truncated,
+            })
+        })();
+        if result.is_err()
+            && let Err(error) = connection.execute("ROLLBACK")
+        {
+            warn!(%error, "failed to roll back refused island catalog read");
+        }
+        result
     }
 
     /// Read all configured archipelago islands recorded for this run.
@@ -13558,40 +16270,82 @@ impl StorageReader {
              ORDER BY tick ASC, seq ASC",
             &[sqlite_run_id(self.run_id)],
         )?;
-        let mut records = Vec::with_capacity(rows.len());
-        for row in rows {
-            let tick = checked_u64("migrations.tick", decode(&row, 0, "migrations.tick")?)?;
-            let seq = checked_u64("migrations.seq", decode(&row, 1, "migrations.seq")?)?;
-            let from_raw: i64 = decode(&row, 2, "migrations.island_id_from")?;
-            let to_raw: i64 = decode(&row, 3, "migrations.island_id_to")?;
-            let island_id_from = checked_u32("migrations.island_id_from", from_raw)?;
-            let island_id_to = checked_u32("migrations.island_id_to", to_raw)?;
-            let agent_uid = checked_u64(
-                "migrations.agent_uid",
-                decode(&row, 4, "migrations.agent_uid")?,
-            )?;
-            let agent_uid_to = checked_u64(
-                "migrations.agent_uid_to",
-                decode(&row, 5, "migrations.agent_uid_to")?,
-            )?;
-            let rule: String = decode(&row, 6, "migrations.rule")?;
-            let key_value: f64 = decode(&row, 7, "migrations.key_value")?;
-            let rank_raw: i64 = decode(&row, 8, "migrations.rank")?;
-            let rank = usize::try_from(rank_raw).map_err(|e| StorageError::InvalidData {
-                context: "migrations.rank",
-                reason: e.to_string(),
-            })?;
-            records.push(ArchipelagoMigrationRecord {
-                tick,
-                seq,
-                island_id_from,
-                island_id_to,
-                agent_uid,
-                agent_uid_to,
-                rule,
-                key_value,
-                rank,
+        rows.iter()
+            .map(persisted_migration_from_query_row)
+            .collect()
+    }
+
+    /// Read at most `limit` migrations after an exclusive `(tick, sequence)` key.
+    ///
+    /// The finished-run lease holds the selected run immutable across pages. The first
+    /// page uses `None`; a following page uses the last returned record's `(tick, seq)`.
+    /// Results preserve application order, including when a page ends inside a barrier.
+    /// Every returned field has a fixed numeric representation except the selection rule,
+    /// which is limited to 64 UTF-8 bytes before the SQL result materializes it. These
+    /// are result bounds, not an engine-memory or query-execution deadline.
+    ///
+    /// # Errors
+    ///
+    /// Refuses non-finished readers, limits outside 1..=4096, cursors outside the durable
+    /// integer domain, and malformed selected rows. A page validates its returned range;
+    /// callers verifying a complete recording must traverse from `None` to exhaustion.
+    pub fn migration_page(
+        &self,
+        limit: usize,
+        after: Option<(u64, u64)>,
+    ) -> Result<Vec<ArchipelagoMigrationRecord>, StorageError> {
+        if limit == 0 {
+            return Err(StorageError::InvalidData {
+                context: "migration_page.limit",
+                reason: "migration page limit must be nonzero".to_owned(),
             });
+        }
+        let row_limit = checked_query_limit("migration_page.limit", limit)?;
+        let (after_tick, after_seq) = match after {
+            Some((tick, seq)) => (
+                encode_u64("migration_page.after_tick", tick)?.into(),
+                encode_u64("migration_page.after_seq", seq)?.into(),
+            ),
+            None => (SqliteValue::Null, SqliteValue::Null),
+        };
+        let rows = self.finished_connection()?.query_with_params(
+            "SELECT
+                CASE WHEN typeof(tick) = 'integer' THEN tick ELSE NULL END,
+                CASE WHEN typeof(seq) = 'integer' THEN seq ELSE NULL END,
+                CASE WHEN typeof(island_id_from) = 'integer' THEN island_id_from ELSE NULL END,
+                CASE WHEN typeof(island_id_to) = 'integer' THEN island_id_to ELSE NULL END,
+                CASE WHEN typeof(agent_uid) = 'integer' THEN agent_uid ELSE NULL END,
+                CASE WHEN typeof(agent_uid_to) = 'integer' THEN agent_uid_to ELSE NULL END,
+                CASE WHEN typeof(rule) = 'text'
+                          AND length(CAST(rule AS BLOB)) BETWEEN 1 AND ?5
+                     THEN rule ELSE NULL END,
+                CASE WHEN typeof(key_value) IN ('integer', 'real') THEN key_value ELSE NULL END,
+                CASE WHEN typeof(rank) = 'integer' THEN rank ELSE NULL END
+             FROM migrations
+             WHERE run_id = ?1 AND
+                   (?2 IS NULL OR tick > ?2 OR (tick = ?2 AND seq > ?3))
+             ORDER BY tick ASC, seq ASC LIMIT ?4",
+            &[
+                sqlite_run_id(self.run_id),
+                after_tick,
+                after_seq,
+                row_limit.into(),
+                checked_i64("migration_page.rule_bytes", MAX_MIGRATION_RULE_BYTES)?.into(),
+            ],
+        )?;
+        let mut records = Vec::with_capacity(rows.len());
+        let mut previous = after;
+        for row in &rows {
+            let record = persisted_migration_from_query_row(row)?;
+            let identity = (record.tick, record.seq);
+            if previous.is_some_and(|cursor| identity <= cursor) {
+                return Err(StorageError::InvalidData {
+                    context: "migration_page.order",
+                    reason: format!("migration identity {identity:?} did not advance {previous:?}"),
+                });
+            }
+            previous = Some(identity);
+            records.push(record);
         }
         Ok(records)
     }
@@ -13635,51 +16389,204 @@ impl StorageReader {
         Ok(IslandHistory { island_id, points })
     }
 
+    /// Attribute each local injection to its first affected summary interval. A
+    /// policy spawn carries the tick being produced. A start-of-step cohort carries
+    /// the preceding tick, whose completed snapshot cannot already include it.
+    /// At an exact summary, retained membership or a same-tick death establishes
+    /// that the arrival happened before the cut. A migration has its own flow term.
+    fn local_injections_by_tick(
+        &self,
+        island: u32,
+        summaries: &BTreeMap<u64, i64>,
+    ) -> Result<BTreeMap<u64, i64>, StorageError> {
+        let connection = self.connection()?;
+        let rows = connection.query_with_params(
+            "SELECT b.tick, COUNT(*),
+                    SUM(CASE WHEN EXISTS (
+                            SELECT 1 FROM agents a WHERE a.run_id = b.run_id
+                            AND a.island_id = b.island_id AND a.tick = b.tick
+                            AND a.agent_uid = b.agent_uid
+                        ) OR EXISTS (
+                            SELECT 1 FROM deaths d WHERE d.run_id = b.run_id
+                            AND d.island_id = b.island_id AND d.tick = b.tick
+                            AND d.agent_uid = b.agent_uid
+                        ) THEN 1 ELSE 0 END)
+             FROM births b
+             WHERE b.run_id = ?1 AND b.island_id = ?2 AND b.origin = 'injected'
+             AND NOT EXISTS (
+                 SELECT 1 FROM migrations m WHERE m.run_id = b.run_id AND m.tick = b.tick
+                 AND m.island_id_to = b.island_id AND m.agent_uid_to = b.agent_uid
+             )
+             GROUP BY b.tick ORDER BY b.tick",
+            &[sqlite_run_id(self.run_id), i64::from(island).into()],
+        )?;
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let tick = checked_u64("births.tick", decode(&row, 0, "births.tick")?)?;
+            let total: i64 = decode(&row, 1, "births.injection_count")?;
+            let present: i64 = decode(&row, 2, "births.injections_before_cut")?;
+            if let Some(&population) = summaries.get(&tick)
+                && total > present
+            {
+                // Absence supports post-cut attribution only in a complete snapshot.
+                let retained: i64 = connection.query_row_with_params(
+                    "SELECT COUNT(*) FROM agents WHERE run_id = ?1 AND island_id = ?2 AND tick = ?3",
+                    &[sqlite_run_id(self.run_id), i64::from(island).into(), encode_u64("agents.tick", tick)?.into()],
+                )?.get_typed(0)?;
+                if retained != population {
+                    return Err(StorageError::InvalidData {
+                        context: "conservation.injection_phase",
+                        reason: format!("island {island} tick {tick} has {retained} agent rows for population {population}; local injection phase is unresolved"),
+                    });
+                }
+                *counts.entry(tick).or_default() += present;
+                *counts.entry(tick + 1).or_default() += total - present;
+            } else {
+                // Either every arrival was already observable, or this tick lies
+                // strictly inside a sparse summary interval and its phase is immaterial.
+                *counts.entry(tick).or_default() += total;
+            }
+        }
+        Ok(counts)
+    }
+
     /// Audit population conservation for every island at every recorded barrier/tick (bd-16g.5.5.5).
     ///
     /// The conservation identity:
-    ///   pop[t] = pop[prev] + births - deaths + immigrations - emigrations
+    ///   pop[t] = pop[prev] + births + local injections - deaths + immigrations - emigrations
     /// must hold PER ISLAND across all recorded simulation boundaries from the DB alone.
     pub fn audit_archipelago_conservation(
         &self,
     ) -> Result<ArchipelagoConservationAudit, StorageError> {
+        self.read_consistent(Self::archipelago_conservation_in_snapshot)
+    }
+
+    fn recorded_conservation_contract(&self) -> Result<Option<(u64, BTreeSet<u32>)>, StorageError> {
+        let manifest = self.run_manifest()?;
+        let invalid = |reason: String| StorageError::InvalidData {
+            context: "conservation.recording_contract",
+            reason,
+        };
+        let mut document: serde_json::Value = serde_json::from_str(&manifest.manifest_json)
+            .map_err(|error| invalid(error.to_string()))?;
+        let Some(recording) = document
+            .as_object_mut()
+            .and_then(|object| object.remove("archipelago"))
+        else {
+            return Ok(None);
+        };
+        let recording: ConservationRecording =
+            serde_json::from_value(recording).map_err(|error| invalid(error.to_string()))?;
+        let island_ids: BTreeSet<_> = recording.islands.iter().map(|island| island.id.0).collect();
+        if recording.schema != "scriptbots.recorded-archipelago.v1"
+            || recording.science_storage != "complete_barriers"
+            || recording.barrier_interval != 1
+            || recording.ticks == 0
+            || island_ids.is_empty()
+            || island_ids.len() != recording.island_count
+            || island_ids.len() != recording.islands.len()
+        {
+            return Err(invalid(
+                "unsupported or inconsistent archipelago recording contract".to_owned(),
+            ));
+        }
+        Ok(Some((recording.ticks, island_ids)))
+    }
+
+    fn archipelago_conservation_in_snapshot(
+        &self,
+    ) -> Result<ArchipelagoConservationAudit, StorageError> {
         let connection = self.connection()?;
-        let island_rows = connection.query_with_params(
-            "SELECT DISTINCT island_id FROM tick_summaries WHERE run_id = ?1 ORDER BY island_id ASC",
+        let recording = self.recorded_conservation_contract()?;
+        let required_terminal_tick = recording.as_ref().map(|(tick, _)| *tick);
+        let configured: BTreeSet<_> = connection
+            .query_with_params(
+                "SELECT island_id FROM islands WHERE run_id = ?1",
+                &[sqlite_run_id(self.run_id)],
+            )?
+            .iter()
+            .map(|row| checked_u32("islands.island_id", decode(row, 0, "islands.island_id")?))
+            .collect::<Result<_, StorageError>>()?;
+        let mut island_ids = configured.clone();
+        if let Some((_, declared)) = &recording {
+            island_ids.extend(declared);
+        }
+        let observed = connection.query_with_params(
+            "SELECT island_id FROM tick_summaries WHERE run_id = ?1
+             UNION SELECT island_id FROM births WHERE run_id = ?1
+             UNION SELECT island_id FROM deaths WHERE run_id = ?1
+             UNION SELECT island_id_from FROM migrations WHERE run_id = ?1
+             UNION SELECT island_id_to FROM migrations WHERE run_id = ?1",
             &[sqlite_run_id(self.run_id)],
         )?;
+        for row in observed {
+            island_ids.insert(checked_u32(
+                "conservation.island_id",
+                decode(&row, 0, "conservation.island_id")?,
+            )?);
+        }
         let mut breaches = Vec::new();
         let mut total_ticks_checked = 0usize;
-        let total_islands_checked = island_rows.len();
+        let mut total_islands_checked = 0usize;
+        let mut audited_injections = 0_i64;
+        let mut coverage = Vec::with_capacity(island_ids.len());
 
-        for i_row in island_rows {
-            let island_id_raw: i64 = decode(&i_row, 0, "tick_summaries.island_id")?;
-            let island_id = checked_u32("tick_summaries.island_id", island_id_raw)?;
-
+        for island_id in island_ids {
+            let island_id_raw = i64::from(island_id);
             let summary_rows = connection.query_with_params(
                 "SELECT tick, agent_count FROM tick_summaries
                  WHERE run_id = ?1 AND island_id = ?2
                  ORDER BY tick ASC",
                 &[sqlite_run_id(self.run_id), island_id_raw.into()],
             )?;
-            if summary_rows.is_empty() {
-                continue;
-            }
-
-            let mut prev_tick: u64 = checked_u64(
-                "tick_summaries.tick",
-                decode(&summary_rows[0], 0, "tick_summaries.tick")?,
-            )?;
-            let mut expected_pop: i64 = decode(&summary_rows[0], 1, "tick_summaries.agent_count")?;
-
-            for row in summary_rows.iter().skip(1) {
-                total_ticks_checked += 1;
-                let cur_tick = checked_u64(
+            let mut populations = BTreeMap::new();
+            for row in &summary_rows {
+                let tick = checked_u64(
                     "tick_summaries.tick",
                     decode(row, 0, "tick_summaries.tick")?,
                 )?;
-                let recorded_pop: i64 = decode(row, 1, "tick_summaries.agent_count")?;
+                populations.insert(tick, decode(row, 1, "tick_summaries.agent_count")?);
+            }
+            let first_tick = populations.keys().next().copied();
+            let last_tick = populations.keys().next_back().copied();
+            let mut gaps = Vec::new();
+            if populations.len() < 2 {
+                gaps.push(ConservationCoverageGap::NoInterval);
+            }
+            if (!configured.is_empty() || recording.is_some()) && !configured.contains(&island_id) {
+                gaps.push(ConservationCoverageGap::MissingConfiguration);
+            }
+            if let Some((terminal, declared)) = &recording {
+                if !declared.contains(&island_id) {
+                    gaps.push(ConservationCoverageGap::UndeclaredIsland);
+                }
+                // Unique integer ticks and both endpoints prove complete coverage.
+                if first_tick != Some(1)
+                    || last_tick != Some(*terminal)
+                    || u64::try_from(populations.len()).ok() != Some(*terminal)
+                {
+                    gaps.push(ConservationCoverageGap::IncompleteRecordedTicks);
+                }
+            }
+            coverage.push(IslandConservationCoverage {
+                island_id,
+                summary_count: populations.len(),
+                first_tick,
+                last_tick,
+                gaps,
+            });
+            if populations.len() < 2 {
+                continue;
+            }
+            total_islands_checked += 1;
+            let injections = self.local_injections_by_tick(island_id, &populations)?;
+            let mut intervals = populations.into_iter();
+            let Some((mut prev_tick, mut expected_pop)) = intervals.next() else {
+                continue;
+            };
 
+            for (cur_tick, recorded_pop) in intervals {
+                total_ticks_checked += 1;
                 let births: i64 = connection
                     .query_row_with_params(
                         "SELECT COUNT(*) FROM births
@@ -13732,7 +16639,20 @@ impl StorageReader {
                     )?
                     .get_typed(0)?;
 
-                expected_pop = expected_pop + births - deaths + immigrations - emigrations;
+                let local_injections: i64 = injections
+                    .range((prev_tick + 1)..=cur_tick)
+                    .map(|(_, count)| *count)
+                    .sum();
+                audited_injections += local_injections;
+                let reconstructed =
+                    i128::from(expected_pop) + i128::from(births) + i128::from(local_injections)
+                        - i128::from(deaths)
+                        + i128::from(immigrations)
+                        - i128::from(emigrations);
+                expected_pop = i64::try_from(reconstructed).map_err(|_| StorageError::InvalidData {
+                    context: "conservation.expected_population",
+                    reason: format!("island {island_id} tick {cur_tick} reconstructed population exceeds the storage integer range"),
+                })?;
                 if expected_pop != recorded_pop {
                     breaches.push(IslandConservationBreach {
                         island_id,
@@ -13740,6 +16660,7 @@ impl StorageReader {
                         expected_population: expected_pop,
                         recorded_population: recorded_pop,
                         births,
+                        local_injections,
                         deaths,
                         immigrations,
                         emigrations,
@@ -13751,7 +16672,12 @@ impl StorageReader {
         }
 
         Ok(ArchipelagoConservationAudit {
-            passed: breaches.is_empty(),
+            passed: total_ticks_checked > 0
+                && breaches.is_empty()
+                && coverage.iter().all(|island| island.gaps.is_empty()),
+            coverage,
+            required_terminal_tick,
+            local_injections: audited_injections,
             total_islands_checked,
             total_ticks_checked,
             breaches,
@@ -13760,6 +16686,10 @@ impl StorageReader {
 
     /// Complete offline reconstruction of an archipelago simulation run from the DB alone (bd-16g.5.5.5).
     pub fn archipelago_report(&self) -> Result<ArchipelagoReport, StorageError> {
+        self.read_consistent(Self::archipelago_report_in_snapshot)
+    }
+
+    fn archipelago_report_in_snapshot(&self) -> Result<ArchipelagoReport, StorageError> {
         let mut islands = self.archipelago_islands()?;
         if islands.is_empty() {
             let connection = self.connection()?;
@@ -13789,7 +16719,7 @@ impl StorageReader {
             .map(|((from, to), count)| MigrationEdgeSummary { from, to, count })
             .collect();
         let migrations = self.migrations()?;
-        let conservation_audit = self.audit_archipelago_conservation()?;
+        let conservation_audit = self.archipelago_conservation_in_snapshot()?;
 
         Ok(ArchipelagoReport {
             run_id: self.run_id,
@@ -13805,7 +16735,8 @@ impl StorageReader {
     ///
     /// The optional tick range is half-open (`start..end`). Results are ordered by ascending
     /// BM25 score (SQLite FTS5 assigns lower scores to better matches), followed by the
-    /// canonical `(tick, kind, metric)` identity as a deterministic tie-break. `limit` is
+    /// canonical `(tick, kind, metric, island_id)` identity as a deterministic tie-break.
+    /// When `island` is selected, its predicate is applied before the result limit. `limit` is
     /// capped by the storage-wide 4096-row page ceiling. BM25 statistics cover the complete
     /// database corpus, even though returned rows are scoped to this reader's run, so scores are
     /// stable only while that database is unchanged and must not be compared across databases.
@@ -13816,6 +16747,7 @@ impl StorageReader {
         query: &str,
         tick_range: Option<(u64, u64)>,
         limit: usize,
+        island: Option<IslandId>,
     ) -> Result<Vec<NarrativeHit>, StorageError> {
         let started = Instant::now();
         let match_query = narrative_match_query(query)?;
@@ -13835,6 +16767,7 @@ impl StorageReader {
             run_id = %self.run_id,
             query_bytes = query.len(),
             tick_range = ?tick_range,
+            island = ?island,
             limit
         );
         let _entered = span.enter();
@@ -13862,14 +16795,16 @@ impl StorageReader {
                AND events.run_id = ?2
                AND (?3 IS NULL OR events.tick >= ?3)
                AND (?4 IS NULL OR events.tick < ?4)
+               AND (?5 IS NULL OR events.island_id = ?5)
              ORDER BY bm25(run_events_fts) ASC,
                       events.tick ASC, events.kind ASC, events.metric ASC, events.island_id ASC
-             LIMIT ?5",
+             LIMIT ?6",
             &[
                 match_query.as_str().into(),
                 sqlite_run_id(self.run_id),
                 start_tick,
                 end_tick,
+                island.map_or(SqliteValue::Null, |id| i64::from(id.0).into()),
                 bound.into(),
             ],
         )?;
@@ -13901,11 +16836,13 @@ impl StorageReader {
     /// This is a relational tick scan rather than an FTS query, so returned hits have no BM25
     /// rank. The inclusive window is saturated at zero and `i64::MAX`. A window containing more
     /// than [`MAX_STORAGE_QUERY_PAGE`] rows returns a typed refusal instead of silently
-    /// truncating the chronology.
+    /// truncating the chronology. An optional island selection is applied before checking
+    /// the density limit, so events on other islands cannot crowd out the selected history.
     pub fn narrative_around_tick(
         &self,
         tick: u64,
         window: u64,
+        island: Option<IslandId>,
     ) -> Result<Vec<NarrativeHit>, StorageError> {
         let started = Instant::now();
         checked_narrative_tick("center", tick)?;
@@ -13920,7 +16857,8 @@ impl StorageReader {
             "storage.narrative_around_tick",
             run_id = %self.run_id,
             tick,
-            window
+            window,
+            island = ?island
         );
         let _entered = span.enter();
         let rows = self.connection()?.query_with_params(
@@ -13929,12 +16867,14 @@ impl StorageReader {
                     schema_version, island_id
              FROM run_events
              WHERE run_id = ?1 AND tick >= ?2 AND tick <= ?3
+               AND (?4 IS NULL OR island_id = ?4)
              ORDER BY tick ASC, kind ASC, metric ASC, island_id ASC
-             LIMIT ?4",
+             LIMIT ?5",
             &[
                 sqlite_run_id(self.run_id),
                 start_tick.into(),
                 end_tick.into(),
+                island.map_or(SqliteValue::Null, |id| i64::from(id.0).into()),
                 probe_limit.into(),
             ],
         )?;
@@ -13975,31 +16915,90 @@ impl StorageReader {
         metrics_at_tick_for_run(self.connection()?, self.run_id, tick, limit)
     }
 
-    /// Read up to `limit` recent metric rows for the selected run.
+    /// Read up to `limit` recent metric rows for the selected island-zero run.
+    ///
+    /// This projection has no island identity. Refuse foreign-island science anywhere in the
+    /// selected run before limiting rows, rather than pooling different populations under
+    /// the same metric name or letting a recent page hide the ambiguous source.
     pub fn recent_metrics(&self, limit: usize) -> Result<Vec<PersistedMetric>, StorageError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let bound = checked_query_limit("recent_metrics.limit", limit)?;
-        let rows = self.connection()?.query_with_params(
-            "SELECT tick, name, value
-             FROM metrics
-             WHERE run_id = ?1
-             ORDER BY tick DESC, name DESC
-             LIMIT ?2",
-            &[sqlite_run_id(self.run_id), bound.into()],
-        )?;
+        self.recent_metric_page(limit, None)
+            .map(|page| page.readings)
+    }
 
-        let mut readings = Vec::with_capacity(rows.len());
-        for row in rows {
-            readings.push(PersistedMetric {
-                tick: checked_u64("metrics.tick", decode(&row, 0, "metrics.tick")?)?,
-                name: decode(&row, 1, "metrics.name")?,
-                value: decode(&row, 2, "metrics.value")?,
+    /// Read the newest bounded metric page from one explicitly selected island.
+    ///
+    /// Without a selector the entire run must contain only island-zero science. With a
+    /// selector, including zero, retained island metadata, summaries, metrics or narrated
+    /// events must establish that island's presence in this run. A missing island is refused rather than
+    /// reported as an empty scientific population. A known island with no metrics is empty.
+    ///
+    /// Run and island filtering precede the row limit. One extra row determines whether
+    /// older history was omitted, including when the limit cuts through a tick's metrics.
+    /// A deferred read transaction binds scope validation and rows to one database view,
+    /// including when a live writer adds another island between client observations.
+    /// The result bounds allocation, not database execution time. Values must be finite.
+    pub fn recent_metric_page(
+        &self,
+        limit: usize,
+        island: Option<IslandId>,
+    ) -> Result<RecentMetricPage, StorageError> {
+        let bound = checked_query_limit("recent_metrics.limit", limit)?;
+        if limit == 0 {
+            return Err(StorageError::InvalidData {
+                context: "recent_metrics.limit",
+                reason: "a metric page requires a positive row limit".to_owned(),
             });
         }
-        readings.reverse();
-        Ok(readings)
+        let connection = self.connection()?;
+        connection.execute("BEGIN DEFERRED")?;
+        let result: Result<RecentMetricPage, StorageError> = (|| {
+            let island_id = self.select_science_island(island, "recent_metrics.island_scope")?;
+            let rows = connection.query_with_params(
+                "SELECT tick, name, value
+             FROM metrics
+             WHERE run_id = ?1 AND island_id = ?2
+             ORDER BY tick DESC, name DESC
+             LIMIT ?3",
+                &[
+                    sqlite_run_id(self.run_id),
+                    i64::from(island_id.0).into(),
+                    (bound + 1).into(),
+                ],
+            )?;
+
+            let truncated = rows.len() > limit;
+            let mut readings = Vec::with_capacity(rows.len().min(limit));
+            for row in rows.into_iter().take(limit) {
+                let tick = checked_u64("metrics.tick", decode(&row, 0, "metrics.tick")?)?;
+                let name: String = decode(&row, 1, "metrics.name")?;
+                let value: f64 = decode(&row, 2, "metrics.value")?;
+                if !value.is_finite() {
+                    return Err(StorageError::InvalidData {
+                        context: "metrics.value",
+                        reason: format!("metric {name:?} at tick {tick} is not finite"),
+                    });
+                }
+                readings.push(PersistedMetric { tick, name, value });
+            }
+            readings.reverse();
+            connection.execute("COMMIT")?;
+            Ok(RecentMetricPage {
+                run_id: self.run_id,
+                island_id,
+                row_limit: limit,
+                truncated,
+                readings,
+            })
+        })();
+        if result.is_err()
+            && let Err(error) = connection.execute("ROLLBACK")
+        {
+            warn!(%error, "failed to roll back refused metric page read");
+        }
+        result
     }
 
     /// Tick of every persisted batch summary, ascending.
@@ -14023,236 +17022,205 @@ impl StorageReader {
             .collect()
     }
 
-    /// Load a bounded page of the newest tick summaries in chronological order.
+    /// Load a bounded page of the newest island-zero tick summaries in chronological order.
+    ///
+    /// This projection carries no island identity. A positive-limit read therefore refuses
+    /// foreign-island science anywhere in the selected run before limiting rows. Scope
+    /// validation and row selection share one deferred read transaction.
     pub fn recent_ticks(&self, limit: usize) -> Result<Vec<PersistedTick>, StorageError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let bound = checked_query_limit("recent_ticks.limit", limit)?;
-        let rows = self.connection()?.query_with_params(
-            "SELECT tick, epoch, closed, agent_count, births, deaths,
-                    total_energy, average_energy, average_health
-             FROM tick_summaries
-             WHERE run_id = ?1
-             ORDER BY tick DESC
-             LIMIT ?2",
-            &[sqlite_run_id(self.run_id), bound.into()],
-        )?;
-
-        let mut ticks = Vec::with_capacity(rows.len());
-        for row in rows {
-            ticks.push(PersistedTick {
-                tick: checked_u64(
-                    "tick_summaries.tick",
-                    decode(&row, 0, "tick_summaries.tick")?,
-                )?,
-                epoch: checked_u64(
-                    "tick_summaries.epoch",
-                    decode(&row, 1, "tick_summaries.epoch")?,
-                )?,
-                closed: decode(&row, 2, "tick_summaries.closed")?,
-                agent_count: checked_usize(
-                    "tick_summaries.agent_count",
-                    decode(&row, 3, "tick_summaries.agent_count")?,
-                )?,
-                births: checked_usize(
-                    "tick_summaries.births",
-                    decode(&row, 4, "tick_summaries.births")?,
-                )?,
-                deaths: checked_usize(
-                    "tick_summaries.deaths",
-                    decode(&row, 5, "tick_summaries.deaths")?,
-                )?,
-                total_energy: decode(&row, 6, "tick_summaries.total_energy")?,
-                average_energy: decode(&row, 7, "tick_summaries.average_energy")?,
-                average_health: decode(&row, 8, "tick_summaries.average_health")?,
-            });
-        }
-        ticks.reverse();
-        Ok(ticks)
+        self.recent_tick_page(limit, None).map(|page| page.ticks)
     }
 
-    /// Load a versioned, gap-checked canonical audio input timeline for the half-open tick range `[from_tick, to_tick)`.
+    /// Read the newest summary page for one selected island, preserving its provenance.
     ///
-    /// # Errors
-    /// Returns [`StorageError::InvalidData`] if:
-    /// - `from_tick > to_tick` (invalid range),
-    /// - any tick in `[from_tick, to_tick)` is absent, gapped, or cadence-aggregated without exact per-tick data.
-    pub fn load_audio_timeline(
+    /// The default scope refuses any foreign-island science before applying the row limit.
+    /// Explicit selection requires retained configuration, metric, tick or narrated evidence.
+    /// Scope validation, lookahead and rows share one deferred read transaction. A known
+    /// island with no summaries is empty; an unknown island is an error. Summary cadence is
+    /// preserved, so this page is not a claim of complete per-tick simulation history.
+    /// The positive row limit bounds returned rows and allocation, not SQL execution time.
+    pub fn recent_tick_page(
         &self,
-        from_tick: u64,
-        to_tick: u64,
-    ) -> Result<AudioTimeline, StorageError> {
-        if from_tick > to_tick {
+        limit: usize,
+        island: Option<IslandId>,
+    ) -> Result<RecentTickPage, StorageError> {
+        self.tick_page_through(limit, island, None)
+    }
+
+    /// Read a bounded history window ending at an inclusive recorded-tick upper bound.
+    ///
+    /// `None` selects the newest summaries. Scope and the optional tick bound are applied
+    /// before limiting rows, within the same transaction as membership and lookahead.
+    /// A truncated window has a genuinely older summary; its first tick minus one can be
+    /// used as the next inclusive upper bound without overlapping the previous window.
+    /// Bounds above the signed storage range include every representable recorded tick;
+    /// they never manufacture observations or advance the selected population.
+    pub fn tick_page_through(
+        &self,
+        limit: usize,
+        island: Option<IslandId>,
+        through_tick: Option<u64>,
+    ) -> Result<RecentTickPage, StorageError> {
+        let bound = checked_query_limit("recent_ticks.limit", limit)?;
+        if limit == 0 {
             return Err(StorageError::InvalidData {
-                context: "audio_timeline.range",
-                reason: format!("from_tick {from_tick} > to_tick {to_tick}"),
+                context: "recent_ticks.limit",
+                reason: "a tick page requires a positive row limit".to_owned(),
             });
         }
-
+        let through_tick = through_tick.map_or(i64::MAX, |tick| {
+            i64::try_from(tick).unwrap_or(i64::MAX)
+        });
         let connection = self.connection()?;
-        let run_row = connection.query_row_with_params(
-            "SELECT root_seed_hex, normalized_config_json, config_digest FROM runs WHERE run_id = ?1",
-            &[sqlite_run_id(self.run_id)],
-        )?;
-        let root_seed_hex: String = decode(&run_row, 0, "runs.root_seed_hex")?;
-        let normalized_config_json: String = decode(&run_row, 1, "runs.normalized_config_json")?;
-        let config_digest: String = decode(&run_row, 2, "runs.config_digest")?;
-
-        let run_seed = u64::from_str_radix(root_seed_hex.trim_start_matches("0x"), 16).unwrap_or(0);
-
-        let tick_rate = serde_json::from_str::<serde_json::Value>(&normalized_config_json)
-            .ok()
-            .and_then(|v| {
-                v.get("simulation")
-                    .and_then(|s| s.get("target_ticks_per_second"))
-                    .and_then(serde_json::Value::as_u64)
-            })
-            .unwrap_or(60);
-
-        if from_tick == to_tick {
-            return Ok(AudioTimeline {
-                schema_version: 1,
-                run_id: self.run_id,
-                run_seed,
-                tick_rate,
-                mapper_version: 1,
-                audio_config_digest: config_digest,
-                from_tick,
-                to_tick,
-                frames: Vec::new(),
-            });
-        }
-
-        // Check if a pre-persisted audio timeline artifact exists
-        let artifact_id = format!("audio_timeline:{from_tick}:{to_tick}");
-        let artifact_rows = connection.query_with_params(
-            "SELECT metadata_json FROM artifacts WHERE run_id = ?1 AND artifact_id = ?2",
-            &[sqlite_run_id(self.run_id), artifact_id.as_str().into()],
-        )?;
-        if let Some(art_row) = artifact_rows.first() {
-            let metadata_json: String = decode(art_row, 0, "artifacts.metadata_json")?;
-            if let Ok(timeline) = serde_json::from_str::<AudioTimeline>(&metadata_json) {
-                return Ok(timeline);
-            }
-        }
-
-        let total_count = (to_tick - from_tick) as usize;
-        let mut frames = Vec::with_capacity(total_count);
-        let mut current_tick = from_tick;
-        const CHUNK_SIZE: u64 = 1024;
-
-        while current_tick < to_tick {
-            let chunk_end = (current_tick + CHUNK_SIZE).min(to_tick);
-            let chunk_from_i64 =
-                i64::try_from(current_tick).map_err(|e| StorageError::InvalidData {
-                    context: "audio_timeline.from_tick",
-                    reason: e.to_string(),
-                })?;
-            let chunk_to_i64 = i64::try_from(chunk_end).map_err(|e| StorageError::InvalidData {
-                context: "audio_timeline.to_tick",
-                reason: e.to_string(),
-            })?;
-
-            let summary_rows = connection.query_with_params(
-                "SELECT tick, sum(agent_count), sum(births), sum(deaths), avg(average_energy), avg(average_health)
+        connection.execute("BEGIN DEFERRED")?;
+        let result: Result<RecentTickPage, StorageError> = (|| {
+            let island_id = self.select_science_island(island, "recent_ticks.island_scope")?;
+            let mut parameters = vec![
+                sqlite_run_id(self.run_id),
+                i64::from(island_id.0).into(),
+                (bound + 1).into(),
+            ];
+            let sql = if through_tick < i64::MAX {
+                parameters.push(through_tick.into());
+                "SELECT tick, epoch, closed, agent_count, births, deaths,
+                    total_energy, average_energy, average_health
                  FROM tick_summaries
-                 WHERE run_id = ?1 AND tick >= ?2 AND tick < ?3
-                 GROUP BY tick
-                 ORDER BY tick ASC",
-                &[sqlite_run_id(self.run_id), chunk_from_i64.into(), chunk_to_i64.into()],
-            )?;
+                 WHERE run_id = ?1 AND island_id = ?2 AND tick <= ?4
+                 ORDER BY tick DESC
+                 LIMIT ?3"
+            } else {
+                // Preserve the unbounded newest-page query, including its refusal of
+                // noninteger tick rows that a numeric upper predicate could conceal.
+                "SELECT tick, epoch, closed, agent_count, births, deaths,
+                    total_energy, average_energy, average_health
+                 FROM tick_summaries
+                 WHERE run_id = ?1 AND island_id = ?2
+                 ORDER BY tick DESC
+                 LIMIT ?3"
+            };
+            let rows = connection.query_with_params(sql, &parameters)?;
 
-            let expected_chunk_count = (chunk_end - current_tick) as usize;
-            if summary_rows.len() != expected_chunk_count {
-                let mut expected = current_tick;
-                for row in &summary_rows {
-                    let tick_val = checked_u64(
+            let truncated = rows.len() > limit;
+            let mut ticks = Vec::with_capacity(rows.len().min(limit));
+            for (index, row) in rows.into_iter().enumerate() {
+                let tick = PersistedTick {
+                    tick: checked_u64(
                         "tick_summaries.tick",
-                        decode(row, 0, "tick_summaries.tick")?,
-                    )?;
-                    if tick_val != expected {
+                        decode(&row, 0, "tick_summaries.tick")?,
+                    )?,
+                    epoch: checked_u64(
+                        "tick_summaries.epoch",
+                        decode(&row, 1, "tick_summaries.epoch")?,
+                    )?,
+                    closed: decode(&row, 2, "tick_summaries.closed")?,
+                    agent_count: checked_usize(
+                        "tick_summaries.agent_count",
+                        decode(&row, 3, "tick_summaries.agent_count")?,
+                    )?,
+                    births: checked_usize(
+                        "tick_summaries.births",
+                        decode(&row, 4, "tick_summaries.births")?,
+                    )?,
+                    deaths: checked_usize(
+                        "tick_summaries.deaths",
+                        decode(&row, 5, "tick_summaries.deaths")?,
+                    )?,
+                    total_energy: decode(&row, 6, "tick_summaries.total_energy")?,
+                    average_energy: decode(&row, 7, "tick_summaries.average_energy")?,
+                    average_health: decode(&row, 8, "tick_summaries.average_health")?,
+                };
+                for (context, value) in [
+                    ("tick_summaries.total_energy", tick.total_energy),
+                    ("tick_summaries.average_energy", tick.average_energy),
+                    ("tick_summaries.average_health", tick.average_health),
+                ] {
+                    if !value.is_finite() {
                         return Err(StorageError::InvalidData {
-                            context: "audio_timeline.gap",
-                            reason: format!("missing tick {expected} in [{from_tick}, {to_tick})"),
+                            context,
+                            reason: format!(
+                                "non-finite summary at tick {} in island {}",
+                                tick.tick, island_id.0
+                            ),
                         });
                     }
-                    expected += 1;
                 }
-                return Err(StorageError::InvalidData {
-                    context: "audio_timeline.gap",
-                    reason: format!("missing tick {expected} in [{from_tick}, {to_tick})"),
-                });
-            }
-
-            // Query spike hit counts in chunk
-            let event_rows = connection.query_with_params(
-                "SELECT tick, sum(count) FROM events
-                 WHERE run_id = ?1 AND tick >= ?2 AND tick < ?3 AND kind IN ('spike_hit', 'combat')
-                 GROUP BY tick",
-                &[
-                    sqlite_run_id(self.run_id),
-                    chunk_from_i64.into(),
-                    chunk_to_i64.into(),
-                ],
-            )?;
-            let mut spike_hits_map: std::collections::HashMap<u64, u32> =
-                std::collections::HashMap::new();
-            for row in event_rows {
-                let tick_val = checked_u64("events.tick", decode(&row, 0, "events.tick")?)?;
-                let count_val: i64 = decode(&row, 1, "events.count")?;
-                spike_hits_map.insert(tick_val, u32::try_from(count_val).unwrap_or(u32::MAX));
-            }
-
-            for (expected, row) in (current_tick..chunk_end).zip(summary_rows) {
-                let tick_val = checked_u64(
-                    "tick_summaries.tick",
-                    decode(&row, 0, "tick_summaries.tick")?,
-                )?;
-                if tick_val != expected {
-                    return Err(StorageError::InvalidData {
-                        context: "audio_timeline.gap",
-                        reason: format!("missing tick {expected} in [{from_tick}, {to_tick})"),
-                    });
+                if index < limit {
+                    ticks.push(tick);
                 }
-
-                let pop: i64 = decode(&row, 1, "tick_summaries.agent_count")?;
-                let births: i64 = decode(&row, 2, "tick_summaries.births")?;
-                let deaths: i64 = decode(&row, 3, "tick_summaries.deaths")?;
-                let avg_energy: f64 = decode(&row, 4, "tick_summaries.average_energy")?;
-                let avg_health: f64 = decode(&row, 5, "tick_summaries.average_health")?;
-                let spike_hits = spike_hits_map.get(&tick_val).copied().unwrap_or(0);
-
-                frames.push(scriptbots_core::audio::AudioFrame {
-                    tick: tick_val,
-                    population: u32::try_from(pop.max(0)).unwrap_or(u32::MAX),
-                    births: u32::try_from(births.max(0)).unwrap_or(u32::MAX),
-                    deaths: u32::try_from(deaths.max(0)).unwrap_or(u32::MAX),
-                    spike_hits,
-                    herbivore_share: 0.5,
-                    mean_energy: avg_energy as f32,
-                    mean_health: avg_health as f32,
-                    crowding: 0.0,
-                    spike_positions: [scriptbots_core::audio::SpatialPosition::default();
-                        scriptbots_core::audio::MAX_SPATIAL_EVENTS],
-                    spike_position_count: 0,
-                });
             }
-
-            current_tick = chunk_end;
+            ticks.reverse();
+            connection.execute("COMMIT")?;
+            Ok(RecentTickPage {
+                run_id: self.run_id,
+                island_id,
+                row_limit: limit,
+                truncated,
+                ticks,
+            })
+        })();
+        if result.is_err()
+            && let Err(error) = connection.execute("ROLLBACK")
+        {
+            warn!(%error, "failed to roll back refused tick page read");
         }
+        result
+    }
 
-        Ok(AudioTimeline {
-            schema_version: 1,
-            run_id: self.run_id,
-            run_seed,
-            tick_rate,
-            mapper_version: 1,
-            audio_config_digest: config_digest,
-            from_tick,
-            to_tick,
-            frames,
-        })
+    /// Count the complete retained lifecycle ledger of one selected island.
+    ///
+    /// Counts share one read transaction and are not limited to a recent summary page.
+    /// Biological births exclude spawned founders and immigrant arrival rows; migration
+    /// counts come from the explicit migration ledger. Default scope retains the complete-run
+    /// island-zero guard. These counts describe retained evidence, not conservation proof.
+    pub fn island_ledger_summary(
+        &self,
+        island: Option<IslandId>,
+    ) -> Result<IslandLedgerSummary, StorageError> {
+        let connection = self.connection()?;
+        connection.execute("BEGIN DEFERRED")?;
+        let result: Result<IslandLedgerSummary, StorageError> = (|| {
+            let island_id = self.select_science_island(island, "island_ledger.island_scope")?;
+            let parameters = [sqlite_run_id(self.run_id), i64::from(island_id.0).into()];
+            let count = |sql, context| -> Result<u64, StorageError> {
+                let row = connection.query_row_with_params(sql, &parameters)?;
+                checked_u64(context, decode(&row, 0, context)?)
+            };
+            let summary = IslandLedgerSummary {
+                run_id: self.run_id,
+                island_id,
+                tick_count: count(
+                    "SELECT COUNT(*) FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2",
+                    "tick_summaries.count",
+                )?,
+                birth_records: count(
+                    "SELECT COUNT(*) FROM births WHERE run_id = ?1 AND island_id = ?2 AND origin = 'born'",
+                    "births.count",
+                )?,
+                death_records: count(
+                    "SELECT COUNT(*) FROM deaths WHERE run_id = ?1 AND island_id = ?2",
+                    "deaths.count",
+                )?,
+                immigration_records: count(
+                    "SELECT COUNT(*) FROM migrations WHERE run_id = ?1 AND island_id_to = ?2",
+                    "migrations.inbound_count",
+                )?,
+                emigration_records: count(
+                    "SELECT COUNT(*) FROM migrations WHERE run_id = ?1 AND island_id_from = ?2",
+                    "migrations.outbound_count",
+                )?,
+            };
+            connection.execute("COMMIT")?;
+            Ok(summary)
+        })();
+        if result.is_err()
+            && let Err(error) = connection.execute("ROLLBACK")
+        {
+            warn!(%error, "failed to roll back refused island lifecycle read");
+        }
+        result
     }
 
     /// Summarize the durable tick and lifecycle ledgers for a completed run.
@@ -15201,43 +18169,58 @@ fn read_host_journal_events(
         let mut next = range.first;
         while events.len() < limit && range.contains(next) {
             let event = encode_journal_u64(next.get());
-            let metadata = connection.query_with_params(
-                "SELECT archive.journal_sequence, archive.payload_version,
-                        archive.payload_digest, length(CAST(archive.payload_json AS BLOB))
-                 FROM host_journal_batch_ledger AS ledger
-                 JOIN host_journal_archive AS archive
-                   ON archive.run_id = ledger.run_id
-                  AND archive.host_session_id = ledger.host_session_id
-                  AND archive.journal_sequence = ledger.journal_sequence
-                 WHERE ledger.run_id = ?1 AND ledger.host_session_id = ?2
-                   AND ledger.scientific_event_sequence = ?3 AND ledger.state = 'durable'",
+            // Point-seek the event index, then the archive primary key. On the pinned
+            // engine the ledger/archive join can scan the growing archive for every event.
+            let ledger = connection.query_with_params(
+                "SELECT journal_sequence FROM host_journal_batch_ledger
+                 WHERE run_id = ?1 AND host_session_id = ?2
+                   AND scientific_event_sequence = ?3 AND state = 'durable'",
                 &[
                     sqlite_run_id(run_id),
                     session.as_str().into(),
                     event.as_str().into(),
                 ],
             )?;
-            let [metadata] = metadata.as_slice() else {
+            let [row] = ledger.as_slice() else {
                 return Err(StorageError::InvalidData {
                     context: "host_journal_batch_ledger.scientific_event_sequence",
                     reason: format!(
                         "durable event {} has {} ledger rows",
                         next.get(),
-                        metadata.len()
+                        ledger.len()
                     ),
                 });
             };
-            let journal: String = decode(metadata, 0, "host_journal_archive.journal_sequence")?;
-            let payload_version: i64 = decode(metadata, 1, "host_journal_archive.payload_version")?;
+            let journal: String = decode(row, 0, "host_journal_batch_ledger.journal_sequence")?;
+            // Return the bytes only when they fit. Length and payload come from
+            // the same archive row, including for multibyte UTF-8 text.
+            let budget =
+                i64::try_from(remaining_bytes).map_err(|error| StorageError::InvalidData {
+                    context: "host_journal_reader.maximum_bytes",
+                    reason: error.to_string(),
+                })?;
+            let record = connection.query_row_with_params(
+                "SELECT payload_version, payload_digest, length(CAST(payload_json AS BLOB)),
+                        CASE WHEN length(CAST(payload_json AS BLOB)) <= ?4 THEN payload_json END
+                 FROM host_journal_archive
+                 WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3",
+                &[
+                    sqlite_run_id(run_id),
+                    session.as_str().into(),
+                    journal.as_str().into(),
+                    budget.into(),
+                ],
+            )?;
+            let payload_version: i64 = decode(&record, 0, "host_journal_archive.payload_version")?;
             if payload_version != i64::from(HOST_JOURNAL_ARCHIVE_VERSION) {
                 return Err(StorageError::InvalidData {
                     context: "host_journal_archive.payload_version",
                     reason: unsupported_archive_version_reason(payload_version),
                 });
             }
-            let digest: String = decode(metadata, 2, "host_journal_archive.payload_digest")?;
+            let digest: String = decode(&record, 1, "host_journal_archive.payload_digest")?;
             let payload_bytes: i64 =
-                decode(metadata, 3, "host_journal_archive.payload_json.length")?;
+                decode(&record, 2, "host_journal_archive.payload_json.length")?;
             let payload_bytes =
                 usize::try_from(payload_bytes).map_err(|error| StorageError::InvalidData {
                     context: "host_journal_archive.payload_json",
@@ -15255,24 +18238,7 @@ fn read_host_journal_events(
                 }
                 break;
             }
-            let payload_row = connection.query_row_with_params(
-                "SELECT payload_json FROM host_journal_archive
-                 WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3
-                   AND length(CAST(payload_json AS BLOB)) = ?4",
-                &[
-                    sqlite_run_id(run_id),
-                    session.as_str().into(),
-                    journal.as_str().into(),
-                    i64::try_from(payload_bytes)
-                        .map_err(|error| StorageError::InvalidData {
-                            context: "host_journal_archive.payload_json",
-                            reason: error.to_string(),
-                        })?
-                        .into(),
-                ],
-            )?;
-            let payload_json: String =
-                decode(&payload_row, 0, "host_journal_archive.payload_json")?;
+            let payload_json: String = decode(&record, 3, "host_journal_archive.payload_json")?;
             let batch_id = JournalBatchId::new(
                 session_id,
                 decode_journal_u64("host_journal_archive.journal_sequence", &journal)?,
@@ -15392,13 +18358,16 @@ pub struct Storage {
     death_flush_threshold: usize,
     replay_flush_threshold: usize,
     analytics: Option<AnalyticsSnapshotProvider>,
+    pending_barrier_analytics: BTreeMap<PersistenceBatchId, PendingAnalytics>,
     island_sparklines: BTreeMap<u32, VecDeque<f32>>,
     checkpoint_limits: CheckpointRetentionLimits,
+    checkpoint_totals: std::cell::Cell<Option<RetainedCheckpointTotals>>,
 }
 
 impl Storage {
     /// Attach an analytics snapshot provider so barrier persistence updates frontends lock-free.
     pub fn attach_analytics_provider(&mut self, provider: AnalyticsSnapshotProvider) {
+        provider.bind_run(self.run_id);
         self.analytics = Some(provider);
     }
 
@@ -15507,8 +18476,8 @@ impl Storage {
             context: "checkpoints.retained_bytes",
             reason: "checkpoint retained byte count overflowed".to_owned(),
         })?;
-        for (scope, run_id) in [("run", Some(self.run_id)), ("database", None)] {
-            let usage = Self::checkpoint_retention_usage_for(self.connection()?, run_id)?;
+        let totals = self.retained_checkpoint_totals()?;
+        for (scope, usage) in [("run", totals.run), ("database", totals.database)] {
             if usage.count >= self.checkpoint_limits.max_count
                 || usage
                     .bytes
@@ -15535,6 +18504,9 @@ impl Storage {
                 context: "checkpoints.checkpoint_ordinal",
                 reason: error.to_string(),
             })?;
+        // An error from the engine may have an ambiguous commit outcome. Measure
+        // the rows again on the next request unless it confirms exactly one insert.
+        self.checkpoint_totals.set(None);
         let inserted = self.connection()?.execute_with_params(
             "INSERT INTO checkpoints (run_id, checkpoint_id, tick, checkpoint_ordinal, format, payload, payload_digest, metadata_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -15555,6 +18527,15 @@ impl Storage {
                 reason: format!("checkpoint insert affected {inserted} rows instead of one"),
             });
         }
+        // Both additions were bounded by the two capacity checks above.
+        let after_insert = |usage: CheckpointRetentionUsage| CheckpointRetentionUsage {
+            count: usage.count + 1,
+            bytes: usage.bytes + requested_bytes,
+        };
+        self.checkpoint_totals.set(Some(RetainedCheckpointTotals {
+            run: after_insert(totals.run),
+            database: after_insert(totals.database),
+        }));
         Ok(())
     }
 
@@ -15710,6 +18691,63 @@ impl Storage {
                 reason: error.to_string(),
             })?,
         );
+        let retained = self.store_host_checkpoint_row(checkpoint_id, checkpoint, &Value::Object(metadata))?;
+        Ok(HostCheckpointReceipt {
+            run_id: self.run_id,
+            record: retained,
+            watermarks,
+            journal_cut: checkpoint.journal_cut(),
+        })
+    }
+
+    // An interval recorder can deliver a genuine quiescent cut after the owner has
+    // advanced. Bind it to this run's committed history without granting handoff authority.
+    fn record_interval_checkpoint(
+        &mut self,
+        checkpoint_id: &str,
+        checkpoint: &scriptbots_runtime::HostCheckpointV1,
+        interval: u64,
+    ) -> Result<u64, StorageError> {
+        let cut = checkpoint.journal_cut();
+        let (stage, requirement) = if self.file_backed() {
+            (HostJournalState::Durable, ShutdownCommitRequirement::Durable)
+        } else {
+            (HostJournalState::CommittedVolatile, ShutdownCommitRequirement::CommittedVolatile)
+        };
+        let progress = Self::load_host_journal_progress(self.connection()?, self.run_id, cut.session_id)?;
+        if !progress.is_some_and(|progress| {
+            let (sequence, events) = progress.prefixes(stage);
+            sequence >= cut.last_journal_sequence && events >= cut.last_scientific_event_sequence
+        }) || cut.commitment_requirement != requirement
+        {
+            return Err(StorageError::InvalidData {
+                context: "checkpoints.interval_source",
+                reason: "the selected run has not committed the captured owner journal prefix".to_owned(),
+            });
+        }
+        if let Some(tick) = checkpoint.persistence_last_admitted_tick() {
+            let rows = self.connection()?.query_with_params(
+                "SELECT 1 FROM storage_batch_ledger WHERE run_id = ?1 AND tick = ?2 LIMIT 1",
+                &[sqlite_run_id(self.run_id), encode_u64("checkpoints.interval_tick", tick.0)?.into()],
+            )?;
+            if rows.is_empty() {
+                return Err(StorageError::InvalidData {
+                    context: "checkpoints.interval_source",
+                    reason: "the selected run has no admitted science batch at the captured cursor".to_owned(),
+                });
+            }
+        }
+        let metadata = serde_json::json!({"source": "interval", "interval": interval});
+        let record = self.store_host_checkpoint_row(checkpoint_id, checkpoint, &metadata)?;
+        Ok(record.checkpoint_ordinal)
+    }
+
+    fn store_host_checkpoint_row(
+        &mut self,
+        checkpoint_id: &str,
+        checkpoint: &scriptbots_runtime::HostCheckpointV1,
+        metadata: &Value,
+    ) -> Result<PersistedCheckpointRecord, StorageError> {
         let ordinal = match self.retained_checkpoint(checkpoint_id)? {
             Some(record) => record.checkpoint_ordinal,
             None => {
@@ -15739,7 +18777,7 @@ impl Storage {
             ),
             payload: journal::encode_lower_hex(&encoded),
             payload_digest: format!("blake3:{}", blake3::hash(&encoded).to_hex()),
-            metadata_json: Value::Object(metadata).to_string(),
+            metadata_json: metadata.to_string(),
         };
         record.host_checkpoint()?;
         self.insert_checkpoint_record(&record)?;
@@ -15756,12 +18794,7 @@ impl Storage {
             });
         }
         retained.host_checkpoint()?;
-        Ok(HostCheckpointReceipt {
-            run_id: self.run_id,
-            record: retained,
-            watermarks,
-            journal_cut: checkpoint.journal_cut(),
-        })
+        Ok(retained)
     }
 
     fn validate_host_checkpoint_continuation(
@@ -15831,53 +18864,27 @@ impl Storage {
         })
     }
 
-    /// Measure retained checkpoint count and bytes across this database.
+    fn retained_checkpoint_totals(&self) -> Result<RetainedCheckpointTotals, StorageError> {
+        let connection = self.connection()?;
+        if let Some(totals) = self.checkpoint_totals.get() {
+            return Ok(totals);
+        }
+        let totals = RetainedCheckpointTotals {
+            run: Self::checkpoint_retention_usage_for(connection, Some(self.run_id))?,
+            database: Self::checkpoint_retention_usage_for(connection, None)?,
+        };
+        self.checkpoint_totals.set(Some(totals));
+        Ok(totals)
+    }
+
+    /// Return committed checkpoint count and bytes across this database.
     pub fn checkpoint_retention_usage(&self) -> Result<CheckpointRetentionUsage, StorageError> {
-        Self::checkpoint_retention_usage_for(self.connection()?, None)
+        Ok(self.retained_checkpoint_totals()?.database)
     }
 
     /// Set limits applied to subsequent checkpoint retention checks.
     pub fn set_checkpoint_retention_limits(&mut self, limits: CheckpointRetentionLimits) {
         self.checkpoint_limits = limits;
-    }
-
-    /// Persist a canonical audio timeline as an artifact in the database.
-    pub fn record_audio_timeline(&mut self, timeline: &AudioTimeline) -> Result<(), StorageError> {
-        let artifact_id = format!("audio_timeline:{}:{}", timeline.from_tick, timeline.to_tick);
-        let metadata_json =
-            serde_json::to_string(timeline).map_err(|e| StorageError::InvalidData {
-                context: "audio_timeline.serialize",
-                reason: e.to_string(),
-            })?;
-        let size_bytes = metadata_json.len() as i64;
-        let content_digest = format!("blake3:{}", blake3::hash(metadata_json.as_bytes()).to_hex());
-        let from_i64 =
-            i64::try_from(timeline.from_tick).map_err(|e| StorageError::InvalidData {
-                context: "audio_timeline.from_tick",
-                reason: e.to_string(),
-            })?;
-        let path = format!(
-            "artifacts/audio_timeline_{}_{}.json",
-            timeline.from_tick, timeline.to_tick
-        );
-
-        self.connection()?.execute_with_params(
-            "INSERT OR REPLACE INTO artifacts (
-                run_id, artifact_id, tick, kind, path, media_type, size_bytes, content_digest, metadata_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            &[
-                sqlite_run_id(self.run_id),
-                artifact_id.as_str().into(),
-                from_i64.into(),
-                "audio_timeline".into(),
-                path.as_str().into(),
-                "application/json".into(),
-                size_bytes.into(),
-                content_digest.as_str().into(),
-                metadata_json.as_str().into(),
-            ],
-        )?;
-        Ok(())
     }
 
     /// Persist MAP-Elites behavioral archive space and cells to the database.
@@ -16144,7 +19151,7 @@ impl Storage {
         };
         let recovery_identity = if recover_existing {
             let validation_connection = open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let validation = existing_lease
+            let run_selection = existing_lease
                 .as_ref()
                 .ok_or(StorageError::InvalidData {
                     context: "storage.recovery_identity",
@@ -16153,20 +19160,18 @@ impl Storage {
                 .and_then(|lease| lease.bind_connection(&validation_connection, &path))
                 .and_then(|()| {
                     Self::validate_supported_existing_scriptbots_database(&validation_connection)
-                        .map(|_| ())
+                })
+                .and_then(|_| match &run_open {
+                    RunOpen::Recover(_) | RunOpen::RecoverSole => {
+                        StorageReader::resolve_run_id(&validation_connection, selected_run_id)
+                            .map(Some)
+                    }
+                    RunOpen::Register { .. } => Ok(selected_run_id),
                 });
-            let run_selection = if validation.is_ok() && matches!(&run_open, RunOpen::RecoverSole) {
-                StorageReader::resolve_run_id(&validation_connection, None).map(Some)
-            } else {
-                Ok(None)
-            };
             let close_result = validation_connection
                 .close_without_checkpoint()
                 .map_err(StorageError::from);
-            validation?;
-            if let Some(run_id) = run_selection? {
-                selected_run_id = Some(run_id);
-            }
+            selected_run_id = run_selection?;
             close_result?;
             let identity_lease = existing_lease.as_ref().ok_or(StorageError::InvalidData {
                 context: "storage.recovery_identity",
@@ -16246,8 +19251,10 @@ impl Storage {
             death_flush_threshold: DEFAULT_LIFECYCLE_BUFFER,
             replay_flush_threshold: DEFAULT_REPLAY_BUFFER,
             analytics: None,
+            pending_barrier_analytics: BTreeMap::new(),
             island_sparklines: BTreeMap::new(),
             checkpoint_limits: CheckpointRetentionLimits::default(),
+            checkpoint_totals: std::cell::Cell::new(None),
         };
         if initialize_schema && let Err(error) = storage.initialize_schema() {
             storage.terminally_failed = true;
@@ -16396,9 +19403,15 @@ impl Storage {
             }
         }
 
-        let expected_schema = canonical_schema_objects_at(user_version)?;
+        let historical_schema;
+        let expected_schema = if user_version == SCRIPTBOTS_SCHEMA_VERSION {
+            current_schema_objects()?
+        } else {
+            historical_schema = canonical_schema_objects_at(user_version)?;
+            historical_schema.as_slice()
+        };
         let actual_schema = read_schema_objects(connection)?;
-        if actual_schema != expected_schema {
+        if actual_schema.as_slice() != expected_schema {
             let first_difference = expected_schema
                 .iter()
                 .zip(&actual_schema)
@@ -16423,7 +19436,7 @@ impl Storage {
                 context: "storage.recovery_schema",
                 reason: format!(
                     "v{user_version} schema fingerprint mismatch: expected {}, found {}; {difference}",
-                    schema_fingerprint(&expected_schema),
+                    schema_fingerprint(expected_schema),
                     schema_fingerprint(&actual_schema)
                 ),
             });
@@ -18238,6 +21251,24 @@ impl Storage {
             return Ok(());
         }
 
+        // In a founding cohort there can be thousands of candidate identities
+        // and no persisted births. One existence check on the same transaction
+        // snapshot settles every persisted lookup in that case. Normal science
+        // ticks retain their keyed lookups. Staged births are checked either way.
+        let founding_cohort = prepared.births.len() > 1
+            && prepared.ticks.first().is_some_and(|row| row.tick == 0)
+            && prepared
+                .births
+                .iter()
+                .all(|row| row.origin == BirthOrigin::Seeded);
+        let check_persisted = !founding_cohort
+            || !reader
+                .read_rows(
+                    "SELECT 1 FROM births WHERE run_id = ?1 LIMIT 1",
+                    &[sqlite_run_id(self.run_id)],
+                )?
+                .is_empty();
+
         // Every staged set and the persisted lookup below are keyed by (island_id, value),
         // because each island mints these counters privately (bd-8jlj) and V15 lifted the
         // matching unique indexes to include island_id. A run-scoped check here contradicts the
@@ -18291,6 +21322,9 @@ impl Storage {
                 });
             }
 
+            if !check_persisted {
+                continue;
+            }
             let existing = reader.read_rows(
                 "SELECT agent_uid, spawn_ordinal, birth_ordinal
                  FROM births
@@ -18497,35 +21531,17 @@ impl Storage {
             ));
         }
 
-        for (island_id, agent_uid) in referenced_uids {
-            let std::collections::btree_map::Entry::Vacant(entry) =
-                known_birth_ticks.entry((island_id, agent_uid))
-            else {
-                continue;
-            };
-            let existing = reader.read_rows(
-                "SELECT agent_uid, tick
-                 FROM births
-                 WHERE run_id = ?1 AND island_id = ?2 AND agent_uid = ?3
-                 LIMIT 1",
-                &[
-                    sqlite_run_id(self.run_id),
-                    island_id.into(),
-                    encode_u64("births.agent_uid", agent_uid)?.into(),
-                ],
-            )?;
-            if let Some(row) = existing.first() {
-                let persisted_uid =
-                    checked_u64("births.agent_uid", decode(row, 0, "births.agent_uid")?)?;
-                if persisted_uid != agent_uid {
-                    return Err(StorageError::InvalidData {
-                        context: "births.agent_uid",
-                        reason: format!(
-                            "arrival lookup for uid {agent_uid} returned uid {persisted_uid}"
-                        ),
-                    });
-                }
-                entry.insert(checked_u64("births.tick", decode(row, 1, "births.tick")?)?);
+        let unresolved: Vec<_> = referenced_uids
+            .into_iter()
+            .filter(|key| !known_birth_ticks.contains_key(key))
+            .collect();
+        // Use the pinned engine's composite equality-prefix/range path. Allow
+        // one intervening UID per pair, keeping each range smaller than twice
+        // the requested count even for sparse historical populations.
+        let nearby = unresolved.chunk_by(|left, right| left.0 == right.0 && right.1 - left.1 <= 2);
+        for group in nearby {
+            for page in group.chunks(ANCESTRY_LOOKUP_PAGE) {
+                self.load_ancestry_birth_ticks(reader, page, &mut known_birth_ticks)?;
             }
         }
 
@@ -18588,19 +21604,102 @@ impl Storage {
         Ok(())
     }
 
-    /// Lifecycle and run-event identity checks for a batch about to be admitted.
+    /// Look up one sorted page from a single island. Missing UIDs stay absent so
+    /// the caller can report the offending parent slot or death in batch order.
+    fn load_ancestry_birth_ticks(
+        &self,
+        reader: &impl RowReader,
+        keys: &[(i64, u64)],
+        known_birth_ticks: &mut BTreeMap<(i64, u64), u64>,
+    ) -> Result<(), StorageError> {
+        let (island_id, first_uid) = keys[0];
+        let last_uid = keys[keys.len() - 1].1;
+        let run = sqlite_run_id(self.run_id);
+        let first = encode_u64("births.agent_uid", first_uid)?;
+        let rows = if keys.len() == 1 {
+            reader.read_rows(
+                "SELECT agent_uid, tick, island_id FROM births
+                 WHERE run_id = ?1 AND island_id = ?2 AND agent_uid = ?3 LIMIT 1",
+                &[run, island_id.into(), first.into()],
+            )?
+        } else {
+            let limit = 2 * keys.len();
+            let rows = reader.read_rows(
+                "SELECT agent_uid, tick, island_id FROM births
+                 WHERE run_id = ?1 AND island_id = ?2 AND agent_uid BETWEEN ?3 AND ?4
+                 LIMIT ?5",
+                &[
+                    run,
+                    island_id.into(),
+                    first.into(),
+                    encode_u64("births.agent_uid", last_uid)?.into(),
+                    checked_i64("births.lookup_limit", limit)?.into(),
+                ],
+            )?;
+            // A valid range contains at most 2 * keys.len() - 1 distinct UIDs.
+            // If damaged, unrelated duplicates could fill the result before a
+            // requested UID. Use the original exact probes in that case.
+            if rows.len() == limit {
+                for key in keys {
+                    self.load_ancestry_birth_ticks(
+                        reader,
+                        std::slice::from_ref(key),
+                        known_birth_ticks,
+                    )?;
+                }
+                return Ok(());
+            }
+            rows
+        };
+        for row in rows {
+            let uid = checked_u64("births.agent_uid", decode(&row, 0, "births.agent_uid")?)?;
+            let stored_island: i64 = decode(&row, 2, "births.island_id")?;
+            if stored_island != island_id || !(first_uid..=last_uid).contains(&uid) {
+                return Err(StorageError::InvalidData {
+                    context: "births.agent_uid",
+                    reason: format!("unexpected arrival uid {uid} on island {stored_island}"),
+                });
+            }
+            let key = (island_id, uid);
+            if keys.binary_search(&key).is_err() {
+                continue;
+            }
+            let tick = checked_u64("births.tick", decode(&row, 1, "births.tick")?)?;
+            if known_birth_ticks.insert(key, tick).is_some() {
+                return Err(StorageError::InvalidData {
+                    context: "births.agent_uid",
+                    reason: format!("duplicate arrival uid {uid} on island {island_id}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Check lifecycle, run-event and narrative identities on one read snapshot.
     ///
-    /// They issue one lookup per birth, death, referenced parent and run event. Each runs on
-    /// a single transaction snapshot that is rolled back afterwards, so the batch pays one
-    /// committed-state refresh instead of one per lookup (see `RowReader`, bd-w1oi).
-    fn validate_new_batch_identities(&self, prepared: &StorageBuffer) -> Result<(), StorageError> {
+    /// Identity lookups share one transaction snapshot, including the empty-run
+    /// check for a tick-zero founding cohort. End successful reads with COMMIT:
+    /// FrankenSQLite's rollback path reloads committed state (bd-w1oi).
+    fn validate_new_batch_identities(
+        &self,
+        prepared: &StorageBuffer,
+        batch_id: PersistenceBatchId,
+        tick: u64,
+    ) -> Result<(), StorageError> {
         let mut snapshot = self.connection()?.transaction()?;
         let result = self
             .validate_new_birth_identities(&snapshot, prepared)
             .and_then(|()| self.validate_new_death_uids(&snapshot, prepared))
             .and_then(|()| self.validate_new_ancestry_relationships(&snapshot, prepared))
-            .and_then(|()| self.validate_new_run_event_identities(&snapshot, prepared));
-        snapshot.rollback()?;
+            .and_then(|()| self.validate_new_run_event_identities(&snapshot, prepared))
+            .and_then(|()| {
+                self.validate_new_narrative_input_identities(&snapshot, prepared, batch_id, tick)
+            });
+        if result.is_ok() {
+            snapshot.commit()?;
+        } else {
+            snapshot.rollback()?;
+        }
         result
     }
 
@@ -18660,6 +21759,7 @@ impl Storage {
 
     fn previous_storage_batch_tick(
         &self,
+        snapshot: &Transaction<'_>,
         batch_id: PersistenceBatchId,
     ) -> Result<u64, StorageError> {
         let Some(previous_batch_id) = batch_id.get().checked_sub(1) else {
@@ -18668,7 +21768,7 @@ impl Storage {
         if previous_batch_id == 0 {
             return Ok(0);
         }
-        let rows = self.connection()?.query_with_params(
+        let rows = snapshot.query_with_params(
             "SELECT tick
              FROM storage_batch_ledger
              WHERE run_id = ?1 AND batch_id = ?2
@@ -18990,13 +22090,15 @@ impl Storage {
 
     fn validate_new_narrative_input_identities(
         &self,
+        snapshot: &Transaction<'_>,
         prepared: &StorageBuffer,
         batch_id: PersistenceBatchId,
         enclosing_tick: u64,
     ) -> Result<(), StorageError> {
-        let previous_batch_tick = self.previous_storage_batch_tick(batch_id)?;
+        let previous_batch_tick = self.previous_storage_batch_tick(snapshot, batch_id)?;
         for summary in &prepared.ticks {
             self.validate_new_island_narrative_input_identities(
+                snapshot,
                 prepared,
                 summary.island_id,
                 previous_batch_tick,
@@ -19008,6 +22110,7 @@ impl Storage {
 
     fn validate_new_island_narrative_input_identities(
         &self,
+        snapshot: &Transaction<'_>,
         prepared: &StorageBuffer,
         island: i64,
         previous_batch_tick: u64,
@@ -19028,7 +22131,7 @@ impl Storage {
             .max_by_key(|row| row.tick)
             .map(|row| narrative_input_record_from_row(row, false))
             .transpose()?;
-        let persisted_rows = self.connection()?.query_with_params(
+        let persisted_rows = snapshot.query_with_params(
             NARRATIVE_INPUT_SELECT_LAST,
             &[
                 sqlite_run_id(self.run_id),
@@ -19071,7 +22174,7 @@ impl Storage {
         }
 
         if previous.is_none() && first_candidate.is_none() {
-            let row = self.connection()?.query_row_with_params(
+            let row = snapshot.query_row_with_params(
                 "SELECT manifest_schema_version FROM runs WHERE run_id = ?1",
                 &[sqlite_run_id(self.run_id)],
             )?;
@@ -20434,6 +23537,36 @@ impl Storage {
         }
         let session = encode_journal_u64(batch_id.session_id().get());
         let journal = encode_journal_u64(batch_id.sequence());
+        // Ordinary scientific ticks have no command. Probe all three keyed projections
+        // without loading envelopes, command payloads or transition histories.
+        let Some(expected) = expected.filter(|_| state >= HostJournalState::Applied) else {
+            let unexpected = connection.read_rows(
+                "SELECT 1 FROM host_command_records
+                 WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3
+                 UNION ALL
+                 SELECT 1 FROM host_command_application_transitions
+                 WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3
+                 UNION ALL
+                 SELECT 1 FROM host_command_storage_transitions
+                 WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3
+                 LIMIT 1",
+                &[
+                    sqlite_run_id(run_id),
+                    session.as_str().into(),
+                    journal.as_str().into(),
+                ],
+            )?;
+            if !unexpected.is_empty() {
+                return Err(StorageError::InvalidData {
+                    context: "host_command_records.journal_sequence",
+                    reason: format!(
+                        "{} journal batch {batch_id:?} unexpectedly has command projection rows",
+                        state.as_str()
+                    ),
+                });
+            }
+            return Ok(());
+        };
         let record_rows = connection.read_rows(
             "SELECT command_id, source_client_namespace, client_sequence,
                     admission_sequence, lifecycle_schema_version,
@@ -20477,25 +23610,6 @@ impl Storage {
                 journal.as_str().into(),
             ],
         )?;
-        if state < HostJournalState::Applied || expected.is_none() {
-            if !record_rows.is_empty() || !application_rows.is_empty() || !storage_rows.is_empty() {
-                return Err(StorageError::InvalidData {
-                    context: "host_command_records.journal_sequence",
-                    reason: format!(
-                        "{} journal batch {batch_id:?} unexpectedly has command projection rows {}/{}/{}",
-                        state.as_str(),
-                        record_rows.len(),
-                        application_rows.len(),
-                        storage_rows.len()
-                    ),
-                });
-            }
-            return Ok(());
-        }
-        let expected = expected.ok_or(StorageError::InvalidData {
-            context: "host_command_records.journal_sequence",
-            reason: "applied command archive has no prepared command projection".to_owned(),
-        })?;
         let [record] = record_rows.as_slice() else {
             return Err(StorageError::InvalidData {
                 context: "host_command_records.journal_sequence",
@@ -20999,9 +24113,13 @@ impl Storage {
         if !advanced {
             return Ok(());
         }
-        // Read back the committed rows after the write transaction has finished. Both complete
-        // validators share one fresh snapshot, avoiding a committed-state reload per query.
-        // Roll back only this read scope; the journal transition is already committed.
+        static TRACE_READ_CLOSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let validation_started = TRACE_READ_CLOSE
+            .get_or_init(|| std::env::var("SCRIPTBOTS_JOURNAL_READ_PROFILE").as_deref() == Ok("1"))
+            .then(std::time::Instant::now);
+        // Both read-only validators share a fresh snapshot after the write commits.
+        // Completing a successful read scope avoids FrankenSQLite's full rollback
+        // reload. A refused validation still rolls back this scope before returning.
         let mut snapshot = self.connection()?.transaction()?;
         let validation = Self::validate_domain_event_projection_for_connection(
             &snapshot,
@@ -21020,7 +24138,24 @@ impl Storage {
                 command,
             )
         });
-        snapshot.rollback()?;
+        let close_started = validation_started.map(|_| std::time::Instant::now());
+        let closed = if validation.is_ok() {
+            snapshot.commit()
+        } else {
+            snapshot.rollback()
+        };
+        if let Some((validation_started, close_started)) = validation_started.zip(close_started) {
+            tracing::info!(
+                batch = batch_id.sequence(),
+                target = target.as_str(),
+                validation_us = close_started.duration_since(validation_started).as_micros() as u64,
+                close_us = close_started.elapsed().as_micros() as u64,
+                validated = validation.is_ok(),
+                closed = closed.is_ok(),
+                "Journal post-commit read scope"
+            );
+        }
+        closed?;
         validation
     }
 
@@ -21301,8 +24436,7 @@ impl Storage {
         }
 
         let batch_id = PersistenceBatchId::new(self.next_batch_id)?;
-        self.validate_new_batch_identities(prepared)?;
-        self.validate_new_narrative_input_identities(prepared, batch_id, tick)?;
+        self.validate_new_batch_identities(prepared, batch_id, tick)?;
         let expected_previous = batch_id.as_i64() - 1;
         if before.admitted_raw() != expected_previous {
             return Err(StorageError::InvalidData {
@@ -21394,124 +24528,64 @@ impl Storage {
         ))
     }
 
-    fn load_outbox(&self) -> Result<Vec<RecoveredOutboxBatch>, StorageError> {
-        let has_outbox = !self
-            .connection()?
-            .query_with_params(
-                "SELECT 1 FROM storage_outbox WHERE run_id = ?1 LIMIT 1",
-                &[sqlite_run_id(self.run_id)],
-            )?
-            .is_empty();
-        if !has_outbox {
-            return Ok(Vec::new());
-        }
-        let rows = self.connection()?.query_with_params(
-            "SELECT outbox.batch_id, ledger.tick, ledger.payload_digest, outbox.payload
-             FROM storage_outbox AS outbox
-             JOIN storage_batch_ledger AS ledger
-               ON ledger.run_id = outbox.run_id AND ledger.batch_id = outbox.batch_id
-             WHERE outbox.run_id = ?1
-             ORDER BY outbox.batch_id ASC",
-            &[sqlite_run_id(self.run_id)],
-        )?;
-        let mut batches = Vec::with_capacity(rows.len());
-        for row in rows {
-            let batch_id = PersistenceBatchId::new(checked_u64(
-                "storage_outbox.batch_id",
-                decode(&row, 0, "storage_outbox.batch_id")?,
-            )?)?;
-            let tick = checked_u64(
-                "storage_batch_ledger.tick",
-                decode(&row, 1, "storage_batch_ledger.tick")?,
-            )?;
-            let payload_digest: String = decode(&row, 2, "storage_batch_ledger.payload_digest")?;
-            let payload: String = decode(&row, 3, "storage_outbox.payload")?;
-            let storage =
-                StorageBuffer::decode_outbox(&payload, self.run_id, tick, &payload_digest)?;
-            batches.push(RecoveredOutboxBatch {
-                run_id: self.run_id,
-                batch_id,
-                tick,
-                payload_digest,
-                storage,
-            });
-        }
-        Ok(batches)
-    }
-
     fn recover_outbox(&mut self) -> Result<(), StorageError> {
         let before = self.persistence_watermarks()?;
-        let batches = self.load_outbox()?;
-        let applied = before.applied_raw();
-        let admitted = before.admitted_raw();
-        let mut next_unapplied = applied + 1;
         let durable = before.durable_raw();
-        let mut highest_outbox = durable;
+        let admitted = before.admitted_raw();
+        let applied = before.applied_raw();
 
-        for (offset, batch) in batches.into_iter().enumerate() {
-            if batch.run_id != self.run_id {
-                return Err(StorageError::InvalidData {
-                    context: "storage_outbox.run_id",
-                    reason: format!(
-                        "storage is bound to run {}, outbox belongs to {}",
-                        self.run_id, batch.run_id
-                    ),
-                });
+        // Opening the writer validated the ledger and outbox prefixes under the
+        // exclusive lease. Read one exact batch at a time: fetching all payload
+        // strings in a single query retains an entire crash backlog in memory,
+        // including applied batches that only need validation and finalization.
+        for previous_id in durable..admitted {
+            let raw_id = previous_id + 1;
+            let batch_id =
+                PersistenceBatchId::new(checked_u64("storage_outbox.batch_id", raw_id)?)?;
+            let (tick, storage) = self.read_recovery_batch(batch_id)?;
+            if raw_id > applied {
+                self.validate_new_batch_identities(&storage, batch_id, tick)?;
+                self.append_staged(batch_id, storage)?;
             }
-            let offset = i64::try_from(offset).map_err(|error| StorageError::InvalidData {
-                context: "storage_outbox.batch_id",
-                reason: error.to_string(),
-            })?;
-            let next_outbox = durable
-                .checked_add(offset)
-                .and_then(|value| value.checked_add(1))
-                .ok_or(StorageError::InvalidData {
-                    context: "storage_outbox.batch_id",
-                    reason: "outbox sequence overflow".to_owned(),
-                })?;
-            let raw_id = batch.batch_id.as_i64();
-            if raw_id != next_outbox {
-                return Err(StorageError::InvalidData {
-                    context: "storage_outbox.batch_id",
-                    reason: format!("outbox gap: expected batch {next_outbox}, found {raw_id}"),
-                });
-            }
-            highest_outbox = highest_outbox.max(raw_id);
-            if raw_id <= applied {
-                continue;
-            }
-            if raw_id != next_unapplied {
-                return Err(StorageError::InvalidData {
-                    context: "storage_outbox.batch_id",
-                    reason: format!("outbox gap: expected batch {next_unapplied}, found {raw_id}"),
-                });
-            }
-            debug_assert!(!batch.payload_digest.is_empty());
-            debug_assert_eq!(
-                batch.storage.ticks.last().map(|row| row.tick as u64),
-                Some(batch.tick)
-            );
-            self.validate_new_batch_identities(&batch.storage)?;
-            self.validate_new_narrative_input_identities(
-                &batch.storage,
-                batch.batch_id,
-                batch.tick,
-            )?;
-            self.append_staged(batch.batch_id, batch.storage)?;
-            next_unapplied += 1;
         }
 
-        if admitted > durable && highest_outbox != admitted {
-            return Err(StorageError::InvalidData {
-                context: "storage_outbox",
-                reason: format!(
-                    "admitted watermark {admitted} has no complete outbox prefix (highest {highest_outbox})"
-                ),
-            });
-        }
+        // Keep all unapplied rows staged until the final payload and its
+        // cross-batch identities pass. A corrupt tail must not commit a prefix.
         self.flush()?;
         self.finalize_applied_outbox()?;
         Ok(())
+    }
+
+    fn read_recovery_batch(
+        &self,
+        batch_id: PersistenceBatchId,
+    ) -> Result<(u64, StorageBuffer), StorageError> {
+        let rows = self.connection()?.query_with_params(
+            "SELECT ledger.tick, ledger.payload_digest, outbox.payload
+             FROM storage_outbox AS outbox
+             JOIN storage_batch_ledger AS ledger
+               ON ledger.run_id = outbox.run_id AND ledger.batch_id = outbox.batch_id
+             WHERE outbox.run_id = ?1 AND outbox.batch_id = ?2",
+            &[sqlite_run_id(self.run_id), batch_id.as_i64().into()],
+        )?;
+        let [row] = rows.as_slice() else {
+            return Err(StorageError::InvalidData {
+                context: "storage_outbox.batch_id",
+                reason: format!(
+                    "expected one outbox payload for batch {}, found {}",
+                    batch_id.get(),
+                    rows.len()
+                ),
+            });
+        };
+        let tick = checked_u64(
+            "storage_batch_ledger.tick",
+            decode(row, 0, "storage_batch_ledger.tick")?,
+        )?;
+        let digest: String = decode(row, 1, "storage_batch_ledger.payload_digest")?;
+        let payload: String = decode(row, 2, "storage_outbox.payload")?;
+        let storage = StorageBuffer::decode_outbox(&payload, self.run_id, tick, &digest)?;
+        Ok((tick, storage))
     }
 
     /// Prepare a single-world batch; a single world IS island 0 under V15.
@@ -21817,17 +24891,17 @@ impl Storage {
             });
         }
 
-        if let Some(analytics) = &self.analytics {
+        let pending_analytics = if let Some(analytics) = &self.analytics {
             let mut snapshots = Vec::with_capacity(ordered.len());
             let mut total_agents = 0usize;
             for (island, payload) in &ordered {
-                total_agents += payload.summary.agent_count;
-                let history = self.island_sparklines.entry(island.0).or_default();
-                history.push_back(payload.summary.agent_count as f32);
-                if history.len() > 32 {
-                    history.pop_front();
-                }
-                let sparkline: Arc<[f32]> = Arc::from(history.iter().copied().collect::<Vec<_>>());
+                total_agents = total_agents
+                    .checked_add(payload.summary.agent_count)
+                    .ok_or(StorageError::InvalidData {
+                        context: "analytics.agent_count",
+                        reason: "archipelago population total exceeds the platform count range"
+                            .to_owned(),
+                    })?;
                 snapshots.push(IslandSnapshot {
                     island_id: island.0,
                     label: Arc::from(format!("Island {}", island.0)),
@@ -21836,7 +24910,8 @@ impl Storage {
                     average_energy: f64::from(payload.summary.average_energy),
                     births: payload.summary.births,
                     deaths: payload.summary.deaths,
-                    sparkline,
+                    // History changes only when this exact batch reaches application.
+                    sparkline: Arc::from([]),
                 });
             }
             let mut arc_counts = BTreeMap::new();
@@ -21853,18 +24928,61 @@ impl Storage {
                     count,
                 })
                 .collect();
-            analytics.publish_barrier_snapshot(
-                &snapshots,
-                &migration_arcs,
-                ordered.first().map(|(_, p)| p.epoch),
+            Some(PendingAnalytics {
                 tick,
-                total_agents,
-            );
-        }
+                agent_count: total_agents,
+                readings: Arc::clone(&analytics.snapshot().readings),
+                islands: Arc::from(snapshots),
+                migration_arcs: Arc::from(migration_arcs),
+                barrier_epoch: ordered.first().map(|(_, payload)| payload.epoch),
+            })
+        } else {
+            None
+        };
 
         let (receipt, newly_admitted) = self.stage_outbox(tick, &fused)?;
         if newly_admitted {
+            if let Some(pending) = pending_analytics {
+                self.pending_barrier_analytics
+                    .insert(receipt.batch_id, pending);
+            }
             self.enqueue_staged(receipt.batch_id, fused)?;
+        }
+        Ok(())
+    }
+
+    /// Publish only barriers whose scientific rows have actually committed. Admission and
+    /// exact retries do not advance frontend observations or append population history.
+    fn publish_applied_barrier_analytics(&mut self) -> Result<(), StorageError> {
+        if self.pending_barrier_analytics.is_empty() {
+            return Ok(());
+        }
+        let watermarks = self.persistence_watermarks()?;
+        let Some(applied) = watermarks.applied else {
+            return Ok(());
+        };
+        let Some(analytics) = &self.analytics else {
+            return Ok(());
+        };
+        while self
+            .pending_barrier_analytics
+            .first_key_value()
+            .is_some_and(|(batch_id, _)| *batch_id <= applied)
+        {
+            let Some((_, mut pending)) = self.pending_barrier_analytics.pop_first() else {
+                break;
+            };
+            let mut islands = pending.islands.to_vec();
+            for island in &mut islands {
+                let history = self.island_sparklines.entry(island.island_id).or_default();
+                history.push_back(island.agent_count as f32);
+                if history.len() > ISLAND_SPARKLINE_CAPACITY {
+                    history.pop_front();
+                }
+                island.sparkline = Arc::from(history.iter().copied().collect::<Vec<_>>());
+            }
+            pending.islands = Arc::from(islands);
+            analytics.publish_committed(pending, watermarks);
         }
         Ok(())
     }
@@ -22620,13 +25738,14 @@ impl Storage {
     /// `FrankenError::ForeignKeyViolation` the engine raised. Enforcement is restored after the
     /// transaction on every path; a connection whose enforcement could not be restored is
     /// reported as a failed attempt rather than left silently unenforced.
-    fn flush_attempt(
+    fn flush_attempt<'a>(
         connection: &Connection,
         path: &str,
         run_id: RunId,
-        buffer: &StorageBuffer,
+        buffer: impl Into<StorageBufferRows<'a>>,
         outbox_ids: &[PersistenceBatchId],
     ) -> Result<(), FlushAttemptError> {
+        let buffer = buffer.into();
         let not_applied = |source| FlushAttemptError {
             source,
             commit_state: FailureCommitState::RolledBack,
@@ -22669,7 +25788,7 @@ impl Storage {
         connection: &Connection,
         path: &str,
         run_id: RunId,
-        buffer: &StorageBuffer,
+        buffer: StorageBufferRows<'_>,
         outbox_ids: &[PersistenceBatchId],
     ) -> Result<(), FlushAttemptError> {
         #[cfg(not(test))]
@@ -22698,51 +25817,51 @@ impl Storage {
             if run_rows != 1 {
                 return Err(FrankenError::ForeignKeyViolation);
             }
-            Self::insert_ticks(&tx, run_id, &buffer.ticks)?;
+            Self::insert_ticks(&tx, run_id, buffer.ticks)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
                 HostJournalFaultPoint::PersistenceAfterTicks,
             )?;
-            Self::insert_metrics(&tx, run_id, &buffer.metrics)?;
+            Self::insert_metrics(&tx, run_id, buffer.metrics)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
                 HostJournalFaultPoint::PersistenceAfterMetrics,
             )?;
-            Self::insert_events(&tx, run_id, &buffer.events)?;
+            Self::insert_events(&tx, run_id, buffer.events)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
                 HostJournalFaultPoint::PersistenceAfterEvents,
             )?;
-            Self::insert_agents(&tx, run_id, &buffer.agents)?;
+            Self::insert_agents(&tx, run_id, buffer.agents)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
                 HostJournalFaultPoint::PersistenceAfterAgents,
             )?;
-            Self::insert_births(&tx, run_id, &buffer.births)?;
+            Self::insert_births(&tx, run_id, buffer.births)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
                 HostJournalFaultPoint::PersistenceAfterBirths,
             )?;
-            Self::insert_deaths(&tx, run_id, &buffer.deaths)?;
+            Self::insert_deaths(&tx, run_id, buffer.deaths)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
                 HostJournalFaultPoint::PersistenceAfterDeaths,
             )?;
-            Self::insert_replay_events(&tx, run_id, &buffer.replay_events)?;
+            Self::insert_replay_events(&tx, run_id, buffer.replay_events)?;
             // Same transaction and same source slice as the replay rows above, so an edge can
             // never be committed without the event it was derived from, nor the reverse.
-            interaction_rows = Self::insert_interactions(&tx, run_id, &buffer.replay_events)?;
-            Self::insert_run_events(&tx, run_id, &buffer.run_events)?;
-            Self::insert_genomes(&tx, run_id, &buffer.genomes)?;
-            Self::insert_migrations(&tx, run_id, &buffer.migrations)?;
-            Self::insert_archive_space(&tx, run_id, &buffer.archive_spaces)?;
-            Self::insert_archive_cells(&tx, run_id, &buffer.archive_cells)?;
+            interaction_rows = Self::insert_interactions(&tx, run_id, buffer.replay_events)?;
+            Self::insert_run_events(&tx, run_id, buffer.run_events)?;
+            Self::insert_genomes(&tx, run_id, buffer.genomes)?;
+            Self::insert_migrations(&tx, run_id, buffer.migrations)?;
+            Self::insert_archive_space(&tx, run_id, buffer.archive_spaces)?;
+            Self::insert_archive_cells(&tx, run_id, buffer.archive_cells)?;
             #[cfg(test)]
             fail_at_host_journal_transaction_fault(
                 path,
@@ -22879,7 +25998,7 @@ impl Storage {
             return Err(StorageError::TerminallyFailed);
         }
         while self.flush_one()? {}
-        Ok(())
+        self.publish_applied_barrier_analytics()
     }
 
     /// Apply all buffered batches, finalize their persistence markers, and read them back.
@@ -22907,52 +26026,43 @@ impl Storage {
         if self.terminally_failed {
             return Err(StorageError::TerminallyFailed);
         }
-        // Defensive fallback: batches appended without a span (none remain
-        // today — recovery records spans too) keep the historical whole-buffer
-        // transaction semantics instead of being silently skipped.
-        let span = match self.buffered_batch_spans.first().copied() {
-            Some(span) => span,
-            None if self.buffer.is_empty() => return Ok(false),
-            None => BufferedBatchSpan {
-                batch_id: match self.buffered_outbox_ids.last().copied() {
-                    Some(batch_id) => batch_id,
-                    None => return Ok(false),
-                },
-                ticks: self.buffer.ticks.len(),
-                metrics: self.buffer.metrics.len(),
-                events: self.buffer.events.len(),
-                agents: self.buffer.agents.len(),
-                births: self.buffer.births.len(),
-                deaths: self.buffer.deaths.len(),
-                replay_events: self.buffer.replay_events.len(),
-                run_events: self.buffer.run_events.len(),
-                genomes: self.buffer.genomes.len(),
-                migrations: self.buffer.migrations.len(),
-                archive_spaces: self.buffer.archive_spaces.len(),
-                archive_cells: self.buffer.archive_cells.len(),
-            },
-        };
         if self.buffer.is_empty() {
-            self.buffered_batch_spans.clear();
-            self.buffered_outbox_ids.clear();
-            return Ok(false);
+            if self.buffered_outbox_ids.is_empty() && self.buffered_batch_spans.is_empty() {
+                return Ok(false);
+            }
+            return Err(StorageError::InvalidData {
+                context: "storage.flush_prefix",
+                reason: "buffered batch identities or spans have no scientific rows".to_owned(),
+            });
         }
+        let Some(&last_id) = self.buffered_outbox_ids.last() else {
+            return Err(StorageError::InvalidData {
+                context: "storage.flush_prefix",
+                reason: "buffered scientific rows have no admitted batch identity".to_owned(),
+            });
+        };
+        let tracked = self.buffered_batch_spans.first().copied();
+        let (span, batch_count) = match tracked {
+            Some(span) => {
+                if self.buffered_outbox_ids.first() != Some(&span.batch_id) {
+                    return Err(StorageError::InvalidData {
+                        context: "storage.flush_prefix",
+                        reason: "oldest row span does not match the oldest admitted batch"
+                            .to_owned(),
+                    });
+                }
+                (span, 1)
+            }
+            // Without per-batch boundaries the entire buffer is one transaction. Its
+            // proof must advance every corresponding ledger identity in that transaction.
+            None => (
+                BufferedBatchSpan::record(last_id, &self.buffer),
+                self.buffered_outbox_ids.len(),
+            ),
+        };
         // The first span always starts at index zero: applied prefixes are
         // drained below, so relative counts address the live buffer directly.
-        let batch = StorageBuffer {
-            ticks: self.buffer.ticks[..span.ticks].to_vec(),
-            metrics: self.buffer.metrics[..span.metrics].to_vec(),
-            events: self.buffer.events[..span.events].to_vec(),
-            agents: self.buffer.agents[..span.agents].to_vec(),
-            births: self.buffer.births[..span.births].to_vec(),
-            deaths: self.buffer.deaths[..span.deaths].to_vec(),
-            replay_events: self.buffer.replay_events[..span.replay_events].to_vec(),
-            run_events: self.buffer.run_events[..span.run_events].to_vec(),
-            genomes: self.buffer.genomes[..span.genomes].to_vec(),
-            migrations: self.buffer.migrations[..span.migrations].to_vec(),
-            archive_spaces: self.buffer.archive_spaces[..span.archive_spaces].to_vec(),
-            archive_cells: self.buffer.archive_cells[..span.archive_cells].to_vec(),
-        };
+        let batch = StorageBufferRows::from(&self.buffer).prefix(span);
         let connection = self.connection()?;
         let mut attempt = 1_u8;
         loop {
@@ -22960,11 +26070,11 @@ impl Storage {
                 connection,
                 &self.path,
                 self.run_id,
-                &batch,
-                &[span.batch_id],
+                batch,
+                &self.buffered_outbox_ids[..batch_count],
             ) {
                 Ok(()) => {
-                    for event in &batch.run_events {
+                    for event in batch.run_events {
                         let identity = format!(
                             "v2/{}/{}/{}/{}:{}",
                             event.island_id,
@@ -22997,7 +26107,7 @@ impl Storage {
                         path = %self.path,
                         attempt,
                         rows = batch.row_count(),
-                        batches = 1,
+                        batches = batch_count,
                         batch_id = span.batch_id.get(),
                         "FrankenSQLite storage transaction committed"
                     );
@@ -23013,8 +26123,11 @@ impl Storage {
                     self.buffer.migrations.drain(..span.migrations);
                     self.buffer.archive_spaces.drain(..span.archive_spaces);
                     self.buffer.archive_cells.drain(..span.archive_cells);
-                    self.buffered_outbox_ids.remove(0);
-                    self.buffered_batch_spans.remove(0);
+                    self.buffered_outbox_ids.drain(..batch_count);
+                    if tracked.is_some() {
+                        self.buffered_batch_spans.remove(0);
+                    }
+                    self.publish_applied_barrier_analytics()?;
                     return Ok(true);
                 }
                 Err(error) if should_retry_transaction(&error, attempt) => {
@@ -23127,7 +26240,11 @@ impl Storage {
             )?;
             Ok(())
         })?;
-        self.persistence_watermarks()
+        let watermarks = self.persistence_watermarks()?;
+        if let Some(analytics) = &self.analytics {
+            analytics.publish_progress(watermarks);
+        }
+        Ok(watermarks)
     }
 
     /// Compact storage after first durably flushing every buffered row.
@@ -23310,23 +26427,15 @@ impl Storage {
             .transpose()
     }
 
-    /// Load all replay events ordered by tick/sequence and reconstruct their payloads.
+    /// Load all replay events ordered by tick/island/sequence and reconstruct their payloads.
     pub fn load_replay_events(&mut self) -> Result<Vec<PersistedReplayEvent>, StorageError> {
         self.flush()?;
         let rows = self
             .connection()?
             .query_with_params(REPLAY_EVENT_SELECT_ASCENDING, &[sqlite_run_id(self.run_id)])?;
-        let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            let replay_row = replay_event_row_from_query_row(&row)?;
-            let event = replay_event_from_row(&replay_row)?;
-            events.push(PersistedReplayEvent {
-                tick: checked_u64("replay_events.tick", replay_row.tick)?,
-                seq: checked_u64("replay_events.seq", replay_row.seq)?,
-                event,
-            });
-        }
-        Ok(events)
+        rows.iter()
+            .map(persisted_replay_event_from_query_row)
+            .collect()
     }
 
     /// Return counts of replay events grouped by event type.
@@ -23422,10 +26531,10 @@ impl Storage {
 
     fn latest_pending_analytics(&self) -> Result<Option<PendingAnalytics>, StorageError> {
         let rows = self.connection()?.query_with_params(
-            "SELECT tick, agent_count
+            "SELECT tick, epoch
              FROM tick_summaries
              WHERE run_id = ?1
-             ORDER BY tick DESC
+             ORDER BY tick DESC, island_id ASC
              LIMIT 1",
             &[sqlite_run_id(self.run_id)],
         )?;
@@ -23436,9 +26545,9 @@ impl Storage {
             "tick_summaries.tick",
             decode(row, 0, "tick_summaries.tick")?,
         )?;
-        let agent_count = checked_usize(
-            "tick_summaries.agent_count",
-            decode(row, 1, "tick_summaries.agent_count")?,
+        let epoch = checked_u64(
+            "tick_summaries.epoch",
+            decode(row, 1, "tick_summaries.epoch")?,
         )?;
         let metric_rows = self.connection()?.query_with_params(
             "SELECT name, value
@@ -23479,6 +26588,13 @@ impl Storage {
             ],
         )?;
         let mut islands = Vec::with_capacity(island_rows.len());
+        let mut agent_count = 0usize;
+        let history_limit = i64::try_from(ISLAND_SPARKLINE_CAPACITY).map_err(|error| {
+            StorageError::InvalidData {
+                context: "analytics.sparkline",
+                reason: error.to_string(),
+            }
+        })?;
         for row in island_rows {
             let id = checked_u32(
                 "tick_summaries.island_id",
@@ -23488,6 +26604,39 @@ impl Storage {
                 "tick_summaries.agent_count",
                 decode(&row, 1, "tick_summaries.agent_count")?,
             )?;
+            agent_count = agent_count
+                .checked_add(count)
+                .ok_or(StorageError::InvalidData {
+                    context: "analytics.agent_count",
+                    reason: "archipelago population total exceeds the platform count range"
+                        .to_owned(),
+                })?;
+            let history_rows = self.connection()?.query_with_params(
+                "SELECT agent_count
+                 FROM tick_summaries
+                 WHERE run_id = ?1 AND island_id = ?2 AND tick <= ?3
+                 ORDER BY tick DESC
+                 LIMIT ?4",
+                &[
+                    sqlite_run_id(self.run_id),
+                    i64::from(id).into(),
+                    i64::try_from(tick)
+                        .map_err(|error| StorageError::InvalidData {
+                            context: "tick_summaries.tick",
+                            reason: error.to_string(),
+                        })?
+                        .into(),
+                    history_limit.into(),
+                ],
+            )?;
+            let mut history = Vec::with_capacity(history_rows.len());
+            for history_row in history_rows {
+                history.push(checked_usize(
+                    "tick_summaries.agent_count",
+                    decode(&history_row, 0, "tick_summaries.agent_count")?,
+                )? as f32);
+            }
+            history.reverse();
             let total_energy: f64 = decode(&row, 2, "tick_summaries.total_energy")?;
             let average_energy: f64 = decode(&row, 3, "tick_summaries.average_energy")?;
             let births = checked_usize(
@@ -23506,7 +26655,7 @@ impl Storage {
                 average_energy,
                 births,
                 deaths,
-                sparkline: Arc::from([count as f32]),
+                sparkline: Arc::from(history),
             });
         }
         let migration_rows = self.connection()?.query_with_params(
@@ -23542,13 +26691,23 @@ impl Storage {
                 count,
             });
         }
+        // A configured archipelago can contain only island zero. Retained construction
+        // metadata distinguishes it from an ordinary single-world run after a restart.
+        let configured_islands = self.connection()?.query_with_params(
+            "SELECT island_id FROM islands WHERE run_id = ?1 LIMIT 1",
+            &[sqlite_run_id(self.run_id)],
+        )?;
+        let barrier_epoch = (!configured_islands.is_empty()
+            || islands.len() > 1
+            || islands.iter().any(|island| island.island_id != 0))
+        .then_some(epoch);
         Ok(Some(PendingAnalytics {
             tick,
             agent_count,
             readings: Arc::from(readings),
             islands: Arc::from(islands),
             migration_arcs: Arc::from(migration_arcs),
-            barrier_epoch: None,
+            barrier_epoch,
         }))
     }
 }
@@ -23623,6 +26782,12 @@ pub struct PredatorStats {
 }
 
 #[derive(Debug)]
+enum CheckpointCapture {
+    Science(Box<scriptbots_core::WorldCheckpointV1>, Value),
+    Interval(Box<scriptbots_runtime::HostCheckpointV1>, u64),
+}
+
+#[derive(Debug)]
 enum StorageCommand {
     Persist {
         batch: Box<PreparedPersistenceBatch>,
@@ -23652,10 +26817,10 @@ enum StorageCommand {
     Flush {
         reply: xchan::Sender<Result<FlushReceipt, StorageWorkerError>>,
     },
+    DrainBudgetPressure(BudgetPressureDrain),
     RecordCheckpoint {
         checkpoint_id: String,
-        checkpoint: Box<scriptbots_core::WorldCheckpointV1>,
-        metadata: Value,
+        capture: CheckpointCapture,
         reply: xchan::Sender<Result<u64, StorageError>>,
     },
     RecordHostCheckpoint {
@@ -23686,6 +26851,20 @@ enum StorageCommand {
     DropCheckpointsTable {
         reply: xchan::Sender<Result<(), String>>,
     },
+}
+
+/// Coalesce pressure notifications across every clone of a sink, including while a drain
+/// is running. Dropping a rejected, abandoned, or completed command reopens the notification
+/// slot without changing the separately owned scientific and narrative byte permits.
+#[derive(Debug)]
+struct BudgetPressureDrain {
+    pending: Arc<AtomicBool>,
+}
+
+impl Drop for BudgetPressureDrain {
+    fn drop(&mut self) {
+        self.pending.store(false, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug)]
@@ -23988,11 +27167,35 @@ impl StorageCheckpointWriter {
         checkpoint: &scriptbots_core::WorldCheckpointV1,
         metadata: &Value,
     ) -> Result<u64, StorageError> {
+        self.record_capture(
+            checkpoint_id,
+            CheckpointCapture::Science(Box::new(checkpoint.clone()), metadata.clone()),
+        )
+    }
+
+    /// Store an automatic historical replay source, even if the owner has advanced
+    /// since capture. Only a separately acknowledged handoff can continue its session.
+    pub fn record_interval(
+        &self,
+        checkpoint: &scriptbots_runtime::HostCheckpointV1,
+        interval: u64,
+    ) -> Result<u64, StorageError> {
+        let checkpoint_id = format!("auto-t{}", checkpoint.tick().0);
+        self.record_capture(
+            &checkpoint_id,
+            CheckpointCapture::Interval(Box::new(checkpoint.clone()), interval),
+        )
+    }
+
+    fn record_capture(
+        &self,
+        checkpoint_id: &str,
+        capture: CheckpointCapture,
+    ) -> Result<u64, StorageError> {
         let (reply_tx, reply_rx) = xchan::bounded(1);
         let command = StorageCommand::RecordCheckpoint {
             checkpoint_id: checkpoint_id.to_owned(),
-            checkpoint: Box::new(checkpoint.clone()),
-            metadata: metadata.clone(),
+            capture,
             reply: reply_tx,
         };
         match self.tx.send_timeout(command, self.enqueue) {
@@ -24087,6 +27290,8 @@ pub struct StorageSink {
     inflight_bytes: Arc<AtomicUsize>,
     /// Narrative bytes admitted but not yet flushed.
     inflight_narrative_bytes: Arc<AtomicUsize>,
+    /// At most one queued or executing pressure drain across all sink clones.
+    budget_pressure_pending: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy)]
@@ -24155,6 +27360,26 @@ impl StorageSink {
     #[must_use]
     pub fn inflight_narrative_bytes(&self) -> usize {
         self.inflight_narrative_bytes.load(Ordering::SeqCst)
+    }
+
+    fn request_budget_pressure_drain(&self) {
+        if self
+            .budget_pressure_pending
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        // A refused payload remains entirely with its caller. Wake the writer to apply
+        // one older admitted batch even when row thresholds have not been reached;
+        // otherwise every exact retry can be refused while the writer waits for a
+        // command that the byte ceiling prevents the caller from ever enqueueing.
+        // Never wait for queue space, the admission gate, or SQL on this refusal path.
+        let _ = self
+            .tx
+            .try_send(StorageCommand::DrainBudgetPressure(BudgetPressureDrain {
+                pending: Arc::clone(&self.budget_pressure_pending),
+            }));
     }
 
     fn publish_preparation_error(&self, error: &StorageError, tick: u64) {
@@ -24311,10 +27536,15 @@ impl StorageSink {
             *progress,
         )
         .inspect_err(|error| self.publish_preparation_error(error, tick))?
-        .map_err(|would_be| StorageError::InFlightBytesExhausted {
-            tick,
-            would_be,
-            max_inflight: self.budget.max_inflight_bytes,
+        .map_err(|would_be| {
+            if bytes <= self.budget.max_inflight_bytes {
+                self.request_budget_pressure_drain();
+            }
+            StorageError::InFlightBytesExhausted {
+                tick,
+                would_be,
+                max_inflight: self.budget.max_inflight_bytes,
+            }
         })?;
 
         let narrative_permit = if narrative_bytes > 0 {
@@ -24326,10 +27556,15 @@ impl StorageSink {
                 *progress,
             )
             .inspect_err(|error| self.publish_preparation_error(error, tick))?
-            .map_err(|would_be| StorageError::InFlightNarrativeBytesExhausted {
-                tick,
-                would_be,
-                max_inflight: self.budget.max_narrative_inflight_bytes,
+            .map_err(|would_be| {
+                if narrative_bytes <= self.budget.max_narrative_inflight_bytes {
+                    self.request_budget_pressure_drain();
+                }
+                StorageError::InFlightNarrativeBytesExhausted {
+                    tick,
+                    would_be,
+                    max_inflight: self.budget.max_narrative_inflight_bytes,
+                }
             })?;
             Some(permit)
         } else {
@@ -25740,6 +28975,7 @@ impl StoragePipeline {
                     budget: PayloadBudget::default(),
                     inflight_bytes: Arc::new(AtomicUsize::new(0)),
                     inflight_narrative_bytes: Arc::new(AtomicUsize::new(0)),
+                    budget_pressure_pending: Arc::new(AtomicBool::new(false)),
                 },
                 handle: Some(handle),
                 pending_shutdown: None,
@@ -25799,24 +29035,6 @@ impl StoragePipeline {
     #[must_use]
     pub fn analytics_provider(&self) -> AnalyticsSnapshotProvider {
         self.sink.analytics.clone()
-    }
-
-    /// Publish an archipelago barrier snapshot containing per-island and migration telemetry lock-free.
-    pub fn publish_barrier_snapshot(
-        &self,
-        islands: &[IslandSnapshot],
-        migration_arcs: &[MigrationSnapshotArc],
-        barrier_epoch: Option<u64>,
-        tick: u64,
-        total_agent_count: usize,
-    ) {
-        self.sink.analytics.publish_barrier_snapshot(
-            islands,
-            migration_arcs,
-            barrier_epoch,
-            tick,
-            total_agent_count,
-        );
     }
 
     /// Durable run identity bound to this pipeline.
@@ -27041,15 +30259,31 @@ fn storage_worker(
                     }
                 }
             }
+            StorageCommand::DrainBudgetPressure(request) => {
+                // One batch per notification preserves command interleaving. Keep the
+                // notification slot occupied until finalization releases the original
+                // permits, so a retry storm cannot queue a chain of drain transactions.
+                if let Err(error) = flush_one_worker_storage(&mut storage, &mut state, &analytics) {
+                    analytics.publish_worker_error(&error, true);
+                    storage.abandon_after_error();
+                    return Some(error);
+                }
+                drop(request);
+            }
             StorageCommand::RecordCheckpoint {
                 checkpoint_id,
-                checkpoint,
-                metadata,
+                capture,
                 reply,
             } => {
-                // A single-row insert: a refusal is reported to the requester and
-                // does not poison the scientific persistence lane.
-                let result = storage.record_next_checkpoint(&checkpoint_id, &checkpoint, &metadata);
+                // Optional recordings report their own refusal without stopping live science.
+                let result = match capture {
+                    CheckpointCapture::Science(checkpoint, metadata) => {
+                        storage.record_next_checkpoint(&checkpoint_id, &checkpoint, &metadata)
+                    }
+                    CheckpointCapture::Interval(checkpoint, interval) => {
+                        storage.record_interval_checkpoint(&checkpoint_id, &checkpoint, interval)
+                    }
+                };
                 if let Err(error) = &result {
                     warn!(checkpoint_id = %checkpoint_id, %error, "checkpoint record refused");
                 }
@@ -28224,17 +31458,52 @@ const REPLAY_EVENT_SELECT_ASCENDING: &str = concat!(
     replay_event_columns!(),
     " FROM replay_events
      WHERE run_id = ?1
-     ORDER BY tick ASC, seq ASC"
+     ORDER BY tick ASC, island_id ASC, seq ASC"
 );
 
-const REPLAY_EVENT_SELECT_DESCENDING_BOUNDED: &str = concat!(
+macro_rules! replay_event_text_bytes {
+    () => {
+        "length(CAST(scope AS BLOB)) + length(CAST(event_type AS BLOB)) + length(CAST(payload AS BLOB))"
+    };
+}
+
+const REPLAY_EVENT_RANGE_METADATA: &str = concat!(
+    "SELECT tick, island_id, seq, ",
+    replay_event_text_bytes!(),
+    " FROM replay_events
+     WHERE run_id = ?1 AND tick >= ?2 AND tick <= ?3
+       AND (tick > ?4 OR (tick = ?4 AND island_id > ?5)
+            OR (tick = ?4 AND island_id = ?5 AND seq > ?6))
+     ORDER BY tick ASC, island_id ASC, seq ASC
+     LIMIT ?7"
+);
+
+const REPLAY_EVENT_RANGE_PAYLOADS: &str = concat!(
     "SELECT ",
     replay_event_columns!(),
+    ", ",
+    replay_event_text_bytes!(),
     " FROM replay_events
-     WHERE run_id = ?1
-     ORDER BY tick DESC, seq DESC
-     LIMIT ?2"
+     WHERE run_id = ?1 AND tick >= ?2 AND tick <= ?3
+       AND (tick > ?4 OR (tick = ?4 AND island_id > ?5)
+            OR (tick = ?4 AND island_id = ?5 AND seq > ?6))
+       AND (tick < ?7 OR (tick = ?7 AND island_id < ?8)
+            OR (tick = ?7 AND island_id = ?8 AND seq <= ?9))
+     ORDER BY tick ASC, island_id ASC, seq ASC
+     LIMIT ?10"
 );
+
+const REPLAY_EVENT_SELECT_FOR_RUN: &str = concat!(
+    "SELECT ",
+    replay_event_columns!(),
+    " FROM replay_events WHERE run_id = ?1"
+);
+
+const CHECKPOINT_SELECT_ASCENDING: &str =
+    "SELECT checkpoint_id, tick, checkpoint_ordinal, format, payload, payload_digest, metadata_json
+     FROM checkpoints
+     WHERE run_id = ?1
+     ORDER BY tick ASC, checkpoint_ordinal ASC";
 
 const NARRATIVE_INPUT_SELECT_AFTER: &str = concat!(
     "SELECT ",
@@ -28262,6 +31531,14 @@ const NARRATIVE_INPUT_SELECT_EXACT: &str = concat!(
      LIMIT 2"
 );
 
+const NARRATIVE_INPUT_SELECT_EXACT_FOR_ISLAND: &str = concat!(
+    "SELECT ",
+    replay_event_columns!(),
+    " FROM replay_events
+     WHERE run_id = ?1 AND event_type = ?2 AND tick = ?3 AND seq = ?4 AND island_id = ?5
+     LIMIT 2"
+);
+
 const NARRATIVE_INPUT_SELECT_LAST: &str = concat!(
     "SELECT ",
     replay_event_columns!(),
@@ -28270,6 +31547,65 @@ const NARRATIVE_INPUT_SELECT_LAST: &str = concat!(
      ORDER BY tick DESC, seq DESC
      LIMIT 1"
 );
+
+#[derive(Debug, Clone, Copy)]
+struct ReplayEventPageMetadata {
+    tick: i64,
+    island_id: i64,
+    seq: i64,
+    text_bytes: usize,
+}
+
+impl ReplayEventPageMetadata {
+    const fn identity(self) -> (i64, i64, i64) {
+        (self.tick, self.island_id, self.seq)
+    }
+}
+
+fn replay_event_page_metadata(
+    rows: &[Row],
+    after: (i64, i64, i64),
+    first_tick: i64,
+    last_tick: i64,
+) -> Result<Vec<ReplayEventPageMetadata>, StorageError> {
+    let mut previous = after;
+    let mut metadata = Vec::with_capacity(rows.len());
+    for row in rows {
+        let tick: i64 = decode(row, 0, "replay_events.tick")?;
+        let island_id: i64 = decode(row, 1, "replay_events.island_id")?;
+        let seq: i64 = decode(row, 2, "replay_events.seq")?;
+        checked_u64("replay_events.tick", tick)?;
+        checked_u32("replay_events.island_id", island_id)?;
+        checked_u64("replay_events.seq", seq)?;
+        let identity = (tick, island_id, seq);
+        if identity <= previous || tick < first_tick || tick > last_tick {
+            return Err(StorageError::InvalidData {
+                context: "replay_event_range.identity",
+                reason: format!(
+                    "event {identity:?} is duplicated, unordered, or outside {first_tick}..={last_tick}; previous={previous:?}"
+                ),
+            });
+        }
+        let text_bytes = checked_usize(
+            "replay_event_range.text_bytes",
+            decode(row, 3, "replay_event_range.text_bytes")?,
+        )?;
+        if text_bytes == 0 {
+            return Err(StorageError::InvalidData {
+                context: "replay_event_range.text_bytes",
+                reason: format!("event {identity:?} has no stored text"),
+            });
+        }
+        metadata.push(ReplayEventPageMetadata {
+            tick,
+            island_id,
+            seq,
+            text_bytes,
+        });
+        previous = identity;
+    }
+    Ok(metadata)
+}
 
 /// Rebuild a [`ReplayEventRow`] from a query row selected with `replay_event_columns!()`.
 fn replay_event_row_from_query_row(row: &Row) -> Result<ReplayEventRow, StorageError> {
@@ -28304,6 +31640,135 @@ fn replay_event_row_from_query_row(row: &Row) -> Result<ReplayEventRow, StorageE
         // once.
         island_id: decode(row, 11, "replay_events.island_id")?,
     })
+}
+
+fn persisted_ancestry_birth(row: &Row) -> Result<PersistedAncestryBirth, StorageError> {
+    let tick = checked_u64("births.tick", decode::<i64>(row, 0, "births.tick")?)?;
+    let agent_uid = checked_u64(
+        "births.agent_uid",
+        decode::<i64>(row, 1, "births.agent_uid")?,
+    )?;
+    let spawn_ordinal: i64 = decode(row, 2, "births.spawn_ordinal")?;
+    let birth_ordinal: Option<i64> = decode(row, 3, "births.birth_ordinal")?;
+    let parent_a: Option<i64> = decode(row, 4, "births.parent_a")?;
+    let parent_b: Option<i64> = decode(row, 5, "births.parent_b")?;
+    let generation: i64 = decode(row, 6, "births.generation")?;
+    let brain_key: Option<i64> = decode(row, 7, "births.brain_key")?;
+    let is_hybrid: i64 = decode(row, 8, "births.is_hybrid")?;
+    let origin: String = decode(row, 9, "births.origin")?;
+    let birth_ordinal = birth_ordinal
+        .map(|raw| checked_u64("births.birth_ordinal", raw))
+        .transpose()?;
+    let origin = decode_birth_origin(&origin)?;
+    validate_birth_origin_ordinal(origin, birth_ordinal)?;
+    validate_birth_origin_tick(origin, tick, agent_uid)?;
+
+    Ok(PersistedAncestryBirth {
+        tick: Tick(tick),
+        agent_uid: AgentUid(agent_uid),
+        spawn_ordinal: checked_u64("births.spawn_ordinal", spawn_ordinal)?,
+        birth_ordinal,
+        parent_a: parent_a
+            .map(|raw| checked_u64("births.parent_a", raw).map(AgentUid))
+            .transpose()?,
+        parent_b: parent_b
+            .map(|raw| checked_u64("births.parent_b", raw).map(AgentUid))
+            .transpose()?,
+        generation: Generation(checked_u32("births.generation", generation)?),
+        brain_key: brain_key
+            .map(|raw| checked_u64("births.brain_key", raw))
+            .transpose()?,
+        is_hybrid: is_hybrid != 0,
+        origin,
+    })
+}
+
+fn persisted_migration_from_query_row(
+    row: &Row,
+) -> Result<ArchipelagoMigrationRecord, StorageError> {
+    let tick = checked_u64("migrations.tick", decode(row, 0, "migrations.tick")?)?;
+    let seq = checked_u64("migrations.seq", decode(row, 1, "migrations.seq")?)?;
+    let island_id_from = checked_u32(
+        "migrations.island_id_from",
+        decode(row, 2, "migrations.island_id_from")?,
+    )?;
+    let island_id_to = checked_u32(
+        "migrations.island_id_to",
+        decode(row, 3, "migrations.island_id_to")?,
+    )?;
+    if island_id_from == island_id_to {
+        return Err(StorageError::InvalidData {
+            context: "migrations.island_id_to",
+            reason: "a migration must change islands".to_owned(),
+        });
+    }
+    let agent_uid = checked_u64(
+        "migrations.agent_uid",
+        decode(row, 4, "migrations.agent_uid")?,
+    )?;
+    let agent_uid_to = checked_u64(
+        "migrations.agent_uid_to",
+        decode(row, 5, "migrations.agent_uid_to")?,
+    )?;
+    let rule = decode::<Option<String>>(row, 6, "migrations.rule")?
+        .filter(|rule| !rule.is_empty() && rule.len() <= MAX_MIGRATION_RULE_BYTES)
+        .ok_or_else(|| StorageError::InvalidData {
+            context: "migrations.rule",
+            reason: format!(
+                "selection rule must contain 1..={MAX_MIGRATION_RULE_BYTES} UTF-8 bytes"
+            ),
+        })?;
+    let key_value: f64 = decode(row, 7, "migrations.key_value")?;
+    if !key_value.is_finite() {
+        return Err(StorageError::InvalidData {
+            context: "migrations.key_value",
+            reason: "migration selection key must be finite".to_owned(),
+        });
+    }
+    let rank = checked_usize("migrations.rank", decode(row, 8, "migrations.rank")?)?;
+    Ok(ArchipelagoMigrationRecord {
+        tick,
+        seq,
+        island_id_from,
+        island_id_to,
+        agent_uid,
+        agent_uid_to,
+        rule,
+        key_value,
+        rank,
+    })
+}
+
+/// Preserve the complete persisted replay identity at every public readback boundary.
+fn persisted_replay_event_from_query_row(row: &Row) -> Result<PersistedReplayEvent, StorageError> {
+    let replay_row = replay_event_row_from_query_row(row)?;
+    Ok(PersistedReplayEvent {
+        tick: checked_u64("replay_events.tick", replay_row.tick)?,
+        island_id: IslandId(checked_u32(
+            "replay_events.island_id",
+            replay_row.island_id,
+        )?),
+        seq: checked_u64("replay_events.seq", replay_row.seq)?,
+        event: replay_event_from_row(&replay_row)?,
+    })
+}
+
+fn persisted_checkpoint_from_query_row(
+    row: &Row,
+) -> Result<PersistedCheckpointRecord, StorageError> {
+    let tick_val: i64 = decode(row, 1, "checkpoints.tick")?;
+    let ord_val: i64 = decode(row, 2, "checkpoints.checkpoint_ordinal")?;
+    let checkpoint = PersistedCheckpointRecord {
+        checkpoint_id: decode(row, 0, "checkpoints.checkpoint_id")?,
+        tick: checked_u64("checkpoints.tick", tick_val)?,
+        checkpoint_ordinal: checked_u64("checkpoints.checkpoint_ordinal", ord_val)?,
+        format: decode(row, 3, "checkpoints.format")?,
+        payload: decode(row, 4, "checkpoints.payload")?,
+        payload_digest: decode(row, 5, "checkpoints.payload_digest")?,
+        metadata_json: decode(row, 6, "checkpoints.metadata_json")?,
+    };
+    checkpoint.world_checkpoint()?;
+    Ok(checkpoint)
 }
 
 /// Decode the shared interaction/replay join used by both bounded UI pages and
@@ -29557,6 +33022,76 @@ mod tests {
         let recovered = journal_database_snapshot(&path);
         assert_complete_journal_prefix(&recovered, 1, 1);
         assert_eq!(recovered.tick_count, 1);
+    }
+
+    #[test]
+    fn durable_event_replay_honors_exact_archive_byte_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("durable-event-byte-budget");
+        let path = path.to_string_lossy();
+        let session = HostSessionId::new(0x705);
+        let (mut pipeline, mut core, mut frontend) = fault_test_host(&path, session);
+        let run_id = pipeline.run_id();
+        let mut clock = 0;
+        for command in [
+            HostCommand::SetSpeed(2.0),
+            HostCommand::Step,
+            HostCommand::Step,
+        ] {
+            let submitted = submit_fault_command(&mut frontend, &mut core, command, &mut clock);
+            let status = drive_journal_command_to_terminal(
+                &mut frontend,
+                &mut core,
+                submitted.command_id(),
+                &mut clock,
+            );
+            assert_eq!(status.journal(), &JournalState::Durable);
+        }
+        drop(frontend);
+        drop(core);
+        pipeline.shutdown()?;
+
+        let conn = Connection::open(&*path)?;
+        let encoded_session = encode_journal_u64(session.get());
+        let journal = conn
+            .query_row_with_params(
+                "SELECT journal_sequence FROM host_journal_batch_ledger
+             WHERE run_id = ?1 AND host_session_id = ?2
+               AND scientific_event_sequence = ?3 AND state = 'durable'",
+                &[
+                    sqlite_run_id(run_id),
+                    encoded_session.as_str().into(),
+                    encode_journal_u64(1).into(),
+                ],
+            )?
+            .get_typed::<String>(0)?;
+        assert!(decode_journal_u64("test.journal_sequence", &journal)? > 1);
+        let first = conn.query_row_with_params(
+            "SELECT length(CAST(payload_json AS BLOB)) FROM host_journal_archive
+             WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3",
+            &[
+                sqlite_run_id(run_id),
+                encoded_session.as_str().into(),
+                journal.into(),
+            ],
+        )?;
+        let first_bytes = usize::try_from(first.get_typed::<i64>(0)?)?;
+        conn.close_without_checkpoint()?;
+        let lease = ExistingStorageLease::open(&path)?;
+        let range = EventSequenceRange {
+            first: EventSequence::new(1),
+            last: EventSequence::new(2),
+        };
+        let read =
+            |budget| read_host_journal_events(&path, &lease, run_id, session, range, 2, budget);
+        assert!(read(first_bytes - 1).is_err());
+        let first_page = read(first_bytes)?;
+        assert_eq!(first_page.len(), 1);
+        assert_eq!(first_page[0].event.sequence, range.first);
+        let all = read(MAX_HOST_JOURNAL_ARCHIVE_BYTES)?;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].event.sequence, range.last);
+        Ok(())
     }
 
     #[test]
@@ -30948,6 +34483,80 @@ mod tests {
     }
 
     #[test]
+    fn oldest_batch_borrows_its_rows_and_leaves_the_next_batch_unapplied()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut storage = Storage::unattributed_memory_with_thresholds(4096, 4096, 4096, 4096)?;
+        storage.persist(&sample_narrative_batch(1, 10.0, 0, 64))?;
+        storage.persist(&sample_narrative_batch(2, 20.0, 0, 64))?;
+        let span = storage.buffered_batch_spans[0];
+        let first = StorageBufferRows::from(&storage.buffer).prefix(span);
+        assert_eq!(first.replay_events.len(), 1);
+        assert!(std::ptr::eq(
+            &first.replay_events[0],
+            &storage.buffer.replay_events[0]
+        ));
+        assert_eq!(storage.buffer.replay_events.len(), 2);
+
+        for expected in [1_i64, 2] {
+            assert!(storage.flush_one()?);
+            assert_eq!(
+                storage
+                    .persistence_watermarks()?
+                    .applied
+                    .map(PersistenceBatchId::get),
+                Some(u64::try_from(expected)?)
+            );
+            for table in ["tick_summaries", "agents", "replay_events"] {
+                let row = storage.connection()?.query_row_with_params(
+                    &format!("SELECT COUNT(*), MAX(tick) FROM {table} WHERE run_id = ?1"),
+                    &[sqlite_run_id(storage.run_id)],
+                )?;
+                assert_eq!(row.get_typed::<i64>(0)?, expected, "{table}");
+                assert_eq!(row.get_typed::<i64>(1)?, expected, "{table}");
+            }
+        }
+        assert!(!storage.flush_one()?);
+        Ok(())
+    }
+
+    #[test]
+    fn spanless_buffer_requires_and_commits_the_complete_outbox_prefix()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut storage = Storage::unattributed_memory_with_thresholds(4096, 4096, 4096, 4096)?;
+        storage.persist(&sample_narrative_batch(1, 10.0, 0, 64))?;
+        storage.persist(&sample_narrative_batch(2, 20.0, 0, 64))?;
+        storage.buffered_batch_spans.clear();
+        let ids = std::mem::take(&mut storage.buffered_outbox_ids);
+        assert_eq!(ids.len(), 2);
+        assert!(matches!(
+            storage.flush_one(),
+            Err(StorageError::InvalidData {
+                context: "storage.flush_prefix",
+                ..
+            })
+        ));
+        assert_eq!(storage.persistence_watermarks()?.applied, None);
+        storage.buffered_outbox_ids = ids.clone();
+        assert!(storage.flush_one()?);
+        assert!(!storage.flush_one()?);
+        assert_eq!(
+            storage.persistence_watermarks()?.applied,
+            ids.last().copied()
+        );
+        for id in ids {
+            let status = storage.batch_status(id)?.expect("applied ledger entry");
+            assert_eq!(status.state, BatchPersistenceState::Applied);
+            assert_eq!(status.tick, id.get());
+        }
+        let count = storage.connection()?.query_row_with_params(
+            "SELECT COUNT(*) FROM replay_events WHERE run_id = ?1",
+            &[sqlite_run_id(storage.run_id)],
+        )?;
+        assert_eq!(count.get_typed::<i64>(0)?, 2);
+        Ok(())
+    }
+
+    #[test]
     fn chunked_lifecycle_inserts_match_single_row_execution_and_replacement_order()
     -> Result<(), Box<dyn std::error::Error>> {
         let storage = Storage::unattributed_memory()?;
@@ -31363,6 +34972,138 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn catalog_keyset_pages_keep_ties_ordered_when_newer_runs_are_appended()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-keyset-run-catalog");
+        let path_string = path.to_string_lossy().to_string();
+        let oldest = RunId::new(0x10);
+        let tied_low = RunId::new(0x20);
+        let tied_high = RunId::new(0x30);
+        let middle = RunId::new(0x40);
+        let newest = RunId::new(0x50);
+        Storage::create_new_file_for_run(&path_string, unattributed_manifest_at(oldest, 0))?
+            .close()?;
+        for (run_id, started_at) in [
+            (tied_low, u64::MAX - 1),
+            (middle, 42),
+            (tied_high, u64::MAX - 1),
+        ] {
+            Storage::append_run(&path_string, unattributed_manifest_at(run_id, started_at))?
+                .close()?;
+        }
+
+        let first = StorageReader::catalog_page_after(&path_string, None, 2)?;
+        assert_eq!(
+            first.iter().map(|entry| entry.run_id).collect::<Vec<_>>(),
+            vec![tied_high, tied_low]
+        );
+        assert!(
+            first
+                .iter()
+                .all(|entry| entry.started_at_unix_ms == u64::MAX - 1)
+        );
+        let boundary = first.last().expect("two tied runs");
+        let before = (boundary.started_at_unix_ms, boundary.run_id);
+
+        // Register another run between requests and leave its writer open. Catalog
+        // metadata may be observed without claiming finished-run or durable evidence.
+        let latest = Storage::append_run(&path_string, unattributed_manifest_at(newest, u64::MAX))?;
+        assert_eq!(
+            StorageReader::catalog_page_after(&path_string, None, 1)?[0].run_id,
+            newest
+        );
+        let second = StorageReader::catalog_page_after(&path_string, Some(before), 2)?;
+        assert_eq!(
+            second.iter().map(|entry| entry.run_id).collect::<Vec<_>>(),
+            vec![middle, oldest],
+            "an appended newer run must not shift a previously read row into this page"
+        );
+        let boundary = second.last().expect("last two runs");
+        assert!(
+            StorageReader::catalog_page_after(
+                &path_string,
+                Some((boundary.started_at_unix_ms, boundary.run_id)),
+                2,
+            )?
+            .is_empty()
+        );
+        latest.close()?;
+        assert_eq!(
+            StorageReader::catalog_page_after(&path_string, None, 8)?.len(),
+            5
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_keyset_pages_validate_selected_manifests_and_query_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let missing = temp_db_path("storage-keyset-missing");
+        let missing_string = missing.to_string_lossy().to_string();
+        assert!(StorageReader::catalog_page_after(&missing_string, None, 1).is_err());
+        assert!(
+            !missing.exists(),
+            "catalog discovery must never create a database"
+        );
+        assert!(matches!(
+            StorageReader::catalog_page_after(&missing_string, None, MAX_STORAGE_QUERY_PAGE + 1,),
+            Err(StorageError::InvalidData {
+                context: "run_catalog.limit",
+                ..
+            })
+        ));
+
+        let invalid = temp_db_path("storage-keyset-invalid");
+        fs::write(&invalid, b"not a ScriptBots database")?;
+        let before = fs::read(&invalid)?;
+        assert!(StorageReader::catalog_page_after(&invalid.to_string_lossy(), None, 1).is_err());
+        assert_eq!(
+            fs::read(&invalid)?,
+            before,
+            "refused input must stay unchanged"
+        );
+
+        let path = temp_db_path("storage-keyset-validated-page");
+        let path_string = path.to_string_lossy().to_string();
+        let older = RunId::new(0x601);
+        let newer = RunId::new(0x602);
+        Storage::create_new_file_for_run(&path_string, unattributed_manifest_at(older, 601))?
+            .close()?;
+        Storage::append_run(&path_string, unattributed_manifest_at(newer, 602))?.close()?;
+        let connection = Connection::open_existing(&path_string)?;
+        connection.execute_with_params(
+            "UPDATE runs SET manifest_digest = 'blake3:tampered' WHERE run_id = ?1",
+            &[sqlite_run_id(older)],
+        )?;
+        connection.close()?;
+
+        assert_eq!(
+            StorageReader::catalog_page_after(&path_string, None, 1)?[0].run_id,
+            newer
+        );
+        assert!(matches!(
+            StorageReader::catalog_page_after(&path_string, Some((602, newer)), 1),
+            Err(StorageError::InvalidData {
+                context: "runs.manifest_digest",
+                ..
+            })
+        ));
+        #[cfg(unix)]
+        {
+            let alias = temp_db_path("storage-keyset-symlink");
+            std::os::unix::fs::symlink(&path, &alias)?;
+            assert!(matches!(
+                StorageReader::catalog_page_after(&alias.to_string_lossy(), None, 1),
+                Err(StorageError::InvalidData {
+                    context: "storage.recovery_path",
+                    ..
+                })
+            ));
+        }
+        Ok(())
+    }
+
     fn sample_agent(energy: f32) -> AgentState {
         let data = AgentData {
             position: Position::new(12.0, 34.0),
@@ -31665,6 +35406,7 @@ mod tests {
                 budget: PayloadBudget::default(),
                 inflight_bytes: Arc::new(AtomicUsize::new(0)),
                 inflight_narrative_bytes: Arc::new(AtomicUsize::new(0)),
+                budget_pressure_pending: Arc::new(AtomicBool::new(false)),
             };
             let payload = sample_batch(89, 8.9);
             let expected_estimate = estimate_batch_size(&payload);
@@ -31739,6 +35481,7 @@ mod tests {
             budget: PayloadBudget::default(),
             inflight_bytes: Arc::new(AtomicUsize::new(0)),
             inflight_narrative_bytes: Arc::new(AtomicUsize::new(0)),
+            budget_pressure_pending: Arc::new(AtomicBool::new(false)),
         };
         let mut payload = sample_batch(90, 9.0);
         payload.replay_events.push(ReplayEvent {
@@ -32476,6 +36219,949 @@ mod tests {
         Ok(())
     }
 
+    fn finished_replay_range_fixture()
+    -> Result<(PathBuf, RunId, Vec<PersistedReplayEvent>), StorageError> {
+        let path = temp_db_path("storage-replay-range");
+        let path_string = path.to_string_lossy();
+        let run_id = RunId::new(0x7265_706c_6179);
+        let mut storage = Storage::create_new_file_for_run(
+            &path_string,
+            RunManifestRecord::unattributed(run_id),
+        )?;
+        for tick in [0, 3, 7, i64::MAX as u64] {
+            let mut batch = sample_batch(tick, 1.0);
+            batch.replay_events.push(ReplayEvent {
+                agent_uid: None,
+                position: None,
+                counterpart: None,
+                counterpart_position: None,
+                kind: ReplayEventKind::WorldDigest {
+                    overall: format!("{tick:016x}"),
+                },
+            });
+            if tick == 3 || tick == 7 {
+                batch.replay_events.push(ReplayEvent {
+                    agent_uid: None,
+                    position: None,
+                    counterpart: None,
+                    counterpart_position: None,
+                    kind: ReplayEventKind::BrainOutputs {
+                        outputs: vec![0.125, 0.75],
+                    },
+                });
+            }
+            storage.persist(&batch)?;
+        }
+        storage.flush()?;
+        let expected = storage.load_replay_events()?;
+        storage.close()?;
+        let mut second = Storage::append_run(
+            &path_string,
+            RunManifestRecord::unattributed(RunId::new(run_id.get() + 1)),
+        )?;
+        let mut other = sample_batch(3, 9.0);
+        other.replay_events.push(ReplayEvent {
+            agent_uid: None,
+            position: None,
+            counterpart: None,
+            counterpart_position: None,
+            kind: ReplayEventKind::WorldDigest {
+                overall: "ffffffffffffffff".to_owned(),
+            },
+        });
+        second.persist(&other)?;
+        second.flush()?;
+        second.close()?;
+        Ok((path, run_id, expected))
+    }
+
+    #[test]
+    fn replay_range_visits_exact_finished_run_pages_and_inclusive_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, run_id, expected) = finished_replay_range_fixture()?;
+        let path_string = path.to_string_lossy();
+        let live = StorageReader::open_for_run(&path_string, run_id)?;
+        let mut live_visits = 0;
+        assert!(
+            live.visit_finished_replay_event_range(8, 8, 1, 1024, |_| {
+                live_visits += 1;
+                Ok::<_, StorageError>(())
+            })
+            .is_err(),
+            "even an empty range requires the finished-run lease"
+        );
+        assert_eq!(live_visits, 0);
+        live.close()?;
+        let reader = StorageReader::open_finished_for_run(&path_string, run_id)?;
+        for limit in [1, 2, 3, MAX_STORAGE_QUERY_PAGE] {
+            for byte_limit in [80, 1024] {
+                let mut actual = Vec::new();
+                reader.visit_finished_replay_event_range(
+                    0,
+                    i64::MAX as u64,
+                    limit,
+                    byte_limit,
+                    |event| {
+                        actual.push(event);
+                        Ok::<_, StorageError>(())
+                    },
+                )?;
+                assert_eq!(actual, expected, "limits={limit}/{byte_limit}");
+            }
+        }
+        for (first, last) in [(0, 0), (3, 7), (8, 8), (i64::MAX as u64, i64::MAX as u64)] {
+            let mut actual = Vec::new();
+            reader.visit_finished_replay_event_range(first, last, 1, 1024, |event| {
+                actual.push(event);
+                Ok::<_, StorageError>(())
+            })?;
+            assert_eq!(
+                actual,
+                expected
+                    .iter()
+                    .filter(|event| event.tick >= first && event.tick <= last)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+        }
+        for (first, last, limit, bytes) in [
+            (1, 0, 1, 1024),
+            (0, u64::MAX, 1, 1024),
+            (0, 0, 0, 1024),
+            (0, 0, MAX_STORAGE_QUERY_PAGE + 1, 1024),
+            (0, 0, 1, 0),
+        ] {
+            let mut visits = 0;
+            assert!(
+                reader
+                    .visit_finished_replay_event_range(first, last, limit, bytes, |_| {
+                        visits += 1;
+                        Ok::<_, StorageError>(())
+                    })
+                    .is_err()
+            );
+            assert_eq!(visits, 0);
+        }
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn replay_range_preserves_byte_edges_consumer_errors_and_duplicate_lookahead()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, run_id, _) = finished_replay_range_fixture()?;
+        let reader = StorageReader::open_finished_for_run(&path.to_string_lossy(), run_id)?;
+        let rows = reader.finished_connection()?.query_with_params(
+            REPLAY_EVENT_RANGE_METADATA,
+            &[
+                sqlite_run_id(run_id),
+                0.into(),
+                0.into(),
+                (-1).into(),
+                0.into(),
+                0.into(),
+                2.into(),
+            ],
+        )?;
+        assert_eq!(rows.len(), 1);
+        let bytes = replay_event_page_metadata(&rows, (-1, 0, 0), 0, 0)?[0].text_bytes;
+        for budget in [bytes - 1, bytes, bytes + 1] {
+            let mut visits = 0;
+            let result = reader.visit_finished_replay_event_range(0, 0, 1, budget, |_| {
+                visits += 1;
+                Ok::<_, StorageError>(())
+            });
+            if budget < bytes {
+                assert_invalid_data_context(result, "replay_event_range.page_text_byte_limit");
+                assert_eq!(visits, 0);
+            } else {
+                result?;
+                assert_eq!(visits, 1);
+            }
+        }
+
+        #[derive(Debug)]
+        enum VisitError {
+            Storage(StorageError),
+            Stop(u64),
+        }
+        impl From<StorageError> for VisitError {
+            fn from(error: StorageError) -> Self {
+                Self::Storage(error)
+            }
+        }
+        let mut visits = 0;
+        let stopped = reader.visit_finished_replay_event_range(0, 7, 1, 1024, |event| {
+            visits += 1;
+            if visits == 2 {
+                Err(VisitError::Stop(event.tick))
+            } else {
+                Ok(())
+            }
+        });
+        match stopped {
+            Err(VisitError::Stop(3)) => {}
+            Err(VisitError::Storage(error)) => return Err(error.into()),
+            other => panic!("consumer refusal was not preserved: {other:?}"),
+        }
+        assert_eq!(
+            visits, 2,
+            "no later callback may run after consumer refusal"
+        );
+
+        // The real schema prevents duplicate primary keys. Feed the production metadata
+        // validator a real-file UNION ALL query to prove that page-size-one lookahead
+        // refuses a duplicate before an exclusive cursor could skip the second identity.
+        let duplicated = reader.finished_connection()?.query_with_params(
+            "SELECT tick, island_id, seq, 64 FROM replay_events WHERE run_id = ?1 AND tick = 0
+             UNION ALL
+             SELECT tick, island_id, seq, 64 FROM replay_events WHERE run_id = ?1 AND tick = 0
+             ORDER BY tick ASC, island_id ASC, seq ASC LIMIT 2",
+            &[sqlite_run_id(run_id)],
+        )?;
+        assert_eq!(duplicated.len(), 2);
+        assert_invalid_data_context(
+            replay_event_page_metadata(&duplicated, (-1, 0, 0), 0, 0),
+            "replay_event_range.identity",
+        );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn replay_range_refuses_corruption_and_oversized_text_before_payload_admission()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, run_id, expected) = finished_replay_range_fixture()?;
+        let path_string = path.to_string_lossy();
+        let connection = Connection::open_existing(path_string.as_ref())?;
+        connection.execute_with_params(
+            "UPDATE replay_events SET payload = '!' WHERE run_id = ?1 AND tick = 3 AND seq = 1",
+            &[sqlite_run_id(run_id)],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path_string, run_id)?;
+        let mut visits = 0;
+        let corrupt = reader.visit_finished_replay_event_range(0, 7, 1, 1024, |_| {
+            visits += 1;
+            Ok::<_, StorageError>(())
+        });
+        assert!(matches!(
+            corrupt,
+            Err(StorageError::ReplayParse {
+                tick: 3,
+                seq: 1,
+                ..
+            })
+        ));
+        assert_eq!(
+            visits, 2,
+            "the corrupt payload itself must not reach the visitor"
+        );
+        let mut suffix = Vec::new();
+        reader.visit_finished_replay_event_range(7, 7, 1, 1024, |event| {
+            suffix.push(event);
+            Ok::<_, StorageError>(())
+        })?;
+        assert_eq!(
+            suffix,
+            expected
+                .into_iter()
+                .filter(|event| event.tick == 7)
+                .collect::<Vec<_>>()
+        );
+        reader.close()?;
+
+        let connection = Connection::open_existing(path_string.as_ref())?;
+        connection.execute_with_params(
+            "UPDATE replay_events SET payload = ?2 WHERE run_id = ?1 AND tick = 0",
+            &[sqlite_run_id(run_id), "!".repeat(2048).into()],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path_string, run_id)?;
+        let mut visits = 0;
+        assert_invalid_data_context(
+            reader.visit_finished_replay_event_range(0, 0, 1, 1024, |_| {
+                visits += 1;
+                Ok::<_, StorageError>(())
+            }),
+            "replay_event_range.page_text_byte_limit",
+        );
+        assert_eq!(
+            visits, 0,
+            "oversized invalid JSON must refuse on metadata alone"
+        );
+        reader.close()?;
+
+        let connection = Connection::open_existing(path_string.as_ref())?;
+        connection.execute_with_params(
+            "UPDATE replay_events SET tick = 'not-a-tick'
+             WHERE run_id = ?1 AND tick = 7 AND seq = 1",
+            &[sqlite_run_id(run_id)],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path_string, run_id)?;
+        let mut visits = 0;
+        assert_invalid_data_context(
+            reader.visit_finished_replay_event_range(8, 8, 1, 1024, |_| {
+                visits += 1;
+                Ok::<_, StorageError>(())
+            }),
+            "replay_event_range.identity",
+        );
+        assert_eq!(
+            visits, 0,
+            "an invalid tick must not vanish outside a range predicate"
+        );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn recent_tick_pages_preserve_island_run_and_actual_window_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-scoped-tick-pages");
+        let path_string = path.to_string_lossy().to_string();
+        let run = RunId::new(601);
+        let other_run = RunId::new(602);
+        let mut storage =
+            Storage::create_new_file_for_run(&path_string, RunManifestRecord::unattributed(run))?;
+        for (tick, energy) in [(1, 10.0), (5, 20.0), (9, 30.0)] {
+            let zero = sample_batch(tick, energy);
+            let seven = sample_batch(tick, energy + 100.0);
+            storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+        }
+        storage.persist_for_island(&sample_batch(12, 300.0), IslandId(u32::MAX))?;
+        storage.persist(&sample_batch(20, 40.0))?;
+        storage.close()?;
+        let mut other =
+            Storage::append_run(&path_string, RunManifestRecord::unattributed(other_run))?;
+        other.persist_for_island(&sample_batch(9, 900.0), IslandId(7))?;
+        other.close()?;
+
+        let reader = StorageReader::open_finished_for_run(&path_string, run)?;
+        let page = reader.recent_tick_page(2, Some(IslandId(7)))?;
+        assert_eq!(page.run_id, run);
+        assert_eq!(page.island_id, IslandId(7));
+        assert_eq!(page.row_limit, 2);
+        assert!(page.truncated);
+        assert_eq!(
+            page.ticks.iter().map(|row| row.tick).collect::<Vec<_>>(),
+            [5, 9]
+        );
+        assert_eq!(
+            page.ticks
+                .iter()
+                .map(|row| row.total_energy)
+                .collect::<Vec<_>>(),
+            [120.0, 130.0]
+        );
+        assert!(!reader.recent_tick_page(3, Some(IslandId(7)))?.truncated);
+        assert!(!reader.recent_tick_page(4, Some(IslandId(7)))?.truncated);
+        let zero = reader.recent_tick_page(1, Some(IslandId(0)))?;
+        assert_eq!(zero.ticks[0].tick, 20);
+        assert_eq!(zero.ticks[0].total_energy, 40.0);
+        assert!(zero.truncated);
+        let maximum = reader.recent_tick_page(1, Some(IslandId(u32::MAX)))?;
+        assert_eq!(maximum.island_id, IslandId(u32::MAX));
+        assert_eq!(maximum.ticks[0].tick, 12);
+        assert!(!maximum.truncated);
+        assert_invalid_data_context(reader.recent_ticks(1), "recent_ticks.island_scope");
+        assert_invalid_data_context(
+            reader.island_ledger_summary(None),
+            "island_ledger.island_scope",
+        );
+        assert_invalid_data_context(
+            reader.recent_tick_page(1, Some(IslandId(8))),
+            "recent_ticks.island_scope",
+        );
+        assert_invalid_data_context(
+            reader.island_ledger_summary(Some(IslandId(8))),
+            "island_ledger.island_scope",
+        );
+        for limit in [0, MAX_STORAGE_QUERY_PAGE + 1, usize::MAX] {
+            assert_invalid_data_context(
+                reader.recent_tick_page(limit, Some(IslandId(7))),
+                "recent_ticks.limit",
+            );
+        }
+        assert!(reader.recent_ticks(0)?.is_empty());
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+
+        let reader = StorageReader::open_finished_for_run(&path_string, other_run)?;
+        let page = reader.recent_tick_page(2, Some(IslandId(7)))?;
+        assert_eq!(page.run_id, other_run);
+        assert_eq!(page.ticks.len(), 1);
+        assert_eq!(page.ticks[0].total_energy, 900.0);
+        assert!(!page.truncated);
+        assert_invalid_data_context(
+            reader.recent_tick_page(1, Some(IslandId(0))),
+            "recent_ticks.island_scope",
+        );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn historical_tick_pages_seek_without_crossing_run_or_island_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-historical-tick-pages");
+        let path_string = path.to_string_lossy().to_string();
+        let run = RunId::new(611);
+        let other_run = RunId::new(612);
+        let maximum_tick = u64::try_from(i64::MAX)?;
+        let mut storage =
+            Storage::create_new_file_for_run(&path_string, RunManifestRecord::unattributed(run))?;
+        for (tick, energy) in [(0, 10.0), (5, 20.0), (9, 30.0), (maximum_tick, 40.0)] {
+            let zero = sample_batch(tick, energy);
+            let seven = sample_batch(tick, energy + 100.0);
+            storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+        }
+        storage.close()?;
+        let mut other =
+            Storage::append_run(&path_string, RunManifestRecord::unattributed(other_run))?;
+        other.persist_for_island(&sample_batch(5, 900.0), IslandId(7))?;
+        other.close()?;
+
+        let reader = StorageReader::open_finished_for_run(&path_string, run)?;
+        let newest = reader.recent_tick_page(2, Some(IslandId(7)))?;
+        assert_eq!(
+            newest.ticks.iter().map(|row| row.tick).collect::<Vec<_>>(),
+            [9, maximum_tick]
+        );
+        assert!(newest.truncated);
+        for through_tick in [maximum_tick, maximum_tick + 1, u64::MAX] {
+            assert_eq!(
+                reader.tick_page_through(2, Some(IslandId(7)), Some(through_tick))?,
+                newest,
+                "upper bounds retain their mathematical meaning above the storage range"
+            );
+        }
+
+        let exact = reader.tick_page_through(2, Some(IslandId(7)), Some(5))?;
+        assert_eq!(exact.run_id, run);
+        assert_eq!(exact.island_id, IslandId(7));
+        assert_eq!(exact.row_limit, 2);
+        assert_eq!(
+            exact.ticks.iter().map(|row| row.tick).collect::<Vec<_>>(),
+            [0, 5],
+            "the upper tick is inclusive and rows stay chronological"
+        );
+        assert_eq!(
+            exact.ticks.iter().map(|row| row.total_energy).collect::<Vec<_>>(),
+            [110.0, 120.0]
+        );
+        assert!(!exact.truncated, "newer rows do not fabricate older history");
+        let before_newest = newest.ticks[0].tick.checked_sub(1).expect("older page bound");
+        assert_eq!(
+            reader.tick_page_through(2, Some(IslandId(7)), Some(before_newest))?,
+            exact,
+            "seek pagination must cross cadence gaps without duplicates or omissions"
+        );
+        let one = reader.tick_page_through(1, Some(IslandId(7)), Some(5))?;
+        assert_eq!(one.ticks[0].tick, 5);
+        assert!(one.truncated, "lookahead observes tick zero beyond this row cap");
+        let beginning = reader.tick_page_through(2, Some(IslandId(7)), Some(0))?;
+        assert_eq!(beginning.ticks.len(), 1);
+        assert_eq!(beginning.ticks[0].tick, 0);
+        assert!(!beginning.truncated, "tick zero cannot have an older continuation");
+        let zero = reader.tick_page_through(2, Some(IslandId(0)), Some(5))?;
+        assert_eq!(zero.ticks[1].total_energy, 20.0);
+        assert_invalid_data_context(
+            reader.tick_page_through(1, None, Some(0)),
+            "recent_ticks.island_scope",
+        );
+        assert_invalid_data_context(
+            reader.tick_page_through(1, Some(IslandId(99)), Some(0)),
+            "recent_ticks.island_scope",
+        );
+        for limit in [0, MAX_STORAGE_QUERY_PAGE + 1, usize::MAX] {
+            assert_invalid_data_context(
+                reader.tick_page_through(limit, Some(IslandId(7)), Some(5)),
+                "recent_ticks.limit",
+            );
+        }
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+
+        let reader = StorageReader::open_finished_for_run(&path_string, other_run)?;
+        assert!(reader.tick_page_through(2, Some(IslandId(7)), Some(0))?.ticks.is_empty());
+        assert_invalid_data_context(
+            reader.tick_page_through(2, None, Some(0)),
+            "recent_ticks.island_scope",
+        );
+        let page = reader.tick_page_through(2, Some(IslandId(7)), Some(5))?;
+        assert_eq!(page.run_id, other_run);
+        assert_eq!(page.ticks.len(), 1);
+        assert_eq!(page.ticks[0].total_energy, 900.0);
+        assert!(!page.truncated);
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn historical_tick_pages_validate_selected_rows_and_release_refused_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-historical-tick-refusals");
+        let path_string = path.to_string_lossy().to_string();
+        let mut storage = Storage::create_unattributed_file(&path_string)?;
+        storage.persist(&sample_batch(1, 10.0))?;
+        storage.persist(&sample_batch(5, 20.0))?;
+        storage.persist(&sample_batch(9, 30.0))?;
+        storage.close()?;
+
+        let connection = Connection::open_existing(&path_string)?;
+        connection.execute("UPDATE tick_summaries SET tick = 'invalid-tick' WHERE tick = 9")?;
+        connection.close()?;
+        let reader = StorageReader::open_finished(&path_string)?;
+        for through_tick in [None, Some(u64::try_from(i64::MAX)?), Some(u64::MAX)] {
+            assert!(
+                reader.tick_page_through(2, None, through_tick).is_err(),
+                "full-range queries must retain the existing typed-row refusal"
+            );
+            assert!(!reader.connection()?.in_transaction());
+        }
+        reader.close()?;
+
+        let connection = Connection::open_existing(&path_string)?;
+        connection.execute("UPDATE tick_summaries SET tick = 9 WHERE tick = 'invalid-tick'")?;
+        connection.execute_with_params(
+            "UPDATE tick_summaries SET total_energy = ?1 WHERE tick = 1",
+            &[f64::INFINITY.into()],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished(&path_string)?;
+        assert_invalid_data_context(
+            reader.tick_page_through(1, None, Some(5)),
+            "tick_summaries.total_energy",
+        );
+        assert!(!reader.connection()?.in_transaction());
+        let empty = reader.tick_page_through(2, None, Some(0))?;
+        assert!(empty.ticks.is_empty());
+        assert!(!empty.truncated);
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn island_lifecycle_totals_separate_births_arrivals_deaths_and_migrations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use scriptbots_core::rng_domains::OrganismId;
+        use scriptbots_runtime::{AppliedMigration, migrator::EmigrantSelectionRule};
+
+        let path = temp_db_path("storage-island-lifecycle");
+        let path_string = path.to_string_lossy().to_string();
+        let mut storage = Storage::create_unattributed_file(&path_string)?;
+        let run = storage.run_id();
+        let mut zero = sample_batch(1, 10.0);
+        zero.births = vec![
+            sample_birth(1, 1, BirthOrigin::Born),
+            sample_birth(0, 2, BirthOrigin::Seeded),
+            sample_birth(1, 3, BirthOrigin::Injected),
+        ];
+        synchronize_lifecycle_counts(&mut zero);
+        let mut seven = sample_batch(1, 100.0);
+        seven.births = vec![
+            sample_birth(1, 1, BirthOrigin::Born),
+            sample_birth(1, 2, BirthOrigin::Born),
+            sample_birth(1, 3, BirthOrigin::Injected),
+        ];
+        synchronize_lifecycle_counts(&mut seven);
+        storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+
+        let mut zero = sample_batch(9, 20.0);
+        zero.births.push(sample_birth(9, 4, BirthOrigin::Injected));
+        synchronize_lifecycle_counts(&mut zero);
+        let mut seven = sample_batch(9, 200.0);
+        seven.births.push(sample_birth(9, 4, BirthOrigin::Injected));
+        seven.births.push(sample_birth(9, 5, BirthOrigin::Injected));
+        seven
+            .deaths
+            .push(sample_death(9, 1, DeathCause::Starvation));
+        synchronize_lifecycle_counts(&mut seven);
+        let moves = [
+            AppliedMigration {
+                from: OrganismId {
+                    island: IslandId(7),
+                    uid: AgentUid(3),
+                },
+                to: OrganismId {
+                    island: IslandId(0),
+                    uid: AgentUid(4),
+                },
+                rule: EmigrantSelectionRule::Random,
+                rank: 0,
+                key_value: 1.0,
+            },
+            AppliedMigration {
+                from: OrganismId {
+                    island: IslandId(0),
+                    uid: AgentUid(2),
+                },
+                to: OrganismId {
+                    island: IslandId(7),
+                    uid: AgentUid(4),
+                },
+                rule: EmigrantSelectionRule::Random,
+                rank: 0,
+                key_value: 1.0,
+            },
+            AppliedMigration {
+                from: OrganismId {
+                    island: IslandId(0),
+                    uid: AgentUid(3),
+                },
+                to: OrganismId {
+                    island: IslandId(7),
+                    uid: AgentUid(5),
+                },
+                rule: EmigrantSelectionRule::Random,
+                rank: 1,
+                key_value: 1.0,
+            },
+        ];
+        storage.persist_barrier_with_migrations(
+            &[(IslandId(0), &zero), (IslandId(7), &seven)],
+            &moves,
+        )?;
+        storage.close()?;
+        let reader = StorageReader::open_finished(&path_string)?;
+        for (island, births, deaths, incoming, outgoing) in [(0, 1, 0, 1, 2), (7, 2, 1, 2, 1)] {
+            let summary = reader.island_ledger_summary(Some(IslandId(island)))?;
+            assert_eq!(
+                summary,
+                IslandLedgerSummary {
+                    run_id: run,
+                    island_id: IslandId(island),
+                    tick_count: 2,
+                    birth_records: births,
+                    death_records: deaths,
+                    immigration_records: incoming,
+                    emigration_records: outgoing,
+                }
+            );
+            let page = reader.recent_tick_page(1, Some(IslandId(island)))?;
+            assert!(page.truncated);
+            assert_eq!(page.ticks.len(), 1);
+            assert_eq!(page.ticks[0].tick, 9);
+        }
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn tick_pages_distinguish_configured_empty_islands_from_unknown_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-empty-island-ticks");
+        let path_string = path.to_string_lossy().to_string();
+        let storage = Storage::create_unattributed_file(&path_string)?;
+        let run = storage.run_id();
+        // Scope discovery needs only the retained island key. Configuration reconstruction
+        // is a separate contract and is deliberately not exercised by this empty-page fixture.
+        storage.connection()?.execute_with_params(
+            "INSERT INTO islands (run_id, island_id, label, config_hash, config_json)
+             VALUES (?1, ?2, 'known empty island', X'0000000000000000', '{}')",
+            &[sqlite_run_id(run), i64::from(u32::MAX).into()],
+        )?;
+        storage.close()?;
+        let reader = StorageReader::open_finished(&path_string)?;
+        let page = reader.recent_tick_page(1, Some(IslandId(u32::MAX)))?;
+        assert_eq!(page.run_id, run);
+        assert_eq!(page.island_id, IslandId(u32::MAX));
+        assert!(page.ticks.is_empty());
+        assert!(!page.truncated);
+        assert_eq!(
+            reader.island_ledger_summary(Some(IslandId(u32::MAX)))?,
+            IslandLedgerSummary {
+                run_id: run,
+                island_id: IslandId(u32::MAX),
+                tick_count: 0,
+                birth_records: 0,
+                death_records: 0,
+                immigration_records: 0,
+                emigration_records: 0,
+            }
+        );
+        assert_invalid_data_context(
+            reader.recent_tick_page(1, Some(IslandId(0))),
+            "recent_ticks.island_scope",
+        );
+        assert_invalid_data_context(
+            reader.island_ledger_summary(Some(IslandId(0))),
+            "island_ledger.island_scope",
+        );
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn tick_pages_refuse_nonfinite_values_in_rows_and_lookahead_without_leaking_transactions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-tick-page-nonfinite");
+        let path_string = path.to_string_lossy().to_string();
+        let mut storage = Storage::create_unattributed_file(&path_string)?;
+        storage.persist(&sample_batch(1, 10.0))?;
+        storage.persist(&sample_batch(2, 20.0))?;
+        storage.close()?;
+        for column in ["total_energy", "average_energy", "average_health"] {
+            let connection = Connection::open_existing(&path_string)?;
+            connection.execute_with_params(
+                &format!("UPDATE tick_summaries SET {column} = ?1 WHERE tick = 1"),
+                &[f64::INFINITY.into()],
+            )?;
+            connection.close()?;
+            let reader = StorageReader::open_finished(&path_string)?;
+            for limit in [1, 2] {
+                let error = reader.recent_tick_page(limit, None).unwrap_err();
+                assert!(matches!(error, StorageError::InvalidData { context, .. }
+                    if context == format!("tick_summaries.{column}")));
+                assert!(!reader.connection()?.in_transaction());
+            }
+            reader.close()?;
+            let connection = Connection::open_existing(&path_string)?;
+            connection.execute(&format!(
+                "UPDATE tick_summaries SET {column} = 1.0 WHERE tick = 1"
+            ))?;
+            connection.close()?;
+        }
+        let reader = StorageReader::open_finished(&path_string)?;
+        assert_eq!(reader.recent_tick_page(2, None)?.ticks.len(), 2);
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn island_catalog_pages_discover_configured_and_observed_evidence_without_pooling_runs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-island-catalog");
+        let path_string = path.to_string_lossy().to_string();
+        let run = RunId::new(801);
+        let other_run = RunId::new(802);
+        let mut storage = Storage::create_new_file_for_run(
+            &path_string,
+            RunManifestRecord::unattributed(run),
+        )?;
+        storage.persist(&sample_batch(3, 10.0))?;
+        storage.persist_for_island(&sample_batch(5, 70.0), IslandId(7))?;
+        storage.close()?;
+        let mut other = Storage::append_run(
+            &path_string,
+            RunManifestRecord::unattributed(other_run),
+        )?;
+        other.persist_for_island(&sample_batch(99, 900.0), IslandId(7))?;
+        other.close()?;
+
+        let connection = Connection::open_existing(&path_string)?;
+        for (island, label) in [(0, "Meadow"), (42, "Configured, no observations")] {
+            connection.execute_with_params(
+                "INSERT INTO islands (run_id, island_id, label, config_hash, config_json)
+                 VALUES (?1, ?2, ?3, X'0000000000000000', 'not parsed by discovery')",
+                &[sqlite_run_id(run), i64::from(island).into(), label.into()],
+            )?;
+        }
+        for tick in [2, 8] {
+            connection.execute_with_params(
+                "INSERT INTO metrics (run_id, island_id, tick, name, value)
+                 VALUES (?1, 20, ?2, 'observed-only', 1.0)",
+                &[sqlite_run_id(run), tick.into()],
+            )?;
+        }
+        let narrative_tick = 9_007_199_254_740_993_u64;
+        connection.execute_with_params(
+            "INSERT INTO run_events (
+                run_id, island_id, tick, kind, severity, magnitude, window_start, window_end,
+                metric, before_value, after_value, score, human_text, schema_version
+             ) VALUES (?1, ?2, ?3, 'population_boom', 0.5, 1.0, ?3, ?3,
+                'population', 1.0, 2.0, 1.0, 'retained narrative only', 1)",
+            &[
+                sqlite_run_id(run),
+                i64::from(u32::MAX).into(),
+                i64::try_from(narrative_tick)?.into(),
+            ],
+        )?;
+        connection.close()?;
+
+        let reader = StorageReader::open_for_run(&path_string, run)?;
+        let first = reader.island_catalog(2, None)?;
+        assert_eq!(first.run_id, run);
+        assert_eq!(first.islands.iter().map(|entry| entry.island_id.0).collect::<Vec<_>>(), [0, 7]);
+        assert_eq!(first.next_after_island_id, Some(IslandId(7)));
+        assert!(first.truncated);
+        assert_eq!(first.islands[0], IslandCatalogEntry {
+            island_id: IslandId(0),
+            label: Some("Meadow".to_owned()),
+            configured: true,
+            tick_count: 1,
+            metric_count: 3,
+            narrative_count: 0,
+            first_tick: Some(3),
+            last_tick: Some(3),
+        });
+        assert_eq!(first.islands[1].label, None);
+        assert!(!first.islands[1].configured);
+        assert_eq!(first.islands[1].first_tick, Some(5));
+        assert_eq!(first.islands[1].last_tick, Some(5));
+
+        let second = reader.island_catalog(2, first.next_after_island_id)?;
+        assert_eq!(second.islands.iter().map(|entry| entry.island_id.0).collect::<Vec<_>>(), [20, 42]);
+        assert!(second.truncated);
+        assert_eq!(second.next_after_island_id, Some(IslandId(42)));
+        assert_eq!(second.islands[0], IslandCatalogEntry {
+            island_id: IslandId(20),
+            label: None,
+            configured: false,
+            tick_count: 0,
+            metric_count: 2,
+            narrative_count: 0,
+            first_tick: Some(2),
+            last_tick: Some(8),
+        });
+        assert_eq!(second.islands[1].label.as_deref(), Some("Configured, no observations"));
+        assert!(second.islands[1].configured);
+        assert_eq!(second.islands[1].tick_count, 0);
+        assert_eq!(second.islands[1].metric_count, 0);
+        assert_eq!(second.islands[1].narrative_count, 0);
+        assert_eq!(second.islands[1].first_tick, None);
+        assert_eq!(second.islands[1].last_tick, None);
+
+        let last = reader.island_catalog(2, second.next_after_island_id)?;
+        assert!(!last.truncated);
+        assert_eq!(last.next_after_island_id, None);
+        assert_eq!(last.islands, vec![IslandCatalogEntry {
+            island_id: IslandId(u32::MAX),
+            label: None,
+            configured: false,
+            tick_count: 0,
+            metric_count: 0,
+            narrative_count: 1,
+            first_tick: Some(narrative_tick),
+            last_tick: Some(narrative_tick),
+        }]);
+        let all = reader.island_catalog(5, None)?;
+        assert_eq!(all.islands.len(), 5);
+        assert!(!all.truncated, "exact page capacity is not omitted evidence");
+        assert_eq!(all.next_after_island_id, None);
+        let capped = reader.island_catalog(4, None)?;
+        assert!(capped.truncated);
+        assert_eq!(capped.next_after_island_id, Some(IslandId(42)));
+        assert_eq!(reader.island_catalog(MAX_ISLAND_CATALOG_PAGE, None)?.islands, all.islands);
+        let empty = reader.island_catalog(1, Some(IslandId(u32::MAX)))?;
+        assert!(empty.islands.is_empty());
+        assert!(!empty.truncated);
+        assert_eq!(empty.next_after_island_id, None);
+
+        // Discovery must not offer an observed island that the scalar readers mislabel unknown.
+        let narrative_only = Some(IslandId(u32::MAX));
+        assert!(reader.recent_tick_page(1, narrative_only)?.ticks.is_empty());
+        assert!(reader.recent_metric_page(1, narrative_only)?.readings.is_empty());
+        assert_eq!(reader.island_ledger_summary(narrative_only)?.tick_count, 0);
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+
+        let other = StorageReader::open_for_run(&path_string, other_run)?;
+        let page = other.island_catalog(2, None)?;
+        assert_eq!(page.run_id, other_run);
+        assert!(!page.truncated);
+        assert_eq!(page.islands, vec![IslandCatalogEntry {
+            island_id: IslandId(7),
+            label: None,
+            configured: false,
+            tick_count: 1,
+            metric_count: 3,
+            narrative_count: 0,
+            first_tick: Some(99),
+            last_tick: Some(99),
+        }]);
+        other.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn island_catalog_bounds_utf8_labels_and_releases_refused_read_transactions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-island-catalog-labels");
+        let path_string = path.to_string_lossy().to_string();
+        let storage = Storage::create_unattributed_file(&path_string)?;
+        let run = storage.run_id();
+        storage.connection()?.execute_with_params(
+            "INSERT INTO islands (run_id, island_id, label, config_hash, config_json)
+             VALUES (?1, 7, 'valid label', X'0000000000000000', '{}')",
+            &[sqlite_run_id(run)],
+        )?;
+        storage.close()?;
+        let reader = StorageReader::open(&path_string)?;
+        for limit in [0, MAX_ISLAND_CATALOG_PAGE + 1, usize::MAX] {
+            assert_invalid_data_context(reader.island_catalog(limit, None), "island_catalog.limit");
+        }
+        assert!(!reader.connection()?.in_transaction());
+        for label in ["é".repeat(256), String::new(), "Natural island 🌱".to_owned()] {
+            let connection = Connection::open_existing(&path_string)?;
+            connection.execute_with_params(
+                "UPDATE islands SET label = ?1 WHERE island_id = 7",
+                &[label.as_str().into()],
+            )?;
+            connection.close()?;
+            let page = reader.island_catalog(1, None)?;
+            assert_eq!(page.islands[0].label.as_deref(), Some(label.as_str()));
+            assert!(!page.truncated);
+            assert!(!reader.connection()?.in_transaction());
+        }
+        for label in [
+            "é".repeat(256) + "x",
+            "x".repeat(4_096),
+            "before\0after".to_owned(),
+            "line\nbreak".to_owned(),
+            "control\u{0085}label".to_owned(),
+        ] {
+            let connection = Connection::open_existing(&path_string)?;
+            connection.execute_with_params(
+                "UPDATE islands SET label = ?1 WHERE island_id = 7",
+                &[label.as_str().into()],
+            )?;
+            connection.close()?;
+            assert_invalid_data_context(reader.island_catalog(1, None), "island_catalog.label");
+            assert!(!reader.connection()?.in_transaction());
+        }
+        let connection = Connection::open_existing(&path_string)?;
+        connection.execute("UPDATE islands SET label = 'Recovered label' WHERE island_id = 7")?;
+        connection.close()?;
+        assert_eq!(
+            reader.island_catalog(1, None)?.islands[0].label.as_deref(),
+            Some("Recovered label")
+        );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn live_island_catalog_rechecks_membership_after_an_exclusive_cursor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-live-island-catalog");
+        let path_string = path.to_string_lossy().to_string();
+        let mut writer = Storage::create_unattributed_file(&path_string)?;
+        writer.persist(&sample_batch(1, 1.0))?;
+        writer.flush()?;
+        let reader = StorageReader::open(&path_string)?;
+        let first = reader.island_catalog(1, None)?;
+        assert_eq!(first.islands[0].island_id, IslandId(0));
+        assert!(!first.truncated);
+        writer.persist_for_island(&sample_batch(2, 7.0), IslandId(7))?;
+        writer.flush()?;
+        let updated = reader.island_catalog(1, None)?;
+        assert!(updated.truncated);
+        assert_eq!(updated.next_after_island_id, Some(IslandId(0)));
+        let next = reader.island_catalog(1, updated.next_after_island_id)?;
+        assert_eq!(next.islands[0].island_id, IslandId(7));
+        assert_eq!(next.islands[0].first_tick, Some(2));
+        assert!(!next.truncated);
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+        writer.close()?;
+        Ok(())
+    }
+
     #[test]
     fn exact_metric_endpoints_are_bounded_complete_and_island_scoped()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -32524,6 +37210,148 @@ mod tests {
                 ..
             })
         ));
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn finished_metric_endpoints_keep_exact_island_and_run_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-selected-metric-endpoints");
+        let path = path.to_str().ok_or("UTF-8 fixture path")?;
+        let first_id = RunId::new(101);
+        let second_id = RunId::new(202);
+        let mut storage = Storage::create_new_file_for_run(
+            path,
+            RunManifestRecord::unattributed(first_id),
+        )?;
+        let zero = sample_batch(1, 10.0);
+        let seven = sample_batch(1, 70.0);
+        storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+        storage.persist_for_island(&sample_batch(9, 90.0), IslandId(7))?;
+        storage.persist_for_island(&sample_batch(10, 100.0), IslandId(u32::MAX))?;
+        storage.close()?;
+        let mut other = Storage::append_run(path, RunManifestRecord::unattributed(second_id))?;
+        other.persist_for_island(&sample_batch(1, 900.0), IslandId(7))?;
+        other.close()?;
+
+        let reader = StorageReader::open_finished_for_run(path, first_id)?;
+        let first = reader.select_finished_run(Some(first_id))?;
+        for (island, terminal, value) in [(0, 1, 10.0), (7, 9, 70.0)] {
+            let endpoint = first.metric_endpoint(1, 3, Some(IslandId(island)))?;
+            assert_eq!(endpoint.run_id, first_id);
+            assert_eq!(endpoint.island_id, IslandId(island));
+            assert_eq!(endpoint.terminal_tick, Some(terminal));
+            assert_eq!(first.max_tick_for_island(Some(IslandId(island)))?, Some(terminal));
+            assert_eq!(endpoint.readings.len(), 3);
+            assert_eq!(endpoint.readings[0].name, "average_energy");
+            assert_eq!(endpoint.readings[0].value, value);
+            assert!(endpoint.readings.iter().all(|row| row.tick == 1));
+            assert!(endpoint.island_config.is_none());
+            assert!(!endpoint.uses_run_configuration);
+        }
+        assert_eq!(first.max_tick()?, Some(10));
+        assert_eq!(
+            first.metric_endpoint(10, 3, Some(IslandId(u32::MAX)))?.island_id,
+            IslandId(u32::MAX)
+        );
+        assert!(first.metric_endpoint(9, 3, Some(IslandId(0)))?.readings.is_empty());
+        assert!(first.metric_endpoint(8, 3, Some(IslandId(7)))?.readings.is_empty());
+        for limit in [0, 2, MAX_STORAGE_QUERY_PAGE + 1, usize::MAX] {
+            assert_invalid_data_context(
+                first.metric_endpoint(1, limit, Some(IslandId(7))),
+                "metric_endpoint.limit",
+            );
+        }
+        assert_invalid_data_context(first.metric_endpoint(1, 3, None), "metric_endpoint.island_scope");
+        assert_invalid_data_context(first.max_tick_for_island(None), "metric_endpoint.island_scope");
+        assert_invalid_data_context(
+            first.metric_endpoint(1, 3, Some(IslandId(99))),
+            "metric_endpoint.island_scope",
+        );
+        assert!(first.metric_endpoint(u64::MAX, 3, Some(IslandId(7))).is_err());
+        let second = reader.select_finished_run(Some(second_id))?;
+        let endpoint = second.metric_endpoint(1, 3, Some(IslandId(7)))?;
+        assert_eq!(endpoint.run_id, second_id);
+        assert_eq!(endpoint.terminal_tick, Some(1));
+        assert_eq!(endpoint.readings[0].value, 900.0);
+        assert_invalid_data_context(
+            second.metric_endpoint(1, 3, Some(IslandId(0))),
+            "metric_endpoint.island_scope",
+        );
+        assert_eq!(reader.run_id(), first_id);
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn finished_metric_endpoint_configuration_is_canonical_and_optional()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = narrative_island_page_fixture()?;
+        let reader = StorageReader::open_finished(&path)?;
+        let view = reader.select_finished_run(Some(reader.run_id()))?;
+        for (island, terminal) in [(0, 5), (7, 7)] {
+            let endpoint = view.metric_endpoint(3, 3, Some(IslandId(island)))?;
+            assert_eq!(endpoint.terminal_tick, Some(terminal));
+            let config = endpoint.island_config.as_ref().ok_or("retained configuration")?;
+            let expected = blake3::hash(&serde_json::to_vec(config)?).to_hex().to_string();
+            assert_eq!(endpoint.island_config_digest.as_deref(), Some(expected.as_str()));
+            assert!(!endpoint.uses_run_configuration);
+        }
+        reader.close()?;
+
+        let path = temp_db_path("storage-scalar-metric-configuration");
+        let path = path.to_str().ok_or("UTF-8 fixture path")?;
+        let mut storage = Storage::create_unattributed_file(path)?;
+        storage.persist(&sample_batch(1, 10.0))?;
+        storage.close()?;
+        let reader = StorageReader::open_finished(path)?;
+        let view = reader.select_finished_run(Some(reader.run_id()))?;
+        for selection in [None, Some(IslandId(0))] {
+            let endpoint = view.metric_endpoint(1, 3, selection)?;
+            assert!(!endpoint.uses_run_configuration, "unattributed metadata has no launch configuration");
+            assert!(endpoint.island_config.is_none());
+            assert!(endpoint.island_config_digest.is_none());
+        }
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn finished_metric_endpoint_refuses_corrupt_construction_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for update in [
+            "UPDATE islands SET config_hash = X'00' WHERE island_id = 7",
+            "UPDATE islands SET config_hash = X'0000000000000000' WHERE island_id = 7",
+            "UPDATE islands SET config_json = '{}' WHERE island_id = 7",
+            "UPDATE islands SET config_json = config_json || ' ' WHERE island_id = 7",
+        ] {
+            let path = narrative_island_page_fixture()?;
+            let connection = Connection::open_existing(&path)?;
+            connection.execute(update)?;
+            connection.close()?;
+            let reader = StorageReader::open_finished(&path)?;
+            let view = reader.select_finished_run(Some(reader.run_id()))?;
+            assert_invalid_data_context(
+                view.metric_endpoint(3, 3, Some(IslandId(7))),
+                "metric_endpoint.island_configuration",
+            );
+            assert_eq!(view.metric_endpoint(3, 3, Some(IslandId(0)))?.readings.len(), 3);
+            reader.close()?;
+        }
+        let path = narrative_island_page_fixture()?;
+        let connection = Connection::open_existing(&path)?;
+        connection.execute_with_params(
+            "UPDATE islands SET config_json = ?1 WHERE island_id = 7",
+            &["x".repeat(1_048_577).into()],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished(&path)?;
+        let view = reader.select_finished_run(Some(reader.run_id()))?;
+        assert_invalid_data_context(
+            view.metric_endpoint(3, 3, Some(IslandId(7))),
+            "metric_endpoint.island_configuration",
+        );
         reader.close()?;
         Ok(())
     }
@@ -33104,6 +37932,70 @@ mod tests {
         Ok(())
     }
 
+    fn assert_commandless_projection_checks(
+        storage: &Storage,
+        session: HostSessionId,
+        journal: &str,
+        parameters: &[SqliteValue; 3],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let connection = storage.connection()?;
+        let commandless = JournalBatchId::new(session, u64::MAX);
+        let commandless_sequence = encode_journal_u64(commandless.sequence());
+        let check_commandless = |reader: &Transaction<'_>, batch_id| {
+            Storage::validate_command_projection_for_connection(
+                reader,
+                storage.run_id(),
+                batch_id,
+                HostJournalState::Durable,
+                None,
+            )
+        };
+        let mut transaction = connection.transaction()?;
+        check_commandless(&transaction, commandless)?;
+        // Leave only the record, then isolate each child projection in turn.
+        for (table, _, _) in COMMAND_TRANSITION_JOURNAL_INDEXES {
+            let moved = transaction.execute_with_params(
+                &format!(
+                    "UPDATE {table} SET journal_sequence = ?4
+                     WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3"
+                ),
+                &[
+                    parameters[0].clone(),
+                    parameters[1].clone(),
+                    parameters[2].clone(),
+                    commandless_sequence.as_str().into(),
+                ],
+            )?;
+            assert!(moved > 0);
+            assert_invalid_data_context(
+                check_commandless(&transaction, commandless),
+                "host_command_records.journal_sequence",
+            );
+            transaction.execute_with_params(
+                &format!(
+                    "DELETE FROM {table}
+                     WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3"
+                ),
+                &[
+                    parameters[0].clone(),
+                    parameters[1].clone(),
+                    commandless_sequence.as_str().into(),
+                ],
+            )?;
+            check_commandless(&transaction, commandless)?;
+        }
+        let record_only = JournalBatchId::new(
+            session,
+            decode_journal_u64("host_command_records.journal_sequence", journal)?,
+        );
+        assert_invalid_data_context(
+            check_commandless(&transaction, record_only),
+            "host_command_records.journal_sequence",
+        );
+        transaction.rollback()?;
+        Ok(())
+    }
+
     fn assert_indexed_journal_lookup_rejects_cross_command_rows(
         storage: &Storage,
         session: HostSessionId,
@@ -33131,6 +38023,7 @@ mod tests {
         let request = CommandAuthorityRequest::Status {
             max_envelope_bytes: MAX_COMMAND_ENVELOPE_BYTES,
         };
+        assert_commandless_projection_checks(storage, session, &journal, &parameters)?;
         let original = storage.resolve_command_authority(session, first.command_id, &request)?;
         assert!(matches!(original, CommandAuthorityLookup::Found(_)));
         for (table, _, columns) in COMMAND_TRANSITION_JOURNAL_INDEXES {
@@ -33259,6 +38152,25 @@ mod tests {
             );
         }
         connection.close()?;
+
+        let historical_bytes = std::fs::read(&path)?;
+        let page = StorageReader::catalog_page(&path_text, 0, 2)?;
+        let listed: Vec<_> = page.iter().map(|entry| entry.run_id).collect();
+        assert_eq!(listed, [runs[1], runs[0]]);
+        assert!(matches!(
+            Storage::recover_existing_run(&path_text, RunId::new(0xdead)),
+            Err(StorageError::InvalidData {
+                context: "runs.run_id",
+                ..
+            })
+        ));
+        assert_eq!(std::fs::read(&path)?, historical_bytes);
+        let unchanged = open_with_flags(&path_text, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(
+            Storage::validate_supported_existing_scriptbots_schema(&unchanged)?,
+            SCRIPTBOTS_SCHEMA_V19_VERSION
+        );
+        unchanged.close_without_checkpoint()?;
 
         for run_id in runs {
             let storage = Storage::recover_existing_run(&path_text, run_id)?;
@@ -34263,7 +39175,7 @@ mod tests {
             assert_eq!(event.identity().island().0, u32::try_from(island)?);
             assert_eq!(event.record(), &batches[island].narrative_events[0]);
         }
-        let hits = reader.search_narrative("population", None, 10)?;
+        let hits = reader.search_narrative("population", None, 10, None)?;
         assert_eq!(
             hits.len(),
             2,
@@ -34276,7 +39188,35 @@ mod tests {
                 .len(),
             2
         );
-        assert_eq!(reader.narrative_around_tick(1, 0)?.len(), 2);
+        assert_eq!(reader.narrative_around_tick(1, 0, None)?.len(), 2);
+        for island in [IslandId(0), IslandId(1)] {
+            let scoped = reader.search_narrative("population", Some((1, 2)), 1, Some(island))?;
+            assert_eq!(
+                scoped.len(),
+                1,
+                "island scope must precede the result limit"
+            );
+            assert_eq!(scoped[0].event().identity().island(), island);
+            assert_eq!(
+                scoped[0].event().record(),
+                &batches[island.0 as usize].narrative_events[0]
+            );
+            let around = reader.narrative_around_tick(1, 0, Some(island))?;
+            assert_eq!(around.len(), 1);
+            assert_eq!(around[0].event().identity(), scoped[0].event().identity());
+            assert_eq!(around[0].event().record(), scoped[0].event().record());
+            assert!(around[0].rank().is_none());
+        }
+        assert!(
+            reader
+                .search_narrative("population", None, 10, Some(IslandId(u32::MAX)))?
+                .is_empty()
+        );
+        assert!(
+            reader
+                .narrative_around_tick(1, 0, Some(IslandId(u32::MAX)))?
+                .is_empty()
+        );
         let interactions = reader.connection()?.query(
             "SELECT i.island_id, i.value, e.position_x FROM interactions i
              JOIN replay_events e ON e.run_id = i.run_id AND e.island_id = i.island_id
@@ -34313,6 +39253,73 @@ mod tests {
                 "{error}"
             );
         }
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn narrative_island_scope_precedes_search_and_window_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("narrative-island-density");
+        let path = path.to_str().ok_or("UTF-8 test path")?;
+        let mut storage = Storage::create_unattributed_file_with_thresholds(path, 1, 1, 1, 1)?;
+        let event = EventRecord {
+            schema_version: EVENT_RECORD_SCHEMA_VERSION,
+            tick: Tick(1),
+            kind: EventKind::PopulationBoom,
+            severity: 0.5,
+            magnitude: 1.0,
+            window: (0, 1),
+            metric: "zz.selected".to_owned(),
+            before: 1.0,
+            after: 2.0,
+            score: 1.0,
+            subject: None,
+            human_text: "population grew on this island".to_owned(),
+        };
+        let mut crowded = sample_narrative_batch(1, 1.0, 1, 8);
+        crowded.narrative_events = (0..=MAX_STORAGE_QUERY_PAGE)
+            .map(|index| EventRecord {
+                metric: format!("crowded.{index:04}"),
+                ..event.clone()
+            })
+            .collect();
+        let mut selected = sample_narrative_batch(1, 1.0, 1, 8);
+        selected.narrative_events.push(event.clone());
+        storage.persist_barrier(&[(IslandId(0), &crowded), (IslandId(7), &selected)])?;
+        storage.flush()?;
+        storage.close()?;
+
+        let reader = StorageReader::open(path)?;
+        let search = reader.search_narrative("population", None, 1, Some(IslandId(7)))?;
+        assert_eq!(
+            search.len(),
+            1,
+            "neighboring matches must not consume the result limit"
+        );
+        assert_eq!(search[0].event().identity().island(), IslandId(7));
+        assert_eq!(search[0].event().record(), &event);
+        let around = reader.narrative_around_tick(1, 0, Some(IslandId(7)))?;
+        assert_eq!(
+            around.len(),
+            1,
+            "neighboring events must not consume the density budget"
+        );
+        assert_eq!(around[0].event().identity(), search[0].event().identity());
+        assert_eq!(around[0].event().record(), &event);
+        for island in [None, Some(IslandId(0))] {
+            assert!(matches!(
+                reader.narrative_around_tick(1, 0, island),
+                Err(StorageError::NarrativeQuery(
+                    NarrativeQueryError::AroundWindowTooDense { max }
+                )) if max == MAX_STORAGE_QUERY_PAGE
+            ));
+        }
+        assert!(
+            reader
+                .narrative_around_tick(1, 0, Some(IslandId(u32::MAX)))?
+                .is_empty()
+        );
         reader.close()?;
         Ok(())
     }
@@ -35010,6 +40017,26 @@ mod tests {
             ]
         );
 
+        connection.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn cached_schema_expectation_still_detects_a_changed_database()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let connection = Connection::open(":memory:")?;
+        install_scriptbots_schema(&connection)?;
+        Storage::validate_existing_scriptbots_schema(&connection)?;
+        assert!(std::ptr::eq(
+            current_schema_objects()?,
+            current_schema_objects()?
+        ));
+        connection.execute("CREATE TABLE unexpected_schema_object (v INTEGER)")?;
+        let error = Storage::validate_existing_scriptbots_schema(&connection).unwrap_err();
+        assert!(
+            error.to_string().contains("schema fingerprint mismatch"),
+            "{error}"
+        );
         connection.close()?;
         Ok(())
     }
@@ -37736,6 +42763,17 @@ mod tests {
             assert!(!interrupted.enqueue_staged(admission.batch_id, prepared.storage)?);
             ids.push(admission.batch_id);
         }
+        // A crash between application and finalization leaves an applied head
+        // and an unapplied tail in the same outbox.
+        assert!(interrupted.flush_one()?);
+        assert_eq!(
+            interrupted.persistence_watermarks()?,
+            PersistenceWatermarks {
+                admitted: ids.last().copied(),
+                applied: ids.first().copied(),
+                durable: None,
+            }
+        );
         interrupted.abandon_after_error();
 
         let mut recovered = StoragePipeline::recover_existing(&path_string)?;
@@ -38467,6 +43505,7 @@ mod tests {
             },
         )?;
 
+        let mut emitted_replay = BTreeMap::<IslandId, Vec<ReplayEvent>>::new();
         let mut complete_barriers = 0_u32;
         let mut refusal: Option<StorageError> = None;
         for _ in 0..BARRIERS {
@@ -38477,6 +43516,10 @@ mod tests {
                 captured.borrow_mut().drain(..).collect();
             let mut by_tick: BTreeMap<u64, Vec<(IslandId, PersistenceBatch)>> = BTreeMap::new();
             for (island, batch) in drained {
+                emitted_replay
+                    .entry(island)
+                    .or_default()
+                    .extend(batch.replay_events.iter().cloned());
                 by_tick
                     .entry(batch.summary.tick.0)
                     .or_default()
@@ -38563,8 +43606,168 @@ mod tests {
             "every island must record its own narrative input stream"
         );
 
+        let writer_replay = storage.load_replay_events()?;
         storage.close()?;
+        assert_island_replay_export(&path, &writer_replay, &emitted_replay)?;
         Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real archipelago journey compares writer, cold reader, bounded pages and hash-valid portable-bundle corruption against emitted per-island science"
+    )]
+    fn assert_island_replay_export(
+        path: &Path,
+        expected: &[PersistedReplayEvent],
+        emitted: &BTreeMap<IslandId, Vec<ReplayEvent>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let key = |row: &PersistedReplayEvent| (row.tick, row.island_id, row.seq);
+        assert!(!expected.is_empty());
+        assert!(
+            expected
+                .windows(2)
+                .all(|pair| key(&pair[0]) < key(&pair[1]))
+        );
+        assert_eq!(
+            expected
+                .iter()
+                .map(|row| row.island_id)
+                .collect::<BTreeSet<_>>(),
+            emitted.keys().copied().collect::<BTreeSet<_>>()
+        );
+        // Each island owns its own sequence namespace. The fixture must actually
+        // contain collisions that dropping island_id would make indistinguishable.
+        assert!(
+            expected
+                .iter()
+                .map(|row| (row.tick, row.seq))
+                .collect::<BTreeSet<_>>()
+                .len()
+                < expected.len()
+        );
+        for (island, emitted_events) in emitted {
+            let mut actual = expected
+                .iter()
+                .filter(|row| row.island_id == *island)
+                .map(|row| serde_json::to_string(&row.event))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut original = emitted_events
+                .iter()
+                .map(serde_json::to_string)
+                .collect::<Result<Vec<_>, _>>()?;
+            actual.sort();
+            original.sort();
+            assert_eq!(actual, original, "replay payloads crossed island {island}");
+        }
+
+        let reader = StorageReader::open_finished(&path.to_string_lossy())?;
+        assert_eq!(reader.load_replay_events()?, expected);
+        for limit in [
+            0,
+            1,
+            emitted.len() - 1,
+            emitted.len(),
+            expected.len() - 1,
+            expected.len(),
+        ] {
+            assert_eq!(
+                reader.recent_replay_events(limit)?,
+                expected[expected.len().saturating_sub(limit)..],
+                "newest page lost the total island order at limit {limit}"
+            );
+        }
+        reader.close()?;
+
+        let bundle_dir = path.with_extension("bundle");
+        let bundle = create_run_bundle(path, &bundle_dir)?;
+        let event_index = bundle
+            .artifacts
+            .iter()
+            .position(|artifact| artifact.relative_path == "events.json")
+            .expect("the bundle contains the complete replay artifact");
+        assert_eq!(
+            bundle.artifacts[event_index].artifact_type,
+            RUN_BUNDLE_REPLAY_EVENTS_FORMAT
+        );
+        assert_eq!(bundle.digests.event_count, u64::try_from(expected.len())?);
+        let event_path = bundle_dir.join("events.json");
+        let manifest_path = bundle_dir.join("bundle_manifest.json");
+        let original_bytes = fs::read(&event_path)?;
+        assert_eq!(
+            serde_json::from_slice::<Vec<PersistedReplayEvent>>(&original_bytes)?,
+            expected
+        );
+        assert_eq!(
+            verify_run_bundle(&bundle_dir)?.total_artifacts_verified,
+            bundle.artifacts.len()
+        );
+
+        // Recompute the byte identity after forging a real island's event into
+        // another island. Only semantic DB readback can refuse this artifact.
+        let mut forged: Vec<PersistedReplayEvent> = serde_json::from_slice(&original_bytes)?;
+        forged
+            .iter_mut()
+            .find(|row| row.island_id != IslandId(0))
+            .expect("the real fixture contains foreign-island evidence")
+            .island_id = IslandId(0);
+        let forged_bytes = serde_json::to_vec_pretty(&forged)?;
+        let mut forged_bundle = bundle.clone();
+        forged_bundle.artifacts[event_index].bytes_len = u64::try_from(forged_bytes.len())?;
+        forged_bundle.artifacts[event_index].blake3_hex =
+            blake3::hash(&forged_bytes).to_hex().to_string();
+        fs::write(&event_path, &forged_bytes)?;
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&forged_bundle)?)?;
+        assert!(matches!(
+            verify_run_bundle(&bundle_dir),
+            Err(BundleError::DatabaseProjectionMismatch("events.json"))
+        ));
+
+        fs::write(&event_path, &original_bytes)?;
+        let mut legacy_bundle = bundle.clone();
+        legacy_bundle.artifacts[event_index].artifact_type = "events".to_owned();
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&legacy_bundle)?)?;
+        assert!(matches!(
+            verify_run_bundle(&bundle_dir),
+            Err(BundleError::MissingArtifact(path)) if path == Path::new("events.json")
+        ));
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&bundle)?)?;
+        verify_run_bundle(&bundle_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replay_event_wire_requires_an_explicit_valid_island() {
+        for island_id in [IslandId(0), IslandId(7), IslandId(u32::MAX)] {
+            let event = PersistedReplayEvent {
+                tick: 1,
+                island_id,
+                seq: NARRATIVE_INPUT_REPLAY_SEQ,
+                event: sample_narrative_event(sample_narrative_record(1, 1.0, 0, 0, 8)),
+            };
+            let value = serde_json::to_value(&event).unwrap();
+            assert_eq!(value["island_id"], serde_json::json!(island_id.0));
+            assert_eq!(
+                serde_json::from_value::<PersistedReplayEvent>(value.clone()).unwrap(),
+                event
+            );
+            let mut missing = value.clone();
+            assert!(
+                missing
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("island_id")
+                    .is_some()
+            );
+            assert!(serde_json::from_value::<PersistedReplayEvent>(missing).is_err());
+            for invalid in [
+                serde_json::json!(-1),
+                serde_json::json!(u64::from(u32::MAX) + 1),
+            ] {
+                let mut malformed = value.clone();
+                malformed["island_id"] = invalid;
+                assert!(serde_json::from_value::<PersistedReplayEvent>(malformed).is_err());
+            }
+        }
     }
 
     /// bd-5tyo: DSR long lane: 4 heterogeneous islands reach tick 2,000 persisting into exactly
@@ -38737,6 +43940,172 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn finished_migration_pages_preserve_barrier_order_scope_and_cursor_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, first_run, other_run) = ancestry_island_ledger_fixture()?;
+        let expected_keys = [(0_u64, 0_u64), (0, 1), (5, 0), (5, 1), (5, 2), (9, 0)];
+        let connection = Connection::open_existing(&path)?;
+        for (tick, seq) in expected_keys.into_iter().rev() {
+            connection.execute_with_params(
+                "INSERT INTO migrations (run_id, tick, seq, island_id_from, island_id_to,
+                    agent_uid, agent_uid_to, rule, key_value, rank)
+                 VALUES (?1, ?2, ?3, 0, 7, ?4, ?5, 'Random', ?6, ?3)",
+                &[
+                    sqlite_run_id(first_run),
+                    encode_u64("test.tick", tick)?.into(),
+                    encode_u64("test.seq", seq)?.into(),
+                    encode_u64("test.uid", tick * 10 + seq + 1)?.into(),
+                    encode_u64("test.uid_to", tick * 10 + seq + 101)?.into(),
+                    (seq as f64 + 0.25).into(),
+                ],
+            )?;
+        }
+        connection.execute_with_params(
+            "INSERT INTO migrations (run_id, tick, seq, island_id_from, island_id_to,
+                agent_uid, agent_uid_to, rule, key_value, rank)
+             VALUES (?1, 0, 0, 7, 0, 88, 99, 'Fittest', 2.5, 3)",
+            &[sqlite_run_id(other_run)],
+        )?;
+        connection.close()?;
+        let before = fs::read(&path)?;
+        let live = StorageReader::open_for_run(&path, first_run)?;
+        assert_invalid_data_context(
+            live.migration_page(1, None),
+            "host_journal_conformance.finished_reader",
+        );
+        live.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, first_run)?;
+        for limit in [1, 2, 4, MAX_STORAGE_QUERY_PAGE] {
+            let mut cursor = None;
+            let mut records = Vec::new();
+            loop {
+                let page = reader.migration_page(limit, cursor)?;
+                assert!(page.len() <= limit);
+                let Some(last) = page.last() else { break };
+                cursor = Some((last.tick, last.seq));
+                records.extend(page);
+            }
+            assert_eq!(
+                records
+                    .iter()
+                    .map(|row| (row.tick, row.seq))
+                    .collect::<Vec<_>>(),
+                expected_keys
+            );
+            for row in &records {
+                assert_eq!((row.island_id_from, row.island_id_to), (0, 7));
+                assert_eq!(row.agent_uid, row.tick * 10 + row.seq + 1);
+                assert_eq!(row.agent_uid_to, row.tick * 10 + row.seq + 101);
+                assert_eq!(row.rule, "Random");
+                assert_eq!(row.key_value, row.seq as f64 + 0.25);
+                assert_eq!(row.rank, usize::try_from(row.seq)?);
+            }
+            assert_eq!(records, reader.migrations()?);
+        }
+        let middle = reader.migration_page(1, Some((5, 0)))?;
+        assert_eq!((middle[0].tick, middle[0].seq), (5, 1));
+        assert!(reader.migration_page(2, Some((9, 0)))?.is_empty());
+        for limit in [0, MAX_STORAGE_QUERY_PAGE + 1, usize::MAX] {
+            assert_invalid_data_context(reader.migration_page(limit, None), "migration_page.limit");
+        }
+        assert_invalid_data_context(
+            reader.migration_page(1, Some((u64::MAX, 0))),
+            "migration_page.after_tick",
+        );
+        assert_invalid_data_context(
+            reader.migration_page(1, Some((0, u64::MAX))),
+            "migration_page.after_seq",
+        );
+        reader.connection()?.execute("BEGIN DEFERRED")?;
+        assert_eq!(reader.migration_page(1, None)?.len(), 1);
+        assert!(reader.connection()?.in_transaction());
+        reader.connection()?.execute("ROLLBACK")?;
+        reader.close()?;
+        let other = StorageReader::open_finished_for_run(&path, other_run)?;
+        let row = other
+            .migration_page(2, None)?
+            .pop()
+            .expect("other run movement");
+        assert_eq!((row.tick, row.seq), (0, 0));
+        assert_eq!((row.island_id_from, row.island_id_to), (7, 0));
+        assert_eq!((row.agent_uid, row.agent_uid_to), (88, 99));
+        assert_eq!(row.rule, "Fittest");
+        other.close()?;
+        assert_eq!(
+            fs::read(&path)?,
+            before,
+            "paged reads must preserve the source"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migration_pages_bound_rule_bytes_and_refuse_malformed_selected_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, first_run, other_run) = ancestry_island_ledger_fixture()?;
+        let connection = Connection::open_existing(&path)?;
+        for run in [first_run, other_run] {
+            connection.execute_with_params(
+                "INSERT INTO migrations (run_id, tick, seq, island_id_from, island_id_to,
+                    agent_uid, agent_uid_to, rule, key_value, rank)
+                 VALUES (?1, 1, 0, 0, 7, 1, 4, 'Random', 0.25, 0)",
+                &[sqlite_run_id(run)],
+            )?;
+        }
+        connection.execute_with_params(
+            "UPDATE migrations SET rule = ?2 WHERE run_id = ?1",
+            &[
+                sqlite_run_id(other_run),
+                "r".repeat(MAX_MIGRATION_RULE_BYTES).into(),
+            ],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, other_run)?;
+        assert_eq!(
+            reader.migration_page(1, None)?[0].rule.len(),
+            MAX_MIGRATION_RULE_BYTES
+        );
+        reader.close()?;
+
+        let malformed: [(&str, SqliteValue, &str); 4] = [
+            (
+                "rule",
+                "é".repeat(MAX_MIGRATION_RULE_BYTES).into(),
+                "migrations.rule",
+            ),
+            ("tick", 1.5_f64.into(), "migrations.tick"),
+            ("rank", 0.5_f64.into(), "migrations.rank"),
+            ("key_value", "not-a-number".into(), "migrations.key_value"),
+        ];
+        for (column, value, context) in malformed {
+            let connection = Connection::open_existing(&path)?;
+            connection.execute_with_params(
+                "UPDATE migrations SET tick = 1, rule = 'Random', key_value = 0.25, rank = 0
+                 WHERE run_id = ?1",
+                &[sqlite_run_id(other_run)],
+            )?;
+            connection.execute_with_params(
+                &format!("UPDATE migrations SET {column} = ?2 WHERE run_id = ?1"),
+                &[sqlite_run_id(other_run), value],
+            )?;
+            connection.close()?;
+            let before = fs::read(&path)?;
+            let reader = StorageReader::open_finished_for_run(&path, first_run)?;
+            assert_eq!(reader.migration_page(1, None)?[0].agent_uid_to, 4);
+            reader.close()?;
+            let reader = StorageReader::open_finished_for_run(&path, other_run)?;
+            assert_invalid_data_context(reader.migration_page(1, None), context);
+            reader.close()?;
+            assert_eq!(
+                fs::read(&path)?,
+                before,
+                "refusal must preserve malformed evidence"
+            );
+        }
+        Ok(())
+    }
+
     /// bd-16g.5.5.1: archipelago islands and migrations are written to the database and
     /// reconstructed from the database alone.
     ///
@@ -38857,7 +44226,7 @@ mod tests {
         // ===================================================================
         // RECONSTRUCTION FROM DB ALONE
         // ===================================================================
-        let reader = StorageReader::open(&path_string)?;
+        let reader = StorageReader::open_finished(&path_string)?;
 
         // 1. Reconstruct islands
         let islands = reader.archipelago_islands()?;
@@ -38875,6 +44244,21 @@ mod tests {
             !migrations.is_empty(),
             "migrations table must not be empty after running with migration config"
         );
+        for limit in [1, 3, migrations.len()] {
+            let mut paged = Vec::new();
+            let mut after = None;
+            loop {
+                let page = reader.migration_page(limit, after)?;
+                assert!(page.len() <= limit);
+                let Some(last) = page.last() else { break };
+                after = Some((last.tick, last.seq));
+                paged.extend(page);
+            }
+            assert_eq!(
+                paged, migrations,
+                "real applied moves must survive page boundaries"
+            );
+        }
         for m in &migrations {
             // bd-16g.5.5.1 acceptance: island_id_from <> island_id_to
             assert_ne!(
@@ -39501,6 +44885,394 @@ mod tests {
         Ok(())
     }
 
+    fn ancestry_island_ledger_fixture()
+    -> Result<(String, RunId, RunId), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-selected-ancestry-ledger")
+            .to_string_lossy()
+            .into_owned();
+        let first_run = RunId::new(501);
+        let other_run = RunId::new(502);
+        let mut storage = Storage::create_new_file_for_run(
+            &path,
+            RunManifestRecord::unattributed(first_run),
+        )?;
+        let mut zero = sample_batch(2, 10.0);
+        zero.births = vec![
+            sample_birth(0, 1, BirthOrigin::Seeded),
+            BirthRecord {
+                parent_a: Some(AgentUid(1)),
+                generation: Generation(1),
+                ..sample_birth(2, 2, BirthOrigin::Born)
+            },
+        ];
+        synchronize_lifecycle_counts(&mut zero);
+        let mut seven = sample_batch(2, 70.0);
+        seven.births = vec![
+            sample_birth(0, 1, BirthOrigin::Seeded),
+            sample_birth(0, 2, BirthOrigin::Seeded),
+            BirthRecord {
+                parent_a: Some(AgentUid(1)),
+                parent_b: Some(AgentUid(2)),
+                generation: Generation(1),
+                ..sample_birth(2, 3, BirthOrigin::Born)
+            },
+        ];
+        synchronize_lifecycle_counts(&mut seven);
+        storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+        let mut zero = sample_batch(5, 15.0);
+        zero.deaths = vec![sample_death(5, 1, DeathCause::Aging)];
+        synchronize_lifecycle_counts(&mut zero);
+        storage.persist_for_island(&zero, IslandId(0))?;
+        let mut seven = sample_batch(90, 79.0);
+        seven.deaths = vec![sample_death(3, 2, DeathCause::Starvation)];
+        synchronize_lifecycle_counts(&mut seven);
+        storage.persist_for_island(&seven, IslandId(7))?;
+        storage.close()?;
+
+        let mut storage = Storage::append_run(
+            &path,
+            RunManifestRecord::unattributed(other_run),
+        )?;
+        let mut other = sample_batch(1_000, 500.0);
+        other.births = vec![sample_birth(1_000, 1, BirthOrigin::Injected)];
+        synchronize_lifecycle_counts(&mut other);
+        storage.persist(&other)?;
+        storage.close()?;
+        Ok((path, first_run, other_run))
+    }
+
+    #[test]
+    fn ancestry_ledger_preserves_population_identity_and_its_observation_horizon()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, first_run, other_run) = ancestry_island_ledger_fixture()?;
+        let mut reader = StorageReader::open_finished_for_run(&path, first_run)?;
+        let zero = reader.load_ancestry_ledger(Some(IslandId(0)))?;
+        let seven = reader.load_ancestry_ledger(Some(IslandId(7)))?;
+        assert_eq!(zero.run_id, first_run);
+        assert_eq!(zero.island_id, IslandId(0));
+        assert_eq!(zero.latest_tick, 5);
+        assert_eq!(zero.births.len(), 2);
+        assert_eq!(zero.births[1].parent_a, Some(AgentUid(1)));
+        assert_eq!(zero.births[1].parent_b, None);
+        assert_eq!(zero.deaths.len(), 1);
+        assert_eq!(zero.deaths[0].agent_uid, AgentUid(1));
+        assert_eq!(zero.deaths[0].cause, DeathCause::Aging);
+        assert_eq!(rebuild_ancestry(&zero.births, &zero.deaths)?.living(), 1);
+        assert_eq!(seven.run_id, first_run);
+        assert_eq!(seven.island_id, IslandId(7));
+        assert_eq!(seven.latest_tick, 90);
+        assert_eq!(seven.births.len(), 3);
+        assert_eq!(seven.births[2].parent_a, Some(AgentUid(1)));
+        assert_eq!(seven.births[2].parent_b, Some(AgentUid(2)));
+        assert_eq!(seven.deaths.len(), 1);
+        assert_eq!(seven.deaths[0].agent_uid, AgentUid(2));
+        assert_eq!(seven.deaths[0].cause, DeathCause::Starvation);
+        assert_eq!(rebuild_ancestry(&seven.births, &seven.deaths)?.living(), 2);
+        assert_eq!(zero.births[0].agent_uid, seven.births[0].agent_uid);
+        assert_eq!(reader.load_ancestry_ledger(Some(IslandId(0)))?, zero);
+
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(None),
+            "ancestry_ledger.island_scope",
+        );
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(99))),
+            "ancestry_ledger.island_scope",
+        );
+        assert_invalid_data_context(reader.load_ancestry_births(), "births.island_scope");
+        assert!(!reader.connection()?.in_transaction());
+        assert_invalid_data_context(reader.load_ancestry_deaths(), "deaths.island_scope");
+        assert!(!reader.connection()?.in_transaction());
+        reader.connection()?.execute("BEGIN DEFERRED")?;
+        assert_invalid_data_context(reader.load_ancestry_births(), "births.island_scope");
+        assert!(reader.connection()?.in_transaction());
+        reader.connection()?.execute("ROLLBACK")?;
+        assert_invalid_data_context(
+            reader.load_agent_observations(0, 100),
+            "agents.island_scope",
+        );
+
+        reader.switch_finished_run(other_run)?;
+        let other = reader.load_ancestry_ledger(None)?;
+        assert_eq!(other.run_id, other_run);
+        assert_eq!(other.island_id, IslandId(0));
+        assert_eq!(other.latest_tick, 1_000);
+        assert_eq!(other.births.len(), 1);
+        assert_eq!(other.births[0].tick, Tick(1_000));
+        assert_eq!(other.births[0].origin, BirthOrigin::Injected);
+        assert!(other.deaths.is_empty());
+        reader.connection()?.execute("BEGIN DEFERRED")?;
+        assert_eq!(reader.load_ancestry_births()?, other.births);
+        assert_eq!(reader.load_ancestry_deaths()?, other.deaths);
+        assert!(reader.connection()?.in_transaction());
+        reader.connection()?.execute("ROLLBACK")?;
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(7))),
+            "ancestry_ledger.island_scope",
+        );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn ancestry_ledger_requires_finished_authority_and_refuses_selected_migrations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, first_run, other_run) = ancestry_island_ledger_fixture()?;
+        let reader = StorageReader::open_for_run(&path, first_run)?;
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(0))),
+            "host_journal_conformance.finished_reader",
+        );
+        reader.close()?;
+
+        // Retained movements elsewhere must not poison this population, but a departure
+        // or an arrival involving it invalidates a birth/death-only survival claim.
+        let connection = Connection::open_existing(&path)?;
+        for (run, from, to, tick) in [
+            (first_run, 7_i64, 9_i64, 91_i64),
+            (other_run, 0, 7, 1_001),
+        ] {
+            connection.execute_with_params(
+                "INSERT INTO migrations (run_id, tick, seq, island_id_from, island_id_to,
+                    agent_uid, rule, key_value, rank, agent_uid_to)
+                 VALUES (?1, ?2, 0, ?3, ?4, 1, 'random', 1.0, 0, 4)",
+                &[sqlite_run_id(run), tick.into(), from.into(), to.into()],
+            )?;
+        }
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, first_run)?;
+        assert_eq!(reader.load_ancestry_ledger(Some(IslandId(0)))?.latest_tick, 5);
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(7))),
+            "ancestry_ledger.migrations",
+        );
+        reader.close()?;
+
+        let connection = Connection::open_existing(&path)?;
+        connection.execute_with_params(
+            "INSERT INTO migrations (run_id, tick, seq, island_id_from, island_id_to,
+                agent_uid, rule, key_value, rank, agent_uid_to)
+             VALUES (?1, 92, 0, 9, 0, 4, 'random', 1.0, 0, 3)",
+            &[sqlite_run_id(first_run)],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, first_run)?;
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(0))),
+            "ancestry_ledger.migrations",
+        );
+        reader.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, other_run)?;
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(None),
+            "ancestry_ledger.migrations",
+        );
+        assert_invalid_data_context(reader.load_ancestry_births(), "ancestry_ledger.migrations");
+        assert_invalid_data_context(reader.load_ancestry_deaths(), "ancestry_ledger.migrations");
+        assert!(!reader.connection()?.in_transaction());
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn ancestry_ledger_refuses_applied_journal_migrations_without_a_projection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use scriptbots_runtime::{ApplicationState, ControlRevision};
+
+        for (case, should_refuse) in [
+            ("departure", true),
+            ("arrival", true),
+            ("failed-departure", false),
+            ("failed-arrival", false),
+            ("rejected", false),
+        ] {
+            let path = temp_db_path(&format!("ancestry-journal-{case}"))
+                .to_string_lossy()
+                .into_owned();
+            let (mut pipeline, mut core, mut frontend) =
+                fault_test_host(&path, HostSessionId::new(0xa11));
+            let mut next_nanos = 0;
+            let step =
+                submit_fault_command(&mut frontend, &mut core, HostCommand::Step, &mut next_nanos);
+            let status = drive_journal_command_to_terminal(
+                &mut frontend,
+                &mut core,
+                step.command_id(),
+                &mut next_nanos,
+            );
+            assert_eq!(status.journal(), &JournalState::Durable);
+            assert!(matches!(status.application(), ApplicationState::Applied(_)));
+            let id = core
+                .world()
+                .agents()
+                .iter_handles()
+                .next()
+                .expect("founder survived");
+            let founder = core.world().agent_uid(id).expect("founder has an identity");
+            let command = match case {
+                "arrival" => {
+                    let mut origin = journal_fault_world_with_interval(0);
+                    let id = origin
+                        .agents()
+                        .iter_handles()
+                        .next()
+                        .expect("origin founder");
+                    let uid = origin.agent_uid(id).expect("origin identity");
+                    core.stage_immigrant(origin.emigrate(uid)?)
+                        .expect("destination immigrant slot is empty");
+                    HostCommand::Immigrate {
+                        origin_island: IslandId(7),
+                        origin_uid: uid,
+                    }
+                }
+                "failed-arrival" => HostCommand::Immigrate {
+                    origin_island: IslandId(7),
+                    origin_uid: AgentUid(99),
+                },
+                "failed-departure" => HostCommand::Emigrate {
+                    agent_uid: AgentUid(u64::MAX),
+                },
+                _ => HostCommand::Emigrate { agent_uid: founder },
+            };
+            let submitted = if case == "rejected" {
+                let mut envelope = CommandEnvelope::new(
+                    CommandId::from_client_sequence(0xa11c, 1),
+                    command,
+                );
+                envelope.expected_control_revision = Some(ControlRevision::new(u64::MAX));
+                let submitted = frontend.submit_envelope(envelope);
+                resolve_authority_submission(&mut frontend, &mut core, submitted, &mut next_nanos)
+            } else {
+                submit_fault_command(&mut frontend, &mut core, command, &mut next_nanos)
+            };
+            let status = drive_journal_command_to_terminal(
+                &mut frontend,
+                &mut core,
+                submitted.command_id(),
+                &mut next_nanos,
+            );
+            assert_eq!(status.journal(), &JournalState::Durable);
+            match case {
+                "failed-departure" | "failed-arrival" => {
+                    assert!(matches!(status.application(), ApplicationState::Failed(_)));
+                }
+                "rejected" => {
+                    assert!(matches!(status.application(), ApplicationState::Rejected(_)));
+                }
+                _ => assert!(matches!(status.application(), ApplicationState::Applied(_))),
+            }
+            assert_eq!(
+                core.world().agent_count(),
+                match case {
+                    "departure" => 0,
+                    "arrival" => 2,
+                    _ => 1,
+                }
+            );
+            drop(frontend);
+            drop(core);
+            pipeline.shutdown()?;
+
+            let reader = StorageReader::open_finished(&path)?;
+            let movements: i64 = reader
+                .connection()?
+                .query_row("SELECT COUNT(*) FROM migrations")?
+                .get_typed(0)?;
+            assert_eq!(movements, 0, "the host journal is the only movement evidence");
+            if should_refuse {
+                assert_invalid_data_context(
+                    reader.load_ancestry_ledger(None),
+                    "ancestry_ledger.migrations",
+                );
+                assert_invalid_data_context(
+                    reader.load_ancestry_ledger(Some(IslandId(0))),
+                    "ancestry_ledger.migrations",
+                );
+                assert_invalid_data_context(
+                    reader.load_ancestry_births(),
+                    "ancestry_ledger.migrations",
+                );
+                assert_invalid_data_context(
+                    reader.load_ancestry_deaths(),
+                    "ancestry_ledger.migrations",
+                );
+            } else {
+                let ledger = reader.load_ancestry_ledger(None)?;
+                assert_eq!(ledger.latest_tick, 1);
+                assert_eq!(ledger.births.len(), 1);
+                assert!(ledger.deaths.is_empty());
+                assert_eq!(reader.load_ancestry_births()?, ledger.births);
+                assert_eq!(reader.load_ancestry_deaths()?, ledger.deaths);
+            }
+            assert!(!reader.connection()?.in_transaction());
+            reader.close()?;
+
+            // Another run sharing the same database must not inherit journal refusals.
+            let other_run = RunId::new(0xa12);
+            let mut storage =
+                Storage::append_run(&path, RunManifestRecord::unattributed(other_run))?;
+            let mut other = sample_batch(2, 1.0);
+            other.births = vec![sample_birth(2, 1, BirthOrigin::Injected)];
+            synchronize_lifecycle_counts(&mut other);
+            storage.persist(&other)?;
+            storage.close()?;
+            let reader = StorageReader::open_finished_for_run(&path, other_run)?;
+            assert_eq!(reader.load_ancestry_ledger(None)?.births.len(), 1);
+            reader.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ancestry_ledger_reads_lifecycle_only_islands_and_preserves_typed_refusals()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, first_run, _) = ancestry_island_ledger_fixture()?;
+        let connection = Connection::open_existing(&path)?;
+        // Simulate a retained legacy lifecycle partition without summary/metric rows.
+        connection.execute_with_params(
+            "UPDATE births SET island_id = 8 WHERE run_id = ?1 AND island_id = 7",
+            &[sqlite_run_id(first_run)],
+        )?;
+        connection.execute_with_params(
+            "UPDATE deaths SET island_id = 8 WHERE run_id = ?1 AND island_id = 7",
+            &[sqlite_run_id(first_run)],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, first_run)?;
+        let ledger = reader.load_ancestry_ledger(Some(IslandId(8)))?;
+        assert_eq!(ledger.births.len(), 3);
+        assert_eq!(ledger.deaths.len(), 1);
+        assert_eq!(ledger.latest_tick, 3, "a neighboring summary is not the lifecycle horizon");
+        let empty = reader.load_ancestry_ledger(Some(IslandId(7)))?;
+        assert!(empty.births.is_empty());
+        assert!(empty.deaths.is_empty());
+        assert_eq!(empty.latest_tick, 90);
+        reader.close()?;
+
+        let connection = Connection::open_existing(&path)?;
+        connection.execute_with_params(
+            "UPDATE births SET generation = 4294967296 WHERE run_id = ?1 AND island_id = 8 AND agent_uid = 3",
+            &[sqlite_run_id(first_run)],
+        )?;
+        connection.execute_with_params(
+            "UPDATE deaths SET cause = 'not-a-cause' WHERE run_id = ?1 AND island_id = 0",
+            &[sqlite_run_id(first_run)],
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(&path, first_run)?;
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(8))),
+            "births.generation",
+        );
+        assert_invalid_data_context(
+            reader.load_ancestry_ledger(Some(IslandId(0))),
+            "deaths.cause",
+        );
+        assert_eq!(reader.load_ancestry_ledger(Some(IslandId(7)))?, empty);
+        reader.close()?;
+        Ok(())
+    }
+
     /// Admission, not the schema, is what still blocks a real barrier (bd-16g.5.5).
     ///
     /// V15 partitioned the seven science tables, and `persist_for_island` now carries the
@@ -39949,6 +45721,7 @@ mod tests {
         let mut storage = Storage::unattributed_memory_with_thresholds(64, 4096, 1024, 1024)?;
         storage.persist(&sample_narrative_span_batch(1, 2, 7, 8))?;
         let after_first = storage.persistence_watermarks()?;
+        assert!(!storage.connection()?.in_transaction());
 
         assert!(matches!(
             storage.persist(&sample_batch(3, 1.0)),
@@ -40028,6 +45801,7 @@ mod tests {
             ))
         ));
         assert_eq!(storage.persistence_watermarks()?, after_first);
+        assert!(!storage.connection()?.in_transaction());
         storage.persist(&sample_narrative_batch(3, 1.0, 7, 8))?;
         storage.close()?;
 
@@ -40055,6 +45829,549 @@ mod tests {
             ))
         ));
         missing_tail.abandon_after_error();
+        Ok(())
+    }
+
+    #[test]
+    fn finished_run_event_pages_accept_empty_streams_and_enforce_limits_and_leases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-run-event-page-empty");
+        let path = path.to_str().ok_or("UTF-8 test path")?;
+        Storage::create_unattributed_file_with_thresholds(path, 64, 4096, 1024, 1024)?.close()?;
+        let live = StorageReader::open(path)?;
+        assert!(matches!(
+            live.run_event_page_v1(None, 1),
+            Err(StorageError::RunEventStream(
+                RunEventStreamError::FinishedReaderRequired
+            ))
+        ));
+        live.close()?;
+        let reader = StorageReader::open_finished(path)?;
+        let page = reader.run_event_page_v1(None, 1)?;
+        assert!(page.events.is_empty());
+        assert!(page.next_after.is_none());
+        let manifest = reader.run_manifest()?;
+        assert_eq!(page.binding.run_id, reader.run_id());
+        assert_eq!(page.binding.config_digest, manifest.config_digest);
+        assert_eq!(page.binding.manifest_digest, manifest.manifest_digest()?);
+        for limit in [0, MAX_STORAGE_QUERY_PAGE + 1, usize::MAX] {
+            assert!(matches!(
+                reader.run_event_page_v1(None, limit),
+                Err(StorageError::RunEventStream(
+                    RunEventStreamError::InvalidPageSize { limit: actual, .. }
+                )) if actual == limit
+            ));
+        }
+        assert!(matches!(
+            Storage::append_run(path, RunManifestRecord::unattributed(RunId::new(900))),
+            Err(StorageError::InvalidData {
+                context: "storage.path_lease",
+                ..
+            })
+        ));
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn finished_run_event_pages_preserve_every_canonical_key_dimension()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-run-event-page-canonical");
+        let path = path.to_str().ok_or("UTF-8 test path")?;
+        let mut storage =
+            Storage::create_unattributed_file_with_thresholds(path, 64, 4096, 1024, 1024)?;
+        let mut expected = Vec::new();
+        for tick in 1..=2 {
+            let mut batches = Vec::new();
+            for island in [2, 0] {
+                let mut batch = sample_narrative_batch(tick, 1.0, 7, 8);
+                for kind in [EventKind::PopulationCrash, EventKind::DietShift] {
+                    for metric in ["énergie", "alpha", "Zulu"] {
+                        let mut record = sample_narrative_event_record(tick, 12);
+                        record.kind = kind;
+                        record.metric = metric.to_owned();
+                        record.subject = Some(SubjectRef::Species(7));
+                        let mut identity = RunEventIdentity::from_record(&record);
+                        identity.island = IslandId(island);
+                        expected.push(PersistedRunEvent {
+                            identity,
+                            record: record.clone(),
+                        });
+                        batch.narrative_events.push(record);
+                    }
+                }
+                batches.push(batch);
+            }
+            storage.persist_barrier(&[(IslandId(2), &batches[0]), (IslandId(0), &batches[1])])?;
+        }
+        storage.close()?;
+        expected.sort_by(|left, right| left.identity().cmp(right.identity()));
+        let reader = StorageReader::open_finished(path)?;
+        for limit in [1, 4, 7, expected.len(), MAX_STORAGE_QUERY_PAGE] {
+            let mut observed = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = reader.run_event_page_v1(cursor.as_ref(), limit)?;
+                assert!(!page.events.is_empty());
+                assert!(page.events.len() <= limit);
+                observed.extend(page.events);
+                cursor = page.next_after;
+                if cursor.is_none() {
+                    break;
+                }
+                assert!(observed.len() < expected.len());
+            }
+            assert_eq!(observed, expected);
+        }
+        let page = reader.run_event_page_v1(None, MAX_STORAGE_QUERY_PAGE)?;
+        let last = page.events.last().ok_or("nonempty event fixture")?;
+        let final_cursor = RunEventCursorV1 {
+            binding: page.binding.clone(),
+            identity: last.identity().clone(),
+            event_digest: run_event_cursor_digest(last),
+        };
+        let exhausted = reader.run_event_page_v1(Some(&final_cursor), 1)?;
+        assert!(exhausted.events.is_empty());
+        assert!(exhausted.next_after.is_none());
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn finished_run_event_pages_traverse_beyond_the_newest_window_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-run-event-page-long");
+        let path = path.to_str().ok_or("UTF-8 test path")?;
+        let mut storage =
+            Storage::create_unattributed_file_with_thresholds(path, 64, 4096, 1024, 1024)?;
+        let mut batch = sample_narrative_batch(1, 1.0, 7, 8);
+        for index in (0..MAX_STORAGE_QUERY_PAGE + 3).rev() {
+            let mut record = sample_narrative_event_record(1, 8);
+            record.metric = format!("metric-{index:05}");
+            batch.narrative_events.push(record);
+        }
+        storage.persist(&batch)?;
+        storage.close()?;
+        let reader = StorageReader::open_finished(path)?;
+        let first = reader.run_event_page_v1(None, MAX_STORAGE_QUERY_PAGE)?;
+        assert_eq!(first.events.len(), MAX_STORAGE_QUERY_PAGE);
+        assert_eq!(first.events[0].identity().metric(), "metric-00000");
+        let input_binding = reader.narrative_input_binding_v1(0)?;
+        assert_eq!(first.binding.run_id, input_binding.run_id);
+        assert_eq!(first.binding.config_digest, input_binding.config_digest);
+        assert_eq!(first.binding.manifest_digest, input_binding.manifest_digest);
+        let cursor = first.next_after.ok_or("long stream must continue")?;
+        let second = reader.run_event_page_v1(Some(&cursor), MAX_STORAGE_QUERY_PAGE)?;
+        assert_eq!(second.events.len(), 3);
+        assert_eq!(second.events[0].identity().metric(), "metric-04096");
+        assert_eq!(second.events[2].identity().metric(), "metric-04098");
+        assert!(second.next_after.is_none());
+        assert_eq!(
+            first.events.len() + second.events.len(),
+            batch.narrative_events.len()
+        );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one fixture proves exact cursor roundtrips, run/provenance isolation, fabricated identity refusal, and stale payload refusal across reader lifetimes"
+    )]
+    fn finished_run_event_pages_reject_foreign_fabricated_and_stale_cursors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-run-event-page-cursors");
+        let path = path.to_str().ok_or("UTF-8 test path")?;
+        let first_run = RunId::new(810);
+        let second_run = RunId::new(811);
+        let mut storage =
+            Storage::create_new_file_for_run(path, RunManifestRecord::unattributed(first_run))?;
+        for tick in 1..=2 {
+            let mut batch = sample_narrative_batch(tick, 1.0, 7, 8);
+            batch
+                .narrative_events
+                .push(sample_narrative_event_record(tick, 8));
+            storage.persist(&batch)?;
+        }
+        storage.close()?;
+        let mut second = Storage::append_run(path, RunManifestRecord::unattributed(second_run))?;
+        let mut batch = sample_narrative_batch(1, 1.0, 7, 8);
+        let mut record = sample_narrative_event_record(1, 16);
+        record.magnitude = 19.0;
+        batch.narrative_events.push(record);
+        second.persist(&batch)?;
+        second.close()?;
+
+        let reader = StorageReader::open_finished_for_run(path, first_run)?;
+        let cursor = reader
+            .run_event_page_v1(None, 1)?
+            .next_after
+            .ok_or("two-event stream must continue")?;
+        let encoded = serde_json::to_string(&cursor)?;
+        let roundtrip: RunEventCursorV1 = serde_json::from_str(&encoded)?;
+        assert_eq!(roundtrip, cursor);
+        let page = reader.run_event_page_v1(Some(&roundtrip), 1)?;
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].identity().tick(), Tick(2));
+        assert!(page.next_after.is_none());
+
+        let mut wrong = cursor.clone();
+        wrong.binding.config_digest.push('0');
+        assert!(matches!(
+            reader.run_event_page_v1(Some(&wrong), 1),
+            Err(StorageError::RunEventStream(
+                RunEventStreamError::CursorConfigDigestMismatch
+            ))
+        ));
+        let mut wrong = cursor.clone();
+        wrong.binding.manifest_digest.push('0');
+        assert!(matches!(
+            reader.run_event_page_v1(Some(&wrong), 1),
+            Err(StorageError::RunEventStream(
+                RunEventStreamError::CursorManifestDigestMismatch
+            ))
+        ));
+        let mut wrong = cursor.clone();
+        wrong.event_digest.push('0');
+        assert!(matches!(
+            reader.run_event_page_v1(Some(&wrong), 1),
+            Err(StorageError::RunEventStream(
+                RunEventStreamError::CursorEvidenceMismatch { .. }
+            ))
+        ));
+        let mut wrong = cursor.clone();
+        wrong.identity.tick = Tick(2);
+        assert!(matches!(
+            reader.run_event_page_v1(Some(&wrong), 1),
+            Err(StorageError::RunEventStream(
+                RunEventStreamError::CursorEvidenceMismatch { .. }
+            ))
+        ));
+        wrong.identity.tick = Tick(3);
+        assert!(matches!(
+            reader.run_event_page_v1(Some(&wrong), 1),
+            Err(StorageError::RunEventStream(
+                RunEventStreamError::CursorNotFound { .. }
+            ))
+        ));
+        wrong.identity.tick = Tick(u64::MAX);
+        assert!(matches!(
+            reader.run_event_page_v1(Some(&wrong), 1),
+            Err(StorageError::RunEventStream(
+                RunEventStreamError::InvalidCursor { .. }
+            ))
+        ));
+        wrong.identity.tick = cursor.identity.tick;
+        wrong.identity.metric.clear();
+        assert!(matches!(
+            reader.run_event_page_v1(Some(&wrong), 1),
+            Err(StorageError::RunEventStream(
+                RunEventStreamError::InvalidCursor { .. }
+            ))
+        ));
+        reader.close()?;
+
+        let reader = StorageReader::open_finished_for_run(path, second_run)?;
+        assert!(matches!(
+            reader.run_event_page_v1(Some(&cursor), 1),
+            Err(StorageError::RunEventStream(
+                RunEventStreamError::CursorRunMismatch { expected, actual }
+            )) if expected == second_run && actual == first_run
+        ));
+        let second_page = reader.run_event_page_v1(None, 1)?;
+        assert_eq!(second_page.events.len(), 1);
+        assert_eq!(second_page.events[0].record().magnitude, 19.0);
+        assert!(second_page.next_after.is_none());
+        reader.close()?;
+
+        let connection = Connection::open_existing(path)?;
+        assert_eq!(
+            connection.execute_with_params(
+                "UPDATE run_events SET magnitude = 42.0 WHERE run_id = ?1 AND tick = 1",
+                &[sqlite_run_id(first_run)],
+            )?,
+            1
+        );
+        connection.close()?;
+        let reader = StorageReader::open_finished_for_run(path, first_run)?;
+        assert!(matches!(
+            reader.run_event_page_v1(Some(&cursor), 1),
+            Err(StorageError::RunEventStream(
+                RunEventStreamError::CursorEvidenceMismatch { .. }
+            ))
+        ));
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn finished_run_event_pages_validate_complete_rows_including_lookahead()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("storage-run-event-page-malformed");
+        let path = path.to_str().ok_or("UTF-8 test path")?;
+        let mut storage =
+            Storage::create_unattributed_file_with_thresholds(path, 64, 4096, 1024, 1024)?;
+        for tick in 1..=2 {
+            let mut batch = sample_narrative_batch(tick, 1.0, 7, 8);
+            batch
+                .narrative_events
+                .push(sample_narrative_event_record(tick, 8));
+            storage.persist(&batch)?;
+        }
+        storage.close()?;
+        let connection = Connection::open_existing(path)?;
+        connection.execute("UPDATE run_events SET schema_version = 999 WHERE tick = 2")?;
+        connection.close()?;
+        let reader = StorageReader::open_finished(path)?;
+        assert!(matches!(
+            reader.run_event_page_v1(None, 1),
+            Err(StorageError::RunEvent(
+                RunEventDecodeError::UnsupportedSchemaVersion { found: 999, .. }
+            ))
+        ));
+        reader.close()?;
+        let connection = Connection::open_existing(path)?;
+        connection
+            .execute("UPDATE run_events SET schema_version = 1, severity = 0.1 WHERE tick = 2")?;
+        connection.close()?;
+        let reader = StorageReader::open_finished(path)?;
+        assert!(matches!(
+            reader.run_event_page_v1(None, 1),
+            Err(StorageError::RunEvent(RunEventDecodeError::InvalidField {
+                field: RunEventField::Severity,
+                ..
+            }))
+        ));
+        reader.close()?;
+        Ok(())
+    }
+
+    fn narrative_island_page_fixture() -> Result<String, Box<dyn std::error::Error>> {
+        use scriptbots_runtime::{Archipelago, ArchipelagoConfig, IslandSpec, Topology};
+
+        let path = temp_db_path("storage-selected-island-narrative");
+        let path = path.to_str().ok_or("UTF-8 fixture path")?.to_owned();
+        let config = ScriptBotsConfig {
+            world_width: 64,
+            world_height: 64,
+            food_cell_size: 16,
+            closed: true,
+            persistence_interval: 1,
+            narrative_interval: 3,
+            narrative_capacity: 32,
+            history_capacity: 8,
+            ..ScriptBotsConfig::default()
+        };
+        let archipelago = Archipelago::new(ArchipelagoConfig {
+            islands: vec![
+                IslandSpec::new(IslandId(0), "short", config.clone()),
+                IslandSpec::new(IslandId(7), "long", config),
+            ],
+            topology: Topology::Ring,
+            barrier_interval: std::num::NonZeroU64::MIN,
+            master_seed: 0x16_29_07,
+            host_options: HostCoreOptions::default(),
+            migration: None,
+        })?;
+        let mut storage = Storage::create_unattributed_file(&path)?;
+        storage.persist_islands(&archipelago.islands().cloned().collect::<Vec<_>>())?;
+        // Deliberately different terminal cuts prove that an island reader does not use
+        // the run-wide MAX(tick). Every stored input comes from the production batch codec.
+        for tick in 1..=7 {
+            let short = sample_narrative_batch(tick, 1.0, 0, 8);
+            let long = sample_narrative_batch(tick, 7.0, 0, 8);
+            if tick <= 5 {
+                storage.persist_barrier(&[(IslandId(7), &long), (IslandId(0), &short)])?;
+            } else {
+                storage.persist_barrier(&[(IslandId(7), &long)])?;
+            }
+        }
+        storage.close()?;
+        Ok(path)
+    }
+
+    #[test]
+    fn finished_island_narrative_pages_bind_selection_and_independent_terminal_cuts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = narrative_island_page_fixture()?;
+        let live = StorageReader::open(&path)?;
+        assert!(matches!(
+            live.island_narrative_inputs(IslandId(7)),
+            Err(StorageError::NarrativeInputStream(
+                NarrativeInputStreamError::FinishedReaderRequired
+            ))
+        ));
+        live.close()?;
+        let reader = StorageReader::open_finished(&path)?;
+        assert!(reader.narrative_input_page_v1(None, 1, 0).is_err());
+        assert!(matches!(
+            reader.island_narrative_inputs(IslandId(99)),
+            Err(StorageError::NarrativeInputStream(
+                NarrativeInputStreamError::IslandUnavailable {
+                    island: IslandId(99),
+                    ..
+                }
+            ))
+        ));
+        for (id, terminal, energy) in [(0, 5, 1.0), (7, 7, 7.0)] {
+            let selected = reader.island_narrative_inputs(IslandId(id))?;
+            for limit in [1, 3, 7, MAX_STORAGE_QUERY_PAGE] {
+                let mut cursor = None;
+                let mut ticks = Vec::new();
+                loop {
+                    let page = selected.page_v1(cursor.as_ref(), limit, 5)?;
+                    assert_eq!(page.binding.island_id, IslandId(id));
+                    assert_eq!(page.binding.stream.run_id, reader.run_id());
+                    assert_eq!(page.binding.stream.terminal_tick, terminal);
+                    assert_eq!(page.binding.stream.input_count, terminal);
+                    assert_eq!(page.binding.island_config_digest.len(), 64);
+                    assert!(page.inputs.len() <= limit);
+                    for record in page.inputs {
+                        assert_eq!(record.input.average_energy, energy);
+                        ticks.push(record.input.tick.0);
+                    }
+                    cursor = page.next_after;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(ticks, (1..=terminal).collect::<Vec<_>>());
+            }
+            assert!(selected.binding.get().is_some());
+            for limit in [0, MAX_STORAGE_QUERY_PAGE + 1] {
+                assert!(matches!(
+                    selected.page_v1(None, limit, 0),
+                    Err(StorageError::NarrativeInputStream(
+                        NarrativeInputStreamError::InvalidPageSize { .. }
+                    ))
+                ));
+            }
+        }
+        let short = reader.island_narrative_inputs(IslandId(0))?;
+        let long = reader.island_narrative_inputs(IslandId(7))?;
+        let cursor = short
+            .page_v1(None, 1, 0)?
+            .next_after
+            .ok_or("forward cursor")?;
+        let encoded = serde_json::to_vec(&cursor)?;
+        let decoded: IslandNarrativeInputCursorV1 = serde_json::from_slice(&encoded)?;
+        assert_eq!(cursor, decoded);
+        assert_eq!(
+            short.page_v1(Some(&decoded), 1, 0)?.inputs[0].input.tick,
+            Tick(2)
+        );
+        assert!(matches!(
+            long.page_v1(Some(&cursor), 1, 0),
+            Err(StorageError::NarrativeInputStream(
+                NarrativeInputStreamError::CursorIslandMismatch {
+                    island: IslandId(7),
+                    tick: 1
+                }
+            ))
+        ));
+        let mut forged = cursor.clone();
+        forged.binding.island_config_digest.push('0');
+        assert!(matches!(
+            short.page_v1(Some(&forged), 1, 0),
+            Err(StorageError::NarrativeInputStream(
+                NarrativeInputStreamError::CursorIslandMismatch { .. }
+            ))
+        ));
+        let mut forged = cursor.clone();
+        forged.binding.stream.run_id = RunId::new(999);
+        assert!(matches!(
+            short.page_v1(Some(&forged), 1, 0),
+            Err(StorageError::NarrativeInputStream(
+                NarrativeInputStreamError::CursorIslandMismatch { .. }
+            ))
+        ));
+        let mut forged = cursor.clone();
+        forged.input.run_id = RunId::new(999);
+        assert!(matches!(
+            short.page_v1(Some(&forged), 1, 0),
+            Err(StorageError::NarrativeInputStream(
+                NarrativeInputStreamError::CursorRunMismatch { .. }
+            ))
+        ));
+        let mut forged = cursor;
+        forged.input.config_revision += 1;
+        assert!(matches!(
+            short.page_v1(Some(&forged), 1, 0),
+            Err(StorageError::NarrativeInputStream(
+                NarrativeInputStreamError::CursorContractMismatch { tick: 1 }
+            ))
+        ));
+        assert!(matches!(
+            short.page_v1(None, 1, 6),
+            Err(StorageError::NarrativeInputStream(
+                NarrativeInputStreamError::InsufficientHistory {
+                    available: 5,
+                    required: 6,
+                    ..
+                }
+            ))
+        ));
+        drop(short);
+        drop(long);
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn selected_island_narrative_refuses_corrupt_metadata_and_missing_input()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = narrative_island_page_fixture()?;
+        let connection = Connection::open_existing(&path)?;
+        connection.execute("UPDATE islands SET config_hash = X'00' WHERE island_id = 7")?;
+        connection.close()?;
+        let reader = StorageReader::open_finished(&path)?;
+        assert!(matches!(
+            reader.island_narrative_inputs(IslandId(7)),
+            Err(StorageError::NarrativeInputStream(
+                NarrativeInputStreamError::IslandUnavailable { .. }
+            ))
+        ));
+        assert_eq!(
+            reader
+                .island_narrative_inputs(IslandId(0))?
+                .page_v1(None, 1, 0)?
+                .inputs
+                .len(),
+            1
+        );
+        reader.close()?;
+
+        let path = narrative_island_page_fixture()?;
+        let connection = Connection::open_existing(&path)?;
+        connection.execute(
+            "DELETE FROM replay_events
+             WHERE island_id = 7 AND tick = 3 AND event_type = 'narrative_input_v1'",
+        )?;
+        connection.close()?;
+        let reader = StorageReader::open_finished(&path)?;
+        let selected = reader.island_narrative_inputs(IslandId(7))?;
+        assert!(matches!(
+            selected.page_v1(None, 1, 0),
+            Err(StorageError::NarrativeInputStream(
+                NarrativeInputStreamError::TickGap {
+                    expected: 3,
+                    actual: 4,
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(
+            reader
+                .island_narrative_inputs(IslandId(0))?
+                .page_v1(None, 5, 0)?
+                .inputs
+                .len(),
+            5,
+            "another island's healthy input stream cannot fill the selected island's gap"
+        );
+        drop(selected);
+        reader.close()?;
         Ok(())
     }
 
@@ -41644,6 +47961,11 @@ mod tests {
         assert_eq!(preceding_commands.len(), commands[..2].len());
         let reader = StorageReader::open_finished_for_run(&path_text, receipt.run_id)?;
         assert_eq!(reader.load_checkpoints()?, vec![receipt.record.clone()]);
+        let selected = reader
+            .load_checkpoint("host-cut")?
+            .expect("retained host cut");
+        assert_eq!(selected, receipt.record);
+        assert_eq!(selected.host_checkpoint()?.encode()?, checkpoint.encode()?);
         assert_eq!(reader.persistence_watermarks()?, receipt.watermarks);
         reader.close()?;
 
@@ -41893,6 +48215,50 @@ mod tests {
         assert_eq!(reader.load_checkpoints()?, vec![actual_row]);
         assert_eq!(reader.summary_ticks()?, vec![1, 2]);
         reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn interval_replay_source_survives_a_later_owner_boundary_without_authorizing_handoff()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("interval-replay-historical-cut");
+        let path = path.to_string_lossy();
+        let session = HostSessionId::new(0xc039);
+        let (mut pipeline, mut owner, mut frontend) = host_checkpoint_file_owner(&path, session, 42);
+        let run = pipeline.run_id();
+        let mut clock = 0;
+        let step = |seq| CommandEnvelope::new(
+            CommandId::from_client_sequence(session.get(), seq),
+            HostCommand::Step,
+        );
+        apply_host_checkpoint_command(&mut frontend, &mut owner, &step(1), &mut clock);
+        let first = settled_file_host_checkpoint(&mut frontend, &mut owner, &mut clock);
+        apply_host_checkpoint_command(&mut frontend, &mut owner, &step(2), &mut clock);
+        let second = settled_file_host_checkpoint(&mut frontend, &mut owner, &mut clock);
+        let writer = pipeline.checkpoint_writer();
+        assert!(writer.record_host("stale-handoff", &first, &json!({})).is_err());
+        let ordinal = writer.record_interval(&first, 1)?;
+        assert_eq!(writer.record_interval(&first, 1)?, ordinal);
+        // A newer science-only row must not hide the eligible full replay source.
+        writer.record("raw-t2", second.world_checkpoint(), &json!({}))?;
+        assert_eq!(writer.retention_usage()?.count, 2);
+        drop(frontend);
+        drop(owner);
+        pipeline.shutdown()?;
+        let reader = StorageReader::open_finished_for_run(&path, run)?;
+        assert!(reader.load_replay_source_at_or_before(0)?.is_none());
+        let record = reader.load_replay_source_at_or_before(2)?.unwrap();
+        assert_eq!(record.checkpoint_id, "auto-t1");
+        assert_eq!(record.host_checkpoint()?.encode()?, first.encode()?);
+        assert_eq!(reader.load_latest_checkpoint()?.unwrap().checkpoint_id, "raw-t2");
+        reader.close()?;
+
+        let mut recovered = StoragePipeline::recover_existing_run(&path, run)?;
+        assert!(matches!(
+            recovered.continue_journal_port(&record, Default::default()),
+            Err(StorageError::InvalidData { context: "checkpoints.host_continuation", .. })
+        ));
+        recovered.shutdown()?;
         Ok(())
     }
 
@@ -42475,6 +48841,25 @@ mod tests {
             storage.record_next_checkpoint("cp-2", &checkpoint, &metadata),
             Err(StorageError::CheckpointCapacityExceeded { count: 1, .. })
         ));
+        // A different ID with the same (run, tick, ordinal) reaches SQL and fails.
+        // The writer must remeasure before admitting another checkpoint.
+        storage.set_checkpoint_retention_limits(CheckpointRetentionLimits {
+            max_count: 2,
+            max_bytes: expected_bytes * 2,
+        });
+        assert!(
+            storage
+                .record_checkpoint("cp-2", 0, &checkpoint, &metadata)
+                .is_err()
+        );
+        assert!(storage.checkpoint_totals.get().is_none());
+        assert_eq!(
+            storage.checkpoint_retention_usage()?,
+            CheckpointRetentionUsage {
+                count: 1,
+                bytes: expected_bytes
+            }
+        );
         storage.close()?;
 
         let mut appended =
@@ -42492,6 +48877,37 @@ mod tests {
             })
         ));
         assert_eq!(appended.checkpoint_retention_usage()?.bytes, expected_bytes);
+        appended.set_checkpoint_retention_limits(CheckpointRetentionLimits {
+            max_count: 2,
+            max_bytes: expected_bytes * 2,
+        });
+        assert_eq!(
+            appended.record_next_checkpoint("cp-2", &checkpoint, &metadata)?,
+            0
+        );
+        assert_eq!(
+            appended.record_next_checkpoint("cp-2", &checkpoint, &metadata)?,
+            0
+        );
+        let totals = appended.retained_checkpoint_totals()?;
+        assert_eq!(
+            totals.run,
+            CheckpointRetentionUsage {
+                count: 1,
+                bytes: expected_bytes
+            }
+        );
+        assert_eq!(
+            totals.database,
+            CheckpointRetentionUsage {
+                count: 2,
+                bytes: expected_bytes * 2
+            }
+        );
+        assert_eq!(
+            totals.database,
+            Storage::checkpoint_retention_usage_for(appended.connection()?, None)?
+        );
         appended.close()?;
         let reader = StorageReader::open_finished_for_run(&path_text, RunId::new(1))?;
         let retained = reader.load_checkpoints()?;
@@ -42528,8 +48944,10 @@ mod tests {
         drop(receiver);
         writer.tx.send(StorageCommand::RecordCheckpoint {
             checkpoint_id: "lost-ack".to_owned(),
-            checkpoint: Box::new(checkpoint.clone()),
-            metadata: json!({"source": "lost-receipt-fixture"}),
+            capture: CheckpointCapture::Science(
+                Box::new(checkpoint.clone()),
+                json!({"source": "lost-receipt-fixture"}),
+            ),
             reply,
         })?;
         let committed = writer.retention_usage()?;
@@ -42631,6 +49049,121 @@ mod tests {
                 "scope": "core science save/load/restore; no host-session continuation",
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real multi-run database compares exact selection with the previous inventory semantics and isolates corrupt unselected payloads"
+    )]
+    fn targeted_checkpoint_reads_preserve_selection_and_isolate_other_payloads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut world = scriptbots_core::WorldState::new(scriptbots_core::ScriptBotsConfig {
+            world_width: 40,
+            world_height: 40,
+            food_cell_size: 10,
+            rng_seed: Some(77),
+            persistence_interval: 0,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            ..scriptbots_core::ScriptBotsConfig::default()
+        })?;
+        let initial = world.checkpoint_v1()?;
+        let path = temp_db_path("targeted-checkpoint-readback");
+        let path_text = path.to_string_lossy().to_string();
+        let first_run = RunId::new(101);
+        let second_run = RunId::new(202);
+        let mut storage = Storage::create_new_file_for_run(
+            &path_text,
+            RunManifestRecord::unattributed(first_run),
+        )?;
+        // Quotes must be a literal identity, and the same name in another run
+        // must never substitute for this reader's selected artifact.
+        storage.record_checkpoint("same'cut", 0, &initial, &json!({"run": "first"}))?;
+        world.step()?;
+        let at_one = world.checkpoint_v1()?;
+        storage.record_checkpoint("one-low", 1, &at_one, &json!({}))?;
+        storage.record_checkpoint("one-high", 2, &at_one, &json!({}))?;
+        assert!(
+            storage
+                .record_checkpoint("same'cut", 0, &at_one, &json!({"run": "first"}))
+                .is_err(),
+            "a changed artifact must not reuse an existing identity"
+        );
+        world.step()?;
+        storage.record_checkpoint("unrelated", 3, &world.checkpoint_v1()?, &json!({}))?;
+        storage.close()?;
+        let mut second =
+            Storage::append_run(&path_text, RunManifestRecord::unattributed(second_run))?;
+        second.record_checkpoint("same'cut", 0, &initial, &json!({"run": "second"}))?;
+        second.close()?;
+
+        let reader = StorageReader::open_finished_for_run(&path_text, first_run)?;
+        let inventory = reader.load_checkpoints()?;
+        assert_eq!(inventory.len(), 4);
+        for boundary in [0, 1, 2, 3, u64::try_from(i64::MAX)?, u64::MAX] {
+            let expected = inventory.iter().rev().find(|row| row.tick < boundary);
+            assert_eq!(
+                reader.load_latest_checkpoint_before(boundary)?.as_ref(),
+                expected,
+                "changed exclusive tick/ordinal selection at {boundary}"
+            );
+        }
+        assert_eq!(
+            reader
+                .load_latest_checkpoint_before(2)?
+                .unwrap()
+                .checkpoint_id,
+            "one-high",
+            "the greater ordinal must win at the same tick"
+        );
+        assert_eq!(reader.load_latest_checkpoint()?.as_ref(), inventory.last());
+        assert_eq!(
+            reader.load_checkpoint("same'cut")?.as_ref(),
+            inventory.first()
+        );
+        assert!(reader.load_checkpoint("absent")?.is_none());
+        assert!(reader.load_checkpoint("same'cut' OR 1=1 --")?.is_none());
+        reader.close()?;
+
+        let connection = Connection::open_existing(&path_text)?;
+        let unrelated_payload = "ab".repeat(256 * 1024);
+        connection.execute_with_params(
+            "UPDATE checkpoints SET payload = ?1 WHERE run_id = ?2 AND checkpoint_id = ?3",
+            &[
+                unrelated_payload.as_str().into(),
+                sqlite_run_id(first_run),
+                "unrelated".into(),
+            ],
+        )?;
+        connection.execute_with_params(
+            "UPDATE checkpoints SET format = 'invalid-format' WHERE run_id = ?1 AND checkpoint_id = ?2",
+            &[sqlite_run_id(second_run), "same'cut".into()],
+        )?;
+        connection.close()?;
+
+        let reader = StorageReader::open_finished_for_run(&path_text, first_run)?;
+        assert_eq!(
+            reader.load_checkpoint("same'cut")?.as_ref(),
+            inventory.first()
+        );
+        assert_eq!(
+            reader.load_latest_checkpoint_before(2)?.as_ref(),
+            Some(&inventory[2])
+        );
+        assert!(reader.load_checkpoint("unrelated").is_err());
+        assert!(reader.load_latest_checkpoint_before(3).is_err());
+        assert!(reader.load_latest_checkpoint().is_err());
+        assert!(
+            reader.load_checkpoints().is_err(),
+            "the complete inventory must still reject its corrupt payload"
+        );
+        reader.close()?;
+        let reader = StorageReader::open_finished_for_run(&path_text, second_run)?;
+        assert!(reader.load_checkpoint("same'cut").is_err());
+        assert!(reader.load_checkpoint("one-high")?.is_none());
+        reader.close()?;
         Ok(())
     }
 
@@ -43570,6 +50103,113 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM storage_batch_ledger")?
             .get_typed(0)?;
         assert_eq!(ledger_count, 1);
+        storage.close()?;
+        Ok(())
+    }
+
+    struct CountReads<'a> {
+        connection: &'a Connection,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl RowReader for CountReads<'_> {
+        fn read_rows(
+            &self,
+            sql: &str,
+            params: &[SqliteValue],
+        ) -> Result<Vec<Row>, FrankenError> {
+            self.calls.set(self.calls.get() + 1);
+            self.connection.query_with_params(sql, params)
+        }
+    }
+
+    #[test]
+    fn ancestry_reads_neighboring_persisted_uids_in_bounded_island_ranges()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut storage = Storage::unattributed_memory()?;
+        let count = u64::try_from(ANCESTRY_LOOKUP_PAGE + 1)?;
+        let max_uid = u64::try_from(i64::MAX)?;
+        let mut founders = sample_batch(0, 1.0);
+        founders.births = (1..=2 * count)
+            .chain([max_uid - 2, max_uid])
+            .map(|uid| sample_birth(0, uid, BirthOrigin::Seeded))
+            .collect();
+        synchronize_lifecycle_counts(&mut founders);
+        storage.persist(&founders)?;
+        storage.flush()?;
+
+        let mut deaths = sample_batch(2, 1.0);
+        deaths.deaths = (1..=2 * count)
+            .step_by(2)
+            .chain([max_uid - 2, max_uid])
+            .map(|uid| sample_death(2, uid, DeathCause::Unknown))
+            .collect();
+        synchronize_lifecycle_counts(&mut deaths);
+        let counter = CountReads {
+            connection: storage.connection()?,
+            calls: std::cell::Cell::new(0),
+        };
+        let prepared = Storage::prepare_batch(&deaths)?;
+        storage.validate_new_ancestry_relationships(&counter, &prepared)?;
+        assert_eq!(counter.calls.get(), 3);
+
+        // The same UIDs exist on island zero but cannot justify deaths elsewhere.
+        let foreign = Storage::prepare_batch_for_island(&deaths, IslandId(1))?;
+        assert_invalid_data_context(
+            storage.validate_new_ancestry_relationships(&counter, &foreign),
+            "deaths.agent_uid",
+        );
+        assert_eq!(counter.calls.get(), 6);
+        storage.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn founding_cohort_checks_persisted_births_once_and_preserves_collisions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut storage = Storage::unattributed_memory()?;
+        let mut cohort = sample_batch(0, 5.0);
+        cohort.births = (1..=5_000)
+            .map(|uid| sample_birth(0, uid, BirthOrigin::Seeded))
+            .collect();
+        synchronize_lifecycle_counts(&mut cohort);
+        let prepared = Storage::prepare_batch(&cohort)?;
+        let counter = CountReads {
+            connection: storage.connection()?,
+            calls: std::cell::Cell::new(0),
+        };
+        storage.validate_new_birth_identities(&counter, &prepared)?;
+        assert_eq!(counter.calls.get(), 1);
+
+        let mut initial = sample_batch(0, 1.0);
+        initial
+            .births
+            .push(sample_birth(0, 5_000, BirthOrigin::Seeded));
+        synchronize_lifecycle_counts(&mut initial);
+        storage.persist(&initial)?;
+
+        let mut next = sample_batch(2, 2.0);
+        next.births = vec![
+            sample_birth(2, 5_001, BirthOrigin::Injected),
+            sample_birth(2, 5_000, BirthOrigin::Injected),
+        ];
+        synchronize_lifecycle_counts(&mut next);
+        let before = storage.persistence_watermarks()?;
+        assert_invalid_data_context(storage.persist(&next), "births.agent_uid");
+        assert_eq!(storage.persistence_watermarks()?, before);
+        storage.flush()?;
+        let flushed = storage.persistence_watermarks()?;
+        assert_invalid_data_context(storage.persist(&next), "births.agent_uid");
+        assert_eq!(storage.persistence_watermarks()?, flushed);
+        // A populated run pays only the existing keyed probes for normal arrivals.
+        next.births[1] = sample_birth(2, 5_002, BirthOrigin::Injected);
+        let prepared = Storage::prepare_batch(&next)?;
+        let counter = CountReads {
+            connection: storage.connection()?,
+            calls: std::cell::Cell::new(0),
+        };
+        storage.validate_new_birth_identities(&counter, &prepared)?;
+        assert_eq!(counter.calls.get(), 2);
         storage.close()?;
         Ok(())
     }
@@ -44590,6 +51230,224 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real-worker journey proves exact partial-tail admission, fault draining, and cold scientific readback for both commitment strengths"
+    )]
+    fn paired_host_completed_fault_commits_the_partial_persistence_tail_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use scriptbots_core::BrainSpawnError;
+        use scriptbots_runtime::{
+            ApplicationState, EventCommitment, EventPoll, HostDriveInterest, HostFault, HostHealth,
+        };
+
+        for file_backed in [false, true] {
+            let path = temp_db_path("storage-host-completed-fault-tail");
+            let path_string = path.to_string_lossy().into_owned();
+            let mut pipeline = if file_backed {
+                StoragePipeline::create_unattributed_file(&path_string)?
+            } else {
+                StoragePipeline::unattributed_memory_with_thresholds(1, 1, 1, 1)?
+            };
+            let session_id = HostSessionId::new(0x51f7);
+            let journal = pipeline.journal_port(session_id, StorageJournalOptions::default())?;
+            pipeline.set_deadlines(StorageDeadlines {
+                admission_ack: Duration::from_millis(10),
+                ..StorageDeadlines::default()
+            })?;
+            let (mut world, persistence) = WorldState::with_persistence(
+                ScriptBotsConfig {
+                    world_width: 64,
+                    world_height: 64,
+                    food_cell_size: 16,
+                    rng_seed: Some(0x51f7),
+                    closed: false,
+                    population_minimum: 2,
+                    population_spawn_interval: 0,
+                    persistence_interval: 7,
+                    narrative_interval: 0,
+                    chart_flush_interval: 0,
+                    ..ScriptBotsConfig::default()
+                },
+                Box::new(pipeline.sink()),
+            )?;
+            let founder = world.try_spawn_agent(AgentData::default())?;
+            let founder_uid = world.agent_uid(founder).expect("real founder identity");
+            world
+                .brain_registry_mut()?
+                .register("test.storage-fault-tail", |_rng| {
+                    Err(BrainSpawnError::new(
+                        "test.storage-fault-tail",
+                        std::io::Error::other("deliberate population factory failure"),
+                    ))
+                });
+            let mut core = HostCore::with_journal_and_persistence(
+                session_id,
+                world,
+                journal_fault_host_options(),
+                Box::new(journal),
+                persistence,
+            )?;
+            let mut frontend = NullFrontend::new(core.local_port(), session_id.get() ^ 0xfeed);
+            let mut next_nanos = 0;
+            let envelope = fault_step_envelope(session_id);
+            let admitted =
+                submit_fault_envelope(&mut frontend, &mut core, &envelope, &mut next_nanos);
+            assert_eq!(admitted.application(), &ApplicationState::Admitted);
+            let pause = pipeline.pause_worker_for_test()?;
+            let completed = frontend.drive_at(&mut core, ManualInstant::from_nanos(next_nanos))?;
+            next_nanos += 1;
+            assert_eq!(completed.scientific_steps, 1);
+            assert_eq!(core.world_tick(), Tick(1));
+            assert!(matches!(
+                core.health(),
+                HostHealth::Faulted(HostFault::Scientific { tick: Tick(1), code, .. })
+                    if code == "brain_spawn"
+            ));
+            let fault = core.health().clone();
+            let founder_state = serde_json::to_value(
+                core.world()
+                    .snapshot_agent(founder)
+                    .expect("founder survives the completed boundary"),
+            )?;
+            let history = core.world().history().cloned().collect::<Vec<_>>();
+            let retained = core
+                .persistence()
+                .pending_batch()
+                .expect("the completed fault must stage its partial cadence tail")
+                .clone();
+            assert_eq!(retained.summary.tick, Tick(1));
+            assert_eq!(retained.births.len(), 1);
+            assert_eq!(retained.births[0].agent_uid, founder_uid);
+            assert!(retained.replay_events.iter().any(|event| matches!(
+                event.kind,
+                ReplayEventKind::NarrativeInputV1 { record } if record.input.tick == Tick(1)
+            )));
+            assert_eq!(core.persistence().last_admitted_tick(), None);
+            assert_eq!(core.drive_interest(), HostDriveInterest::Draining);
+            assert!(pipeline.inflight_bytes() > 0);
+            for _ in 0..3 {
+                let waiting =
+                    frontend.drive_at(&mut core, ManualInstant::from_nanos(next_nanos))?;
+                next_nanos += 1;
+                assert_eq!(waiting.scientific_steps, 0);
+                assert_eq!(core.drive_interest(), HostDriveInterest::Draining);
+                assert_eq!(pipeline.sink.tx.len(), 1, "only one JournalAdmit is queued");
+                assert_eq!(
+                    pipeline.analytics_provider().snapshot().committed_tick,
+                    None
+                );
+            }
+            pause.release();
+            let flush = pipeline.flush_and_wait()?;
+            let status = drive_journal_command_to_terminal(
+                &mut frontend,
+                &mut core,
+                envelope.command_id,
+                &mut next_nanos,
+            );
+            assert!(matches!(
+                status.application(),
+                ApplicationState::Applied(applied) if applied.tick == Tick(1)
+            ));
+            let (guarantee, journal_state, commitment) = if file_backed {
+                (
+                    PersistenceGuarantee::Durable,
+                    JournalState::Durable,
+                    EventCommitment::Durable,
+                )
+            } else {
+                (
+                    PersistenceGuarantee::CommittedVolatile,
+                    JournalState::CommittedVolatile,
+                    EventCommitment::CommittedVolatile,
+                )
+            };
+            assert_eq!(status.journal(), &journal_state);
+            assert_eq!(flush.guarantee, guarantee);
+            assert_eq!(flush.committed_tick, Some(1));
+            let batch_id = PersistenceBatchId::new(1).expect("first science batch");
+            assert_eq!(
+                flush.watermarks,
+                PersistenceWatermarks {
+                    admitted: Some(batch_id),
+                    applied: Some(batch_id),
+                    durable: file_backed.then_some(batch_id),
+                }
+            );
+            assert_eq!(core.persistence().last_admitted_tick(), Some(Tick(1)));
+            assert!(!core.persistence().has_pending_batch());
+            assert_eq!(pipeline.inflight_bytes(), 0);
+            assert_eq!(pipeline.inflight_narrative_bytes(), 0);
+            assert_eq!(core.drive_interest(), HostDriveInterest::Faulted);
+            let EventPoll::Contiguous(events) = frontend.read_events(2)? else {
+                panic!("the one completed scientific event must remain readable");
+            };
+            assert_eq!(events.events.len(), 1);
+            let event = &events.events[0];
+            assert_eq!(event.commitment, commitment);
+            assert_eq!(event.event.tick, Tick(1));
+            let scientific_fault = event.event.boundary.fault().expect("archivable fault");
+            assert_eq!(scientific_fault.code(), "brain_spawn");
+            assert!(
+                scientific_fault
+                    .message()
+                    .contains("deliberate population factory failure")
+            );
+            assert_eq!(frontend.submit_envelope(envelope.clone())?, status);
+            for _ in 0..3 {
+                assert_eq!(
+                    frontend
+                        .drive_at(&mut core, ManualInstant::from_nanos(next_nanos))?
+                        .scientific_steps,
+                    0
+                );
+                next_nanos += 1;
+            }
+            assert_eq!(core.health(), &fault);
+            assert_eq!(core.world_tick(), Tick(1));
+            assert_eq!(
+                serde_json::to_value(core.world().snapshot_agent(founder).unwrap())?,
+                founder_state
+            );
+            assert_eq!(core.world().history().cloned().collect::<Vec<_>>(), history);
+            assert_eq!(pipeline.flush_and_wait()?.watermarks, flush.watermarks);
+            drop(frontend);
+            drop(core);
+            assert_eq!(pipeline.shutdown()?.watermarks, flush.watermarks);
+
+            if file_backed {
+                let reader = StorageReader::open_finished(&path_string)?;
+                assert_eq!(reader.summary_ticks()?, vec![1]);
+                assert_eq!(reader.persistence_watermarks()?, flush.watermarks);
+                let births = reader.load_ancestry_births()?;
+                assert_eq!(births.len(), 1);
+                assert_eq!(births[0].agent_uid, founder_uid);
+                assert_eq!(births[0].tick, retained.births[0].tick);
+                assert_eq!(births[0].spawn_ordinal, retained.births[0].spawn_ordinal);
+                assert_eq!(births[0].origin, retained.births[0].origin);
+                let replay = reader.load_replay_events()?;
+                assert_eq!(replay.len(), retained.replay_events.len());
+                for expected in &retained.replay_events {
+                    assert!(replay.iter().any(|stored| &stored.event == expected));
+                }
+                let page = reader.host_journal_session_conformance_page(
+                    session_id,
+                    None,
+                    2,
+                    MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+                )?;
+                assert_eq!(page.records.len(), 1);
+                assert_eq!(page.records[0].event.as_ref(), Some(event));
+                assert!(page.next_after.is_none());
+                reader.close()?;
+                assert_complete_journal_prefix(&journal_database_snapshot(&path_string), 1, 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn file_pipeline_receipt_is_visible_and_shutdown_closes_admission()
     -> Result<(), Box<dyn std::error::Error>> {
         let path = temp_db_path("storage-file-receipt");
@@ -44640,6 +51498,118 @@ mod tests {
     }
 
     #[test]
+    fn budget_pressure_notifications_recover_from_full_and_disconnected_queues()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (tx, rx) = xchan::bounded(1);
+        let sink = StorageSink {
+            run_id: RunId::new(1),
+            tx,
+            analytics: AnalyticsSnapshotProvider::empty(),
+            admission: Arc::new(Mutex::new(AdmissionState { open: true })),
+            path: Arc::from(":memory:"),
+            deadlines: short_deadlines(),
+            budget: PayloadBudget::default(),
+            inflight_bytes: Arc::new(AtomicUsize::new(0)),
+            inflight_narrative_bytes: Arc::new(AtomicUsize::new(0)),
+            budget_pressure_pending: Arc::new(AtomicBool::new(false)),
+        };
+        let (reply, _receiver) = xchan::bounded(1);
+        sink.tx.send(StorageCommand::Flush { reply })?;
+        let admission = Arc::clone(&sink.admission);
+        let _gate = admission.lock().expect("hold the admission gate");
+        sink.request_budget_pressure_drain();
+        assert_eq!(rx.len(), 1);
+        assert!(!sink.budget_pressure_pending.load(Ordering::SeqCst));
+        assert!(matches!(rx.try_recv()?, StorageCommand::Flush { .. }));
+
+        sink.request_budget_pressure_drain();
+        for _ in 0..16 {
+            sink.clone().request_budget_pressure_drain();
+        }
+        assert_eq!(rx.len(), 1);
+        let executing = rx.try_recv()?;
+        assert!(matches!(&executing, StorageCommand::DrainBudgetPressure(_)));
+        sink.request_budget_pressure_drain();
+        assert!(
+            rx.is_empty(),
+            "an executing drain must still occupy the slot"
+        );
+        drop(executing);
+        assert!(!sink.budget_pressure_pending.load(Ordering::SeqCst));
+
+        sink.request_budget_pressure_drain();
+        assert_eq!(rx.len(), 1);
+        let abandoned = rx.try_recv()?;
+        drop(rx);
+        drop(abandoned);
+        assert!(!sink.budget_pressure_pending.load(Ordering::SeqCst));
+        sink.request_budget_pressure_drain();
+        assert!(!sink.budget_pressure_pending.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[test]
+    fn budget_pressure_drain_preserves_terminal_database_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut pipeline = StoragePipeline::unattributed_memory_with_thresholds(
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+        )?;
+        let first = sample_batch(91, 9.1);
+        let second = sample_batch(92, 9.2);
+        let (bytes, events) = estimate_batch_size(&first);
+        assert_eq!(estimate_batch_size(&second), (bytes, events));
+        pipeline.set_payload_budget(PayloadBudget {
+            max_batch_bytes: bytes,
+            max_batch_events: events,
+            max_inflight_bytes: bytes.saturating_mul(2).saturating_sub(1),
+            ..PayloadBudget::default()
+        });
+        let admitted = pipeline.submit_with_receipt(&first)?;
+        pipeline.drop_metrics_table_for_test()?;
+        let pause = pipeline.pause_worker_for_test()?;
+        let refusal = pipeline
+            .submit(&second)
+            .expect_err("byte pressure must refuse the new batch");
+        assert!(matches!(
+            refusal,
+            StorageError::InFlightBytesExhausted { tick: 92, .. }
+        ));
+        assert_eq!(pipeline.inflight_bytes(), bytes);
+        pause.release();
+
+        let error = pipeline
+            .shutdown()
+            .expect_err("the pressure drain must fail closed");
+        let StorageError::Worker(worker_error) = error else {
+            panic!("expected the original worker error");
+        };
+        assert!(matches!(
+            &worker_error,
+            StorageWorkerError::Database {
+                operation: StorageOperation::Flush,
+                commit_state: FailureCommitState::RolledBack,
+                ..
+            }
+        ));
+        let snapshot = pipeline.analytics_provider().snapshot();
+        assert!(snapshot.stopped);
+        assert_eq!(
+            snapshot.last_failure.as_deref(),
+            Some(&worker_error.status())
+        );
+        assert_eq!(snapshot.watermarks.admitted, Some(admitted.batch_id));
+        assert_eq!(snapshot.watermarks.applied, None);
+        assert_eq!(snapshot.watermarks.durable, None);
+        assert_eq!(snapshot.committed_tick, None);
+        assert_eq!(pipeline.inflight_bytes(), 0);
+        assert!(!pipeline.sink.budget_pressure_pending.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[test]
     fn world_persistence_preserves_indeterminate_acknowledgement_loss()
     -> Result<(), Box<dyn std::error::Error>> {
         let (tx, rx) = xchan::bounded(1);
@@ -44653,6 +51623,7 @@ mod tests {
             budget: PayloadBudget::default(),
             inflight_bytes: Arc::new(AtomicUsize::new(0)),
             inflight_narrative_bytes: Arc::new(AtomicUsize::new(0)),
+            budget_pressure_pending: Arc::new(AtomicBool::new(false)),
         };
         let worker = thread::spawn(move || -> Result<(), std::io::Error> {
             match rx
@@ -44692,6 +51663,7 @@ mod tests {
             budget: PayloadBudget::default(),
             inflight_bytes: Arc::new(AtomicUsize::new(0)),
             inflight_narrative_bytes: Arc::new(AtomicUsize::new(0)),
+            budget_pressure_pending: Arc::new(AtomicBool::new(false)),
         };
         let started = Instant::now();
         let error = sink
@@ -44720,6 +51692,7 @@ mod tests {
             budget: PayloadBudget::default(),
             inflight_bytes: Arc::new(AtomicUsize::new(0)),
             inflight_narrative_bytes: Arc::new(AtomicUsize::new(0)),
+            budget_pressure_pending: Arc::new(AtomicBool::new(false)),
         };
         let admission = Arc::clone(&sink.admission);
         let guard = admission.lock().expect("test admission gate");
@@ -45892,12 +52865,16 @@ mod tests {
             count: 2,
         };
 
-        provider.publish_barrier_snapshot(
-            &[island0, island1],
-            std::slice::from_ref(&arc),
-            Some(42),
-            100,
-            22,
+        provider.publish_committed(
+            PendingAnalytics {
+                tick: 100,
+                agent_count: 22,
+                readings: Arc::from([]),
+                islands: Arc::from([island0, island1]),
+                migration_arcs: Arc::from([arc.clone()]),
+                barrier_epoch: Some(42),
+            },
+            PersistenceWatermarks::default(),
         );
 
         let published = provider.snapshot();
@@ -45915,13 +52892,19 @@ mod tests {
     }
 
     #[test]
-    fn storage_persist_barrier_updates_attached_analytics_provider() {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one barrier fixture covers admission, conflicting retries, application and durable publication"
+    )]
+    fn storage_persist_barrier_publishes_only_applied_analytics() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("archipelago_analytics.sqlite");
         let mut storage =
             Storage::create_unattributed_file(path.to_str().unwrap()).expect("create storage");
         let analytics = AnalyticsSnapshotProvider::empty();
         storage.attach_analytics_provider(analytics.clone());
+        let initial = analytics.snapshot();
+        assert_eq!(initial.run_id, Some(storage.run_id));
 
         let batch0 = PersistenceBatch {
             summary: TickSummary {
@@ -45987,11 +52970,43 @@ mod tests {
         storage
             .persist_barrier_with_migrations(
                 &[(IslandId(0), &batch0), (IslandId(1), &batch1)],
-                &[migration],
+                std::slice::from_ref(&migration),
             )
             .expect("persist barrier");
+        let admission = storage.persistence_watermarks().expect("admitted barrier");
+        assert!(admission.admitted.is_some());
+        assert_eq!(admission.applied, None);
+        assert_eq!(admission.durable, None);
+        assert!(Arc::ptr_eq(&initial, &analytics.snapshot()));
+        assert!(storage.island_sparklines.is_empty());
 
+        storage
+            .persist_barrier_with_migrations(
+                &[(IslandId(1), &batch1), (IslandId(0), &batch0)],
+                std::slice::from_ref(&migration),
+            )
+            .expect("identical admitted retry");
+        assert_eq!(storage.pending_barrier_analytics.len(), 1);
+        assert!(Arc::ptr_eq(&initial, &analytics.snapshot()));
+
+        let mut conflicting = batch1.clone();
+        conflicting.summary.total_energy += 1.0;
+        assert_invalid_data_context(
+            storage.persist_barrier_with_migrations(
+                &[(IslandId(0), &batch0), (IslandId(1), &conflicting)],
+                std::slice::from_ref(&migration),
+            ),
+            "storage_batch_ledger.payload_digest",
+        );
+        assert!(Arc::ptr_eq(&initial, &analytics.snapshot()));
+        assert!(storage.island_sparklines.is_empty());
+
+        storage.flush().expect("apply retained barrier");
         let snap = analytics.snapshot();
+        assert_eq!(snap.watermarks.admitted, admission.admitted);
+        assert_eq!(snap.watermarks.applied, admission.admitted);
+        assert_eq!(snap.watermarks.durable, None);
+        assert!(storage.pending_barrier_analytics.is_empty());
         assert_eq!(snap.committed_tick, Some(1));
         assert_eq!(snap.committed_agent_count, Some(80));
         assert_eq!(snap.barrier_epoch, Some(7));
@@ -46011,6 +53026,158 @@ mod tests {
                 count: 1,
             }
         );
+
+        storage
+            .persist_barrier_with_migrations(
+                &[(IslandId(0), &batch0), (IslandId(1), &batch1)],
+                std::slice::from_ref(&migration),
+            )
+            .expect("identical applied retry");
+        assert!(Arc::ptr_eq(&snap, &analytics.snapshot()));
+        let durable = storage.flush_with_watermarks().expect("finalize barrier");
+        assert_eq!(durable.durable, admission.admitted);
+        let finalized = analytics.snapshot();
+        assert_eq!(finalized.watermarks, durable);
+        assert_eq!(finalized.committed_tick, snap.committed_tick);
+        assert_eq!(finalized.islands, snap.islands);
+    }
+
+    #[test]
+    fn rolled_back_barrier_preserves_analytics_and_recovers_bounded_island_histories()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("barrier-analytics-rollback-recovery");
+        let path_string = path.to_string_lossy().into_owned();
+        let mut storage =
+            Storage::create_unattributed_file_with_thresholds(&path_string, 1, 1, 1, 1)?;
+        let analytics = storage.analytics_provider();
+        for tick in 1..=33 {
+            let mut first = sample_batch(tick, 1.0);
+            first.summary.agent_count = usize::try_from(tick)?;
+            let mut second = sample_batch(tick, 2.0);
+            second.summary.agent_count = usize::try_from(tick * 10)?;
+            storage.persist_barrier(&[(IslandId(0), &first), (IslandId(1), &second)])?;
+        }
+        storage.flush_with_watermarks()?;
+        let committed = analytics.snapshot();
+        assert_eq!(committed.committed_tick, Some(33));
+        assert_eq!(committed.committed_agent_count, Some(363));
+        assert_eq!(
+            committed.islands[0].sparkline.len(),
+            ISLAND_SPARKLINE_CAPACITY
+        );
+        assert_eq!(committed.islands[0].sparkline[0], 2.0);
+        assert_eq!(committed.islands[1].sparkline[0], 20.0);
+
+        let mut next_zero = sample_batch(34, 2.0);
+        next_zero.epoch = 17;
+        next_zero.summary.agent_count = 13;
+        let mut next_one = sample_batch(34, 3.0);
+        next_one.epoch = 17;
+        next_one.summary.agent_count = 29;
+        arm_host_journal_fault(&path_string, HostJournalFaultPoint::PersistenceAfterTicks);
+        let error = storage
+            .persist_barrier(&[(IslandId(1), &next_one), (IslandId(0), &next_zero)])
+            .expect_err("injected application failure");
+        assert!(matches!(
+            error,
+            StorageError::Transaction {
+                commit_state: FailureCommitState::RolledBack,
+                ..
+            }
+        ));
+        assert!(Arc::ptr_eq(&committed, &analytics.snapshot()));
+        let row = storage.connection()?.query_row_with_params(
+            "SELECT MAX(tick) FROM tick_summaries WHERE run_id = ?1",
+            &[sqlite_run_id(storage.run_id)],
+        )?;
+        assert_eq!(decode::<i64>(&row, 0, "test.max_tick")?, 33);
+        assert_eq!(
+            storage.island_sparklines[&0].len(),
+            ISLAND_SPARKLINE_CAPACITY
+        );
+        assert_eq!(
+            storage.island_sparklines[&1].len(),
+            ISLAND_SPARKLINE_CAPACITY
+        );
+        let admitted = storage.persistence_watermarks()?.admitted;
+        assert_ne!(admitted, committed.watermarks.applied);
+        storage.abandon_after_error();
+
+        let mut recovered = StoragePipeline::recover_existing(&path_string)?;
+        let restored = recovered.analytics_provider().snapshot();
+        assert_eq!(restored.committed_tick, Some(34));
+        assert_eq!(restored.committed_agent_count, Some(42));
+        assert_eq!(restored.barrier_epoch, Some(17));
+        assert_eq!(restored.watermarks.applied, admitted);
+        assert_eq!(restored.watermarks.durable, admitted);
+        assert_eq!(restored.islands.len(), 2);
+        assert_eq!(restored.islands[0].island_id, 0);
+        assert_eq!(restored.islands[0].agent_count, 13);
+        assert_eq!(restored.islands[1].island_id, 1);
+        assert_eq!(restored.islands[1].agent_count, 29);
+        let expected_zero: Vec<f32> = (3..=33).map(|count| count as f32).chain([13.0]).collect();
+        let expected_one: Vec<f32> = (3..=33)
+            .map(|count| (count * 10) as f32)
+            .chain([29.0])
+            .collect();
+        assert_eq!(
+            restored.islands[0].sparkline.as_ref(),
+            expected_zero.as_slice()
+        );
+        assert_eq!(
+            restored.islands[1].sparkline.as_ref(),
+            expected_one.as_slice()
+        );
+        recovered.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_analytics_distinguishes_single_world_and_configured_single_island()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use scriptbots_runtime::{Archipelago, ArchipelagoConfig, IslandSpec, Topology};
+
+        for is_archipelago in [false, true] {
+            let path = temp_db_path("analytics-single-island-recovery");
+            let path_string = path.to_string_lossy().into_owned();
+            let mut storage = Storage::create_unattributed_file(&path_string)?;
+            if is_archipelago {
+                let config = ScriptBotsConfig {
+                    world_width: 64,
+                    world_height: 64,
+                    food_cell_size: 16,
+                    closed: true,
+                    ..ScriptBotsConfig::default()
+                };
+                let archipelago = Archipelago::new(ArchipelagoConfig {
+                    islands: vec![IslandSpec::new(IslandId(0), "singleton", config)],
+                    topology: Topology::Ring,
+                    barrier_interval: std::num::NonZeroU64::MIN,
+                    master_seed: 0x16_29_07,
+                    host_options: HostCoreOptions::default(),
+                    migration: None,
+                })?;
+                storage.persist_islands(&archipelago.islands().cloned().collect::<Vec<_>>())?;
+            }
+            let batch = sample_batch(1, 1.0);
+            if is_archipelago {
+                storage.persist_barrier(&[(IslandId(0), &batch)])?;
+            } else {
+                storage.persist(&batch)?;
+            }
+            storage.close()?;
+
+            let mut recovered = StoragePipeline::recover_existing(&path_string)?;
+            let snapshot = recovered.analytics_provider().snapshot();
+            assert_eq!(snapshot.committed_tick, Some(1));
+            assert_eq!(snapshot.committed_agent_count, Some(1));
+            assert_eq!(snapshot.barrier_epoch, is_archipelago.then_some(3));
+            assert_eq!(snapshot.islands.len(), 1);
+            assert_eq!(snapshot.islands[0].island_id, 0);
+            assert_eq!(snapshot.islands[0].sparkline.as_ref(), &[1.0]);
+            recovered.shutdown()?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -46121,6 +53288,199 @@ mod tests {
         assert_eq!(cached.frames[0].population, 999);
         drop(reader);
         drop(storage);
+    }
+
+    #[test]
+    fn audio_islands_keep_separate_ticks_combat_and_cached_artifacts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("audio-island-scope");
+        let db = path.to_str().expect("UTF-8 test path");
+        let mut storage = Storage::create_unattributed_file_with_thresholds(db, 1, 1, 1, 1)?;
+        let run = storage.run_id();
+        let reader = StorageReader::open(db)?;
+        let batch = |tick, population, hits| {
+            let mut batch = sample_batch(tick, 1.0);
+            batch.summary.agent_count = population;
+            batch.events = vec![PersistenceEvent::new(
+                PersistenceEventKind::Custom("spike_hits".into()),
+                hits,
+            )];
+            batch
+        };
+        storage.persist_for_island(&batch(1, 3, 4), IslandId(0))?;
+        let mut legacy = reader.load_audio_timeline(1, 2)?;
+        legacy.frames[0].population = 47;
+        storage.record_audio_timeline(&legacy)?;
+        assert_eq!(reader.load_audio_timeline(1, 2)?, legacy);
+        let as_explicit = reader.load_audio_timeline_for_island(1, 2, Some(IslandId(0)))?;
+        assert_eq!(as_explicit.frames, legacy.frames);
+        assert_eq!(as_explicit.island_id, Some(0));
+        storage.record_audio_timeline(&as_explicit)?;
+        assert_eq!(reader.load_audio_timeline(1, 2)?, legacy);
+        legacy.frames[0].population += 1;
+        storage.record_audio_timeline(&legacy)?;
+        assert_eq!(reader.load_audio_timeline(1, 2)?, legacy);
+        assert_eq!(
+            reader
+                .load_audio_timeline_for_island(1, 2, Some(IslandId(0)))?
+                .frames,
+            legacy.frames
+        );
+
+        storage.persist_barrier(&[
+            (IslandId(0), &batch(2, 5, 2)),
+            (IslandId(13), &batch(2, 9, 7)),
+        ])?;
+        storage.persist_for_island(&batch(3, 6, 1), IslandId(0))?;
+        assert_invalid_data_context(
+            reader.load_audio_timeline(1, 2),
+            "audio_timeline.island_scope",
+        );
+        assert_invalid_data_context(
+            storage.record_audio_timeline(&legacy),
+            "audio_timeline.island_scope",
+        );
+        assert_invalid_data_context(
+            reader.load_audio_timeline_for_island(2, 4, Some(IslandId(13))),
+            "audio_timeline.gap",
+        );
+        assert_invalid_data_context(
+            reader.load_audio_timeline_for_island(1, 1, Some(IslandId(12))),
+            "audio_timeline.island_scope",
+        );
+        // A legacy run-wide cache cannot authenticate its island once this run is mixed.
+        assert_eq!(
+            reader
+                .load_audio_timeline_for_island(1, 2, Some(IslandId(0)))?
+                .frames[0]
+                .population,
+            3
+        );
+        let zero = reader.load_audio_timeline_for_island(2, 3, Some(IslandId(0)))?;
+        // Legacy combat aliases can coexist with the authoritative core spike counter.
+        storage.connection()?.execute_with_params(
+            "INSERT INTO events (run_id,tick,kind,count,island_id) VALUES (?1,2,'combat',7,13)",
+            &[sqlite_run_id(run)],
+        )?;
+        let mut other = reader.load_audio_timeline_for_island(2, 3, Some(IslandId(13)))?;
+        assert_eq!(
+            (zero.run_id, zero.island_id, zero.schema_version),
+            (run, Some(0), 2)
+        );
+        assert_eq!(
+            (zero.frames[0].population, zero.frames[0].spike_hits),
+            (5, 2)
+        );
+        assert_eq!(
+            (other.frames[0].population, other.frames[0].spike_hits),
+            (9, 7)
+        );
+        other.frames[0].population = 37;
+        storage.record_audio_timeline(&other)?;
+        storage.record_audio_timeline(&zero)?;
+        assert_eq!(
+            reader.load_audio_timeline_for_island(2, 3, Some(IslandId(13)))?,
+            other
+        );
+        assert_eq!(
+            reader.load_audio_timeline_for_island(2, 3, Some(IslandId(0)))?,
+            zero
+        );
+        assert!(!reader.connection()?.in_transaction());
+        Ok(())
+    }
+
+    #[test]
+    fn audio_artifact_refuses_wrong_provenance_payload_and_spatial_capacity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = temp_db_path("audio-cache-integrity");
+        let db = path.to_str().expect("UTF-8 test path");
+        let mut storage = Storage::create_unattributed_file_with_thresholds(db, 1, 1, 1, 1)?;
+        storage.persist(&sample_batch(1, 1.0))?;
+        let reader = StorageReader::open(db)?;
+        let timeline = reader.load_audio_timeline(1, 2)?;
+        storage.record_audio_timeline(&timeline)?;
+        let mut invalid = timeline.clone();
+        invalid.frames[0].spike_position_count = scriptbots_core::audio::MAX_SPATIAL_EVENTS + 1;
+        assert_invalid_data_context(
+            storage.record_audio_timeline(&invalid),
+            "audio_timeline.frames",
+        );
+        invalid = timeline.clone();
+        invalid.frames[0].mean_energy = f32::NAN;
+        assert_invalid_data_context(
+            storage.record_audio_timeline(&invalid),
+            "audio_timeline.frames",
+        );
+        assert_eq!(reader.load_audio_timeline(1, 2)?, timeline);
+
+        let mutate = |value: serde_json::Value| -> Result<(), Box<dyn std::error::Error>> {
+            let json = serde_json::to_string(&value)?;
+            let digest = format!("blake3:{}", blake3::hash(json.as_bytes()).to_hex());
+            storage.connection()?.execute_with_params(
+                "UPDATE artifacts SET metadata_json = ?1, size_bytes = ?2, content_digest = ?3
+                 WHERE run_id = ?4 AND artifact_id = 'audio_timeline:1:2'",
+                &[
+                    json.as_str().into(),
+                    i64::try_from(json.len())?.into(),
+                    digest.as_str().into(),
+                    sqlite_run_id(timeline.run_id),
+                ],
+            )?;
+            Ok(())
+        };
+        let canonical = serde_json::to_value(&timeline)?;
+        for (field, replacement) in [
+            (
+                "run_id",
+                serde_json::to_value(RunId::new(timeline.run_id.get() ^ 1))?,
+            ),
+            ("island_id", serde_json::json!(0)),
+            ("from_tick", serde_json::json!(0)),
+            ("to_tick", serde_json::json!(3)),
+            ("run_seed", serde_json::json!(99)),
+            ("tick_rate", serde_json::json!(30)),
+            ("mapper_version", serde_json::json!(99)),
+            ("schema_version", serde_json::json!(99)),
+            ("audio_config_digest", serde_json::json!("wrong")),
+        ] {
+            let mut wrong = canonical.clone();
+            wrong[field] = replacement;
+            mutate(wrong)?;
+            assert_invalid_data_context(
+                reader.load_audio_timeline(1, 2),
+                "audio_timeline.provenance",
+            );
+        }
+        let mut order = canonical.clone();
+        order["frames"][0]["tick"] = serde_json::json!(2);
+        mutate(order)?;
+        assert_invalid_data_context(reader.load_audio_timeline(1, 2), "audio_timeline.frames");
+        let mut missing = canonical.clone();
+        missing["frames"] = serde_json::json!([]);
+        mutate(missing)?;
+        assert_invalid_data_context(reader.load_audio_timeline(1, 2), "audio_timeline.frames");
+        mutate(serde_json::json!({}))?;
+        assert_invalid_data_context(reader.load_audio_timeline(1, 2), "audio_timeline.artifact");
+        mutate(canonical)?;
+        storage
+            .connection()?
+            .execute("UPDATE artifacts SET content_digest = 'bad' WHERE kind = 'audio_timeline'")?;
+        assert_invalid_data_context(reader.load_audio_timeline(1, 2), "audio_timeline.artifact");
+        assert!(!reader.connection()?.in_transaction());
+        assert_invalid_data_context(
+            reader.load_audio_timeline(0, u64::MAX),
+            "audio_timeline.to_tick",
+        );
+        assert_invalid_data_context(
+            reader.load_audio_timeline(0, u64::try_from(i64::MAX)?),
+            "audio_timeline.gap",
+        );
+        reader.connection()?.execute("BEGIN DEFERRED")?;
+        assert_invalid_data_context(reader.load_audio_timeline(1, 2), "audio_timeline.artifact");
+        assert!(reader.connection()?.in_transaction());
+        reader.connection()?.execute("ROLLBACK")?;
+        Ok(())
     }
 
     #[test]

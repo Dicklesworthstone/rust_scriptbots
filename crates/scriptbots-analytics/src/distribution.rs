@@ -1,20 +1,11 @@
 //! Native distribution characterization for offline analysis (bd-2z0.11.6 item 2).
 //!
-//! # What this is, and why it avoids special functions
+//! # Distribution shape and fit
 //!
-//! The distribution-report needs to say whether a metric's values look normal, and how they
-//! depart from it. The heavy way is to fit candidate distributions and run a Kolmogorov-Smirnov
-//! test — which needs the normal CDF, i.e. `erf`, i.e. a transcribed numerical approximation. This
-//! module takes the moment-based route instead: skewness, kurtosis, and the **Jarque-Bera** test,
-//! whose statistic is built from those moments and whose null distribution is exactly chi-square
-//! with two degrees of freedom. Chi-square(2) has a closed-form survival function —
-//! `P(X ≥ x) = exp(-x/2)` — so the p-value needs no special function at all. Every number here is
-//! a sum, a power, or a single `exp`; there is nothing to get subtly wrong in an approximation.
-//!
-//! That is deliberate: it is a portable, dependency-free normality assessment that needs neither
-//! `fsci`'s distribution zoo nor a hand-rolled `erf`. Full distribution fitting (lognormal/gamma +
-//! KS) is where `fsci` would earn its keep and is left for the adapter decision (bd-2z0.11.3);
-//! this covers the "is it normal, and how is it shaped" question natively.
+//! Jarque-Bera uses skewness and kurtosis to assess normality against an asymptotic
+//! chi-square(2) null, whose survival function is `exp(-x/2)`. Candidate families are
+//! ranked by Kolmogorov-Smirnov distance to their fitted CDFs. Since the candidate
+//! parameters come from the observed sample, those distances describe fit quality.
 //!
 //! # Purity
 //!
@@ -28,7 +19,7 @@
 use crate::stats::StatsError;
 use serde::{Deserialize, Serialize};
 
-/// Candidate distribution family fit with Kolmogorov-Smirnov goodness-of-fit statistics.
+/// Candidate distribution family with its descriptive Kolmogorov-Smirnov distance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CandidateFit {
     /// Family name: "normal", "lognormal", or "uniform".
@@ -40,8 +31,6 @@ pub struct CandidateFit {
     pub parameters: Vec<(String, f64)>,
     /// Kolmogorov-Smirnov test statistic D = sup |`F_n(x)` - F(x)|.
     pub ks_statistic: f64,
-    /// Stephens (1970) asymptotic p-value for the KS test.
-    pub ks_p_value: f64,
 }
 
 /// Bimodality assessment cross-checked against the online detector in `scriptbots-core::detect`.
@@ -110,8 +99,9 @@ impl DistributionSummary {
 /// asymptotic (large-sample) test — below four points it is meaningless, and it errors rather than
 /// return a number nobody should trust.
 ///
-/// A constant sample (zero variance) has no defined skewness or kurtosis; rather than divide by
-/// zero it returns those as `0.0`, `jb_p_value = 1.0`, and `degenerate = true`.
+/// A constant sample returns zero skewness and kurtosis, `jb_p_value = 1.0`, and
+/// `degenerate = true`. A nonconstant sample whose variance cannot be represented returns
+/// [`StatsError::Unrepresentable`].
 pub fn summarize(sample: &[f64]) -> Result<DistributionSummary, StatsError> {
     if sample.len() < 4 {
         return Err(StatsError::EmptySample {
@@ -124,30 +114,15 @@ pub fn summarize(sample: &[f64]) -> Result<DistributionSummary, StatsError> {
         });
     }
 
-    let n = sample.len() as f64;
-    let mean = sample.iter().sum::<f64>() / n;
-
-    let mut m2 = 0.0;
-    let mut m3 = 0.0;
-    let mut m4 = 0.0;
-    for &value in sample {
-        let d = value - mean;
-        let d2 = d * d;
-        m2 += d2;
-        m3 = d2.mul_add(d, m3);
-        m4 = d2.mul_add(d2, m4);
-    }
-    m2 /= n;
-    m3 /= n;
-    m4 /= n;
-
-    let std_dev = m2.sqrt();
-
-    // A constant sample: no shape. Report zeros and flag it rather than divide by zero.
-    if m2 == 0.0 {
+    let origin = sample[0];
+    let scale = sample
+        .iter()
+        .map(|&value| (value - origin).abs())
+        .fold(0.0, f64::max);
+    if scale == 0.0 {
         return Ok(DistributionSummary {
             n: sample.len(),
-            mean,
+            mean: origin,
             variance: 0.0,
             std_dev: 0.0,
             skewness: 0.0,
@@ -161,6 +136,43 @@ pub fn summarize(sample: &[f64]) -> Result<DistributionSummary, StatsError> {
         });
     }
 
+    let variance_out_of_range = StatsError::Unrepresentable {
+        what: "distribution variance",
+    };
+    if !scale.is_finite() {
+        return Err(variance_out_of_range);
+    }
+
+    // Center relative to an observation and take powers in normalized units. This
+    // preserves short spreads around large offsets and keeps the fourth moment in range.
+    let n = sample.len() as f64;
+    let mean_offset = sample
+        .iter()
+        .map(|&value| (value - origin) / scale)
+        .sum::<f64>()
+        / n;
+    let mean = mean_offset.mul_add(scale, origin);
+    let mut m2 = 0.0;
+    let mut m3 = 0.0;
+    let mut m4 = 0.0;
+    for &value in sample {
+        let d = (value - origin) / scale - mean_offset;
+        let d2 = d * d;
+        m2 += d2;
+        m3 = d2.mul_add(d, m3);
+        m4 = d2.mul_add(d2, m4);
+    }
+    m2 /= n;
+    m3 /= n;
+    m4 /= n;
+
+    let scaled_std_dev = scale * m2.sqrt();
+    let variance = scaled_std_dev * scaled_std_dev;
+    if variance == 0.0 || !variance.is_finite() {
+        return Err(variance_out_of_range);
+    }
+    let std_dev = variance.sqrt();
+
     let skewness = m3 / m2.powf(1.5);
     let excess_kurtosis = m4 / (m2 * m2) - 3.0;
     let jarque_bera =
@@ -170,14 +182,14 @@ pub fn summarize(sample: &[f64]) -> Result<DistributionSummary, StatsError> {
 
     let mut sorted = sample.to_vec();
     sorted.sort_by(f64::total_cmp);
-    let candidate_fits = fit_candidate_distributions(&sorted);
+    let candidate_fits = rank_candidate_distributions(&sorted, mean, std_dev);
     let best_fit = candidate_fits.first().cloned();
     let bimodality = evaluate_bimodality(sample);
 
     Ok(DistributionSummary {
         n: sample.len(),
         mean,
-        variance: m2,
+        variance,
         std_dev,
         skewness,
         excess_kurtosis,
@@ -201,27 +213,17 @@ pub fn normal_cdf(x: f64, mean: f64, std_dev: f64) -> f64 {
     }
 }
 
-/// One-sample Kolmogorov-Smirnov goodness-of-fit test against a continuous CDF.
-///
-/// Computes the supremum distance D = sup |`F_n(x)` - F(x)| between the empirical CDF
-/// and the theoretical CDF, along with the Stephens (1970) continuity-corrected asymptotic
-/// p-value from the Kolmogorov distribution.
-#[must_use]
-pub fn kolmogorov_smirnov_test<F>(sorted_sample: &[f64], cdf: F) -> (f64, f64)
+fn kolmogorov_smirnov_distance<F>(sorted_sample: &[f64], cdf: F) -> f64
 where
     F: Fn(f64) -> f64,
 {
-    let n = sorted_sample.len();
-    if n == 0 {
-        return (0.0, 1.0);
-    }
-    let n_f64 = n as f64;
+    let n = sorted_sample.len() as f64;
     let mut d_max = 0.0f64;
 
     for (i, &x) in sorted_sample.iter().enumerate() {
         let f_x = cdf(x).clamp(0.0, 1.0);
-        let d_plus = ((i + 1) as f64 / n_f64) - f_x;
-        let d_minus = f_x - (i as f64 / n_f64);
+        let d_plus = ((i + 1) as f64 / n) - f_x;
+        let d_minus = f_x - (i as f64 / n);
         if d_plus > d_max {
             d_max = d_plus;
         }
@@ -229,21 +231,45 @@ where
             d_max = d_minus;
         }
     }
+    d_max
+}
+
+/// One-sample Kolmogorov-Smirnov goodness-of-fit test against a continuous CDF.
+///
+/// Computes the supremum distance D = sup |`F_n(x)` - F(x)| between the empirical CDF
+/// and the theoretical CDF, along with the Stephens (1970) continuity-corrected asymptotic
+/// p-value from the Kolmogorov distribution. The p-value assumes independent observations
+/// and a CDF specified before observing the sample.
+#[must_use]
+pub fn kolmogorov_smirnov_test<F>(sorted_sample: &[f64], cdf: F) -> (f64, f64)
+where
+    F: Fn(f64) -> f64,
+{
+    if sorted_sample.is_empty() {
+        return (0.0, 1.0);
+    }
+    let d_max = kolmogorov_smirnov_distance(sorted_sample, cdf);
 
     // Stephens (1970) modified Kolmogorov statistic:
-    let sqrt_n = n_f64.sqrt();
+    let sqrt_n = (sorted_sample.len() as f64).sqrt();
     let z = (sqrt_n + 0.12 + 0.11 / sqrt_n) * d_max;
 
-    // Asymptotic p-value: P(K > z) = 2 * sum_{k=1..inf} (-1)^(k-1) * exp(-2 * k^2 * z^2)
     let p_value = if z <= 0.0 {
         1.0
+    } else if z < 1.0 {
+        // The equivalent lower-tail series converges quickly here, even as z tends to zero.
+        // At z = 1 the first omitted term is q^49, below 6e-27.
+        let q = (-std::f64::consts::PI.powi(2) / (8.0 * z * z)).exp();
+        let lower_tail = std::f64::consts::TAU.sqrt() * ((q + q.powi(9) + q.powi(25)) / z);
+        1.0 - lower_tail
     } else {
+        // P(K > z) = 2 * sum_{k=1..inf} (-1)^(k-1) * exp(-2 * k^2 * z^2).
         let mut sum = 0.0;
         let z2 = -2.0 * z * z;
         for k in 1..=100 {
             let k_f64 = f64::from(k);
             let term = (k_f64 * k_f64 * z2).exp();
-            if term < 1e-15 {
+            if term <= f64::EPSILON * sum {
                 break;
             }
             if k % 2 == 1 {
@@ -252,10 +278,10 @@ where
                 sum -= term;
             }
         }
-        (2.0 * sum).clamp(0.0, 1.0)
+        2.0 * sum
     };
 
-    (d_max, p_value)
+    (d_max, p_value.clamp(0.0, 1.0))
 }
 
 /// Fit candidate distributions (Normal, Lognormal, Uniform) and rank them by Kolmogorov-Smirnov statistic.
@@ -272,22 +298,25 @@ pub fn fit_candidate_distributions(sorted_sample: &[f64]) -> Vec<CandidateFit> {
         .sum::<f64>()
         / n;
     let sd = var.sqrt();
+    rank_candidate_distributions(sorted_sample, mean, sd)
+}
 
+fn rank_candidate_distributions(sorted_sample: &[f64], mean: f64, sd: f64) -> Vec<CandidateFit> {
     let mut fits = Vec::new();
 
     // 1. Normal
     if sd > 0.0 {
-        let (ks, p) = kolmogorov_smirnov_test(sorted_sample, |x| normal_cdf(x, mean, sd));
+        let distance = kolmogorov_smirnov_distance(sorted_sample, |x| normal_cdf(x, mean, sd));
         fits.push(CandidateFit {
             distribution: "normal".to_string(),
             parameters: vec![("mean".to_string(), mean), ("std_dev".to_string(), sd)],
-            ks_statistic: ks,
-            ks_p_value: p,
+            ks_statistic: distance,
         });
     }
 
     // 2. Lognormal (only when all observations are strictly positive)
     if sorted_sample.iter().all(|&x| x > 0.0) {
+        let n = sorted_sample.len() as f64;
         let log_values: Vec<f64> = sorted_sample.iter().map(|&x| x.ln()).collect();
         let log_mean = log_values.iter().sum::<f64>() / n;
         let log_var = log_values
@@ -297,16 +326,16 @@ pub fn fit_candidate_distributions(sorted_sample: &[f64]) -> Vec<CandidateFit> {
             / n;
         let log_sd = log_var.sqrt();
         if log_sd > 0.0 {
-            let (ks, p) =
-                kolmogorov_smirnov_test(sorted_sample, |x| normal_cdf(x.ln(), log_mean, log_sd));
+            let distance = kolmogorov_smirnov_distance(sorted_sample, |x| {
+                normal_cdf(x.ln(), log_mean, log_sd)
+            });
             fits.push(CandidateFit {
                 distribution: "lognormal".to_string(),
                 parameters: vec![
                     ("log_mean".to_string(), log_mean),
                     ("log_std_dev".to_string(), log_sd),
                 ],
-                ks_statistic: ks,
-                ks_p_value: p,
+                ks_statistic: distance,
             });
         }
     }
@@ -316,12 +345,11 @@ pub fn fit_candidate_distributions(sorted_sample: &[f64]) -> Vec<CandidateFit> {
     let max = sorted_sample[sorted_sample.len() - 1];
     if max > min {
         let span = max - min;
-        let (ks, p) = kolmogorov_smirnov_test(sorted_sample, |x| (x - min) / span);
+        let distance = kolmogorov_smirnov_distance(sorted_sample, |x| (x - min) / span);
         fits.push(CandidateFit {
             distribution: "uniform".to_string(),
             parameters: vec![("min".to_string(), min), ("max".to_string(), max)],
-            ks_statistic: ks,
-            ks_p_value: p,
+            ks_statistic: distance,
         });
     }
 
@@ -419,6 +447,31 @@ mod tests {
             "a right-tailed sample must have positive skewness; got {}",
             s.skewness
         );
+    }
+
+    #[test]
+    fn distribution_shape_survives_a_change_in_units() {
+        let sample = [0.0, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+        let reference = summarize(&sample).expect("reference scale");
+        for scale in [1e-100, 1e100] {
+            let summary = summarize(&sample.map(|value| value * scale)).expect("scaled sample");
+            assert!(!summary.degenerate);
+            assert!((summary.skewness - reference.skewness).abs() < 1e-12);
+            assert!((summary.excess_kurtosis - reference.excess_kurtosis).abs() < 1e-12);
+            assert!((summary.jb_p_value - reference.jb_p_value).abs() < 1e-12);
+            assert_eq!(
+                summary.best_fit.as_ref().map(|fit| &fit.distribution),
+                reference.best_fit.as_ref().map(|fit| &fit.distribution),
+            );
+        }
+    }
+
+    #[test]
+    fn nonconstant_sample_with_unrepresentable_variance_errors() {
+        for scale in [1e-200, 1e200] {
+            let sample = [0.0, 1.0, 2.0, 3.0].map(|value| value * scale);
+            assert!(summarize(&sample).is_err(), "sample scale {scale}");
+        }
     }
 
     #[test]
@@ -556,6 +609,29 @@ mod tests {
         let (bad_ks, bad_p) = kolmogorov_smirnov_test(&normal_sample, |x| (x + 3.0) / 6.0);
         assert!(bad_ks > ks, "mismatched CDF has higher KS distance");
         assert!(bad_p < 0.01, "mismatched CDF rejected by KS");
+    }
+
+    #[test]
+    fn ks_survival_is_near_one_for_a_nearly_exact_cdf() {
+        let n = 4_096;
+        let sample: Vec<_> = (0..n)
+            .map(|index| (f64::from(index) + 0.5) / f64::from(n))
+            .collect();
+        let (distance, probability) = kolmogorov_smirnov_test(&sample, |x| x);
+
+        assert_eq!(distance, 0.5 / f64::from(n));
+        assert!(probability > 0.999, "got {probability}");
+    }
+
+    #[test]
+    fn ks_survival_retains_a_representable_upper_tail() {
+        let (distance, probability) = kolmogorov_smirnov_test(&[0.0; 64], |x| x);
+
+        assert_eq!(distance, 1.0);
+        assert!(
+            probability > 0.0 && probability < 1e-50,
+            "got {probability}"
+        );
     }
 
     #[test]

@@ -49,7 +49,16 @@ const REQUIRED_REPORT_NAMES: &[&str] = &[
     "dynasty-communities",
     "interaction-centrality",
     "narrative-validate",
+    "receiver-hearing-response",
+    "resource-episodes",
 ];
+
+fn response_params() -> ReportParams {
+    ReportParams::from_pairs(
+        ["island_id=0", "agent_uid=1", "first_tick=1", "last_tick=128"].map(str::to_owned),
+    )
+    .expect("receiver report selection")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StageRecord {
@@ -490,6 +499,8 @@ fn test_analytics_e2e_full_pipeline_and_invariants() {
         let t_rep = Instant::now();
         let params = if *name == "compare-runs" {
             ReportParams::from_pairs([format!("treatment_db={ctrl_db}")]).expect("compare params")
+        } else if *name == "receiver-hearing-response" {
+            response_params()
         } else if *name == "narrative-validate" {
             ReportParams::from_pairs([
                 "window=30".to_string(),
@@ -514,10 +525,14 @@ fn test_analytics_e2e_full_pipeline_and_invariants() {
             "report '{name}' markdown must not be empty"
         );
         if *name == "narrative-validate" {
-            assert_eq!(output.schema_version, 2, "canonical evidence report schema");
+            assert_eq!(
+                output.schema_version,
+                scriptbots_analytics::NARRATIVE_VALIDATE_SCHEMA_VERSION,
+                "canonical evidence report schema"
+            );
         }
         if *name == "compare-runs" {
-            assert_eq!(output.schema_version, 2, "seed-level comparison schema");
+            assert_eq!(output.schema_version, 3, "run/island endpoint comparison schema");
             assert_eq!(output.machine["mode"], "descriptive_pair");
             assert_eq!(
                 output.machine["inference_status"],
@@ -957,7 +972,7 @@ fn test_analytics_e2e_full_pipeline_and_invariants() {
     let cx = ReaderCtx::open(&run_db).expect("reopen reader context");
     let hits = cx
         .reader
-        .search_narrative("drought", None, 10)
+        .search_narrative("drought", None, 10, None)
         .expect("search narrative for 'drought'");
     assert_eq!(hits.len(), 1, "drought search must find exactly 1 hit");
     assert_eq!(hits[0].tick(), Tick(100));
@@ -1104,6 +1119,7 @@ fn report_suite_on_a_real_seeded_simulation_matches_the_simulation_ground_truth(
     let sb_analyze = env!("CARGO_BIN_EXE_sb-analyze");
     for (name, _) in registry.list() {
         let params = match name {
+            "receiver-hearing-response" => response_params(),
             "compare-runs" => ReportParams::from_pairs([format!("treatment_db={treatment_db}")])
                 .expect("compare params"),
             "narrative-validate" => ReportParams::from_pairs([
@@ -1157,10 +1173,14 @@ fn report_suite_on_a_real_seeded_simulation_matches_the_simulation_ground_truth(
         assert_eq!(cli_json["report"], name);
         assert_eq!(cli_json["schema_version"], output.schema_version);
         if name == "narrative-validate" {
-            assert_eq!(output.schema_version, 2, "canonical evidence report schema");
+            assert_eq!(
+                output.schema_version,
+                scriptbots_analytics::NARRATIVE_VALIDATE_SCHEMA_VERSION,
+                "canonical evidence report schema"
+            );
         }
         if name == "compare-runs" {
-            assert_eq!(output.schema_version, 2, "seed-level comparison schema");
+            assert_eq!(output.schema_version, 3, "run/island endpoint comparison schema");
             assert_eq!(output.machine["mode"], "descriptive_pair");
             assert_eq!(
                 output.machine["inference_status"],

@@ -38,6 +38,8 @@ and CI feedback are not release evidence. See `docs/wasm/` for the roadmap.
 The crate exposes the following wasm-bindgen surface:
 
 - `default_init_options() -> JsValue` — returns the JSON-serialisable `InitOptions` structure with defaults applied.
+- `default_config() -> JsValue` — returns the full default scientific configuration as a plain JavaScript object for applying scenario overrides.
+- `SimHandle::canvasFrame() -> JsValue` reads the same immutable live publication as `frame()` without rebuilding the environment projection. Load terrain with `frame()` first.
 - `init_sim(options: JsValue) -> SimHandle` — constructs a simulation using the supplied options. Recognised fields include:
   - `population` (usize): initial spawn count (defaults to 64).
   - `seed` (u64): explicit RNG seed. It overrides `config.rng_seed`; when omitted,
@@ -45,6 +47,9 @@ The crate exposes the following wasm-bindgen surface:
     and records an entropy seed before creating the world.
   - `world_width` / `world_height`: override the world dimensions (pixels).
   - `config`: optional full `ScriptBotsConfig` override (rarely needed; defaults are usually sufficient).
+  - `preserve_population_config`: keep the supplied scenario's scheduled population
+    replenishment. By default the browser starts with a fixed founder cohort and
+    disables automatic population injection.
   - `snapshot_format`: `"json"` (default) or `"binary"` (Postcard-encoded `Uint8Array`).
   - `default_brain`: `"mlp"`, `"dwraon"`, or `"assembly"` to bind agents to a
     versioned, heritable brain family during seeding. Omitting the brain choices
@@ -63,6 +68,12 @@ The crate exposes the following wasm-bindgen surface:
   the host's bounded automatic catch-up policy; invalid/backwards time or a
   nanosecond receipt beyond JavaScript's safe-integer range refuses before work.
   This is a scheduling entry point, never a render callback.
+- `SimHandle::ownerStatus() -> JsValue` — reads canonical health, lifecycle and
+  drive interest without driving or polling receipts. The versioned status carries
+  exact decimal-string publication identities and typed scientific, journal or
+  protocol faults. A completed fault may still report `draining`; subsequent
+  `drive` calls settle its retained evidence at the frozen clock boundary before
+  returning the original terminal fault. Read-only frames remain available.
 - `SimHandle::setSpeed(multiplier: number) -> JsValue` — atomically sets speed
   and pause state through one canonical host command in `0..=32`, returning its
   two-axis status. Zero pauses; positive values resume a paused owner.
@@ -255,6 +266,31 @@ pages have no hard real-time guarantee. The receipt exposes skipped opportunitie
 Full packaged-browser/DSR acceptance remains with `bd-2z0.12.3` and `bd-azi3`;
 native unit tests alone do not establish browser scheduling or durability.
 
+When automatic playback faults, the demo displays the completed tick and fault
+diagnostic immediately. It keeps the owner alive to settle journal receipts,
+then stops its simulation timer while rendering and inspection remain usable.
+Playback and new saves stop; existing browser saves and prior recovery errors
+remain intact. Load a saved continuation, restore recovery, or explicitly reset
+to start another world. A failed replacement preserves the faulted world. A
+connected remote host uses its own controls independently of a retained local fault.
+
+Remote mode observes owner health separately from its WebSocket connection. The
+browser reads `/api/v1/owner/status` with its negotiated `X-ScriptBots-Session`
+header, preserving the session, completed tick and revision counters as exact
+decimal strings. One status request at a time runs at most once per second while
+the page is visible, with a two-second deadline and a 16 KiB response limit.
+The endpoint uses the existing authority, origin and session guards and reads
+one immutable owner publication without advancing the world.
+
+Live playback, intervention submission and new checkpoint saves require a current
+successful observation of a running, healthy or blocked owner. Faulted, stopping,
+stopped and unavailable observations disable those writes; the connection state
+remains distinct. The last observed fault stays visible during a failed read, and
+diagnostic truncation is explicit. Receipt/history reads, inspection and transfer
+of existing saved scientific checkpoints remain available. Studies of saved cuts
+retain their independent lifecycle controls. A fault does not itself establish
+that the owner's shutdown or journal drain has completed.
+
 The demo starts with **MLP**, with canonical inherited genomes and evaluator
 state. **Brain for new worlds** also offers DWRAON, experimental Assembly, Mixed,
 Unbound and the legacy Wander movement demo; the choice takes effect on Reset.
@@ -368,3 +404,54 @@ The same surfaces work against the connected native owner. Its HTTP endpoints ar
 `after_seq` and `limit`. Preserve decimal strings for 64-bit source identities and
 counters, and the canonical 32-character hexadecimal command ID. Request and
 response sizes, owner work, page size and browser read time are bounded.
+
+## Whole-experiment comparisons
+
+Connect to a native server and open **Matched-seed experiments**. Create or reopen
+a retained experiment with 2–8 arms, then refresh its observed status once all
+runs have completed. Under **Whole-experiment report**, choose the baseline arm and
+the endpoint metrics, review the displayed comparison scope, and press
+**Compare whole experiment**. The report compares every other declared arm with
+that baseline, using the complete common seed cohort. Each distinct matched seed
+contributes one pair; agents and repeated ticks are not independent observations.
+
+The eight available terminal metrics are `alive_agents`, `total_energy`,
+`average_energy`, `average_health`, `mean_age`, `max_age`, `max_generation`, and
+`total_food`. One request produces the complete challenger-by-metric matrix:
+up to seven challengers and eight metrics, or 56 comparisons. The native analysis
+applies one Benjamini–Hochberg correction across that whole requested matrix.
+Changing the baseline or endpoints and requesting another report defines another
+correction family; separate requests do not share a correction.
+
+Each row reports challenger minus baseline, its individual 95% interval, paired
+effect, raw and adjusted p-values, and server decision. Larger values alone do
+not imply better fitness. The report identifies the p-value procedure, number of
+sign assignments, bootstrap settings, exact seeds, plan digest, and observed
+status generation. With only one seed, it shows descriptive differences and
+explicitly unavailable inference. The nominal false-discovery threshold does not
+remove the dependence introduced by shared controls; the intervals are individual,
+not simultaneous. Sign-flip inference assumes independent seed differences that
+are symmetric about zero under the null.
+
+The existing **Paired endpoint comparison** still compares two completed arms and
+one metric through `POST /api/v1/experiments/{id}/compare`. The whole-experiment
+view makes one read-only request to
+`POST /api/v1/experiments/{id}/compare-family`, with `baseline_variant`,
+`challenger_variants`, and `metrics`. It accepts only a complete response with the
+requested arm and metric order and common experiment, plan, generation, endpoint,
+and exact seed provenance. It also checks that the reported adjusted p-values
+agree with the declared joint correction. The 4 KiB request and 256 KiB response
+limits apply alongside the existing connection, owner-session, and timeout guards.
+
+Editing the controls leaves the **last observed** report labelled with its own
+baseline and scope. Failed retries preserve that observation; a different source
+or observed status generation clears it. **Export browser observation JSON**
+includes the observed status, paired comparison, and complete family report, plus
+the matching admitted request when this tab still retains it. The export preserves
+full-width seeds as decimal strings and is separate from the server's run bundles.
+
+Official DSR JavaScript module tests and syntax checks cover the family protocol,
+controller, view, export, and transport, including the maximum matrix and stale
+source rejection. This is module-level validation with controlled responses and
+DOM doubles; it does not establish a packaged-browser/WASM end-to-end run or close
+the separate browser qualification requirements above.

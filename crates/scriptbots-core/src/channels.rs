@@ -506,11 +506,15 @@ pub trait OutputsExt {
 
     /// Peak commanded wheel effort in normalized actuator space.
     ///
-    /// This deliberately excludes physical displacement and boost-scaled wheel speed.
+    /// This deliberately excludes physical displacement and boost-scaled wheel speed. Clamping
+    /// keeps a -0 output, so the two wheels can tie at opposite-signed zeros; the portable max
+    /// gives that tie the browser build's sign (bd-hbf6).
     #[must_use]
     fn peak_wheel_output(&self) -> f32 {
-        self.channel_clamped(OutputChannel::WheelLeft)
-            .max(self.channel_clamped(OutputChannel::WheelRight))
+        crate::portable_max(
+            self.channel_clamped(OutputChannel::WheelLeft),
+            self.channel_clamped(OutputChannel::WheelRight),
+        )
     }
 
     /// Whether the brain is requesting boost.

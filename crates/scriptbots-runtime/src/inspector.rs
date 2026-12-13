@@ -11,8 +11,8 @@ use scriptbots_core::genome_diff::{
 use scriptbots_core::{
     AgentUid, BrainActivations, BrainActivitySource, BrainGenomeDerivation, BrainGenomeEnvelope,
     BrainInspectionBuildStats, BrainInspectionLimits, BrainInspectionUnavailable,
-    BrainProtocolError, INPUT_SIZE, MutationRates, OUTPUT_SIZE, SelectedBrainTelemetryOutcome,
-    TraitModifiers, WorldState,
+    BrainProtocolError, INPUT_SIZE, MutationRates, NUM_EYES, OUTPUT_SIZE,
+    SelectedBrainTelemetryOutcome, TraitModifiers, WorldState,
 };
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -698,6 +698,8 @@ pub struct AgentInspection {
     pub brain_bound: bool,
     /// Current energy reserve.
     pub energy: f32,
+    /// Net food and energy change during the inspected tick.
+    pub food_delta: f32,
     /// Accumulated net food/energy balance, including losses and outgoing sharing.
     pub food_balance_total: f32,
     /// Diet on the carnivore (0) to herbivore (1) axis.
@@ -720,6 +722,10 @@ pub struct AgentInspection {
     pub mutation_rates: MutationRates,
     /// Inherited sensory and physiology multipliers.
     pub trait_modifiers: TraitModifiers,
+    /// Aim relative to the creature's heading, in radians.
+    pub eye_direction: [f32; NUM_EYES],
+    /// Angular radius of each eye's field of view, in radians.
+    pub eye_fov: [f32; NUM_EYES],
     /// Recorded inputs in canonical channel order.
     pub sensors: [InspectionChannel; INPUT_SIZE],
     /// Recorded brain outputs in canonical actuator order.
@@ -738,6 +744,7 @@ impl From<AgentInspectorData> for AgentInspection {
             brain: value.brain_descriptor.chars().take(256).collect(),
             brain_bound: value.brain_bound,
             energy: value.physiology.energy,
+            food_delta: value.physiology.food_delta,
             food_balance_total: value.life.food_balance_total,
             herbivore_tendency: value.physiology.herbivore_tendency,
             temperature_preference: value.physiology.temperature_preference,
@@ -749,6 +756,8 @@ impl From<AgentInspectorData> for AgentInspection {
             lineage: value.life.lineage.map(|uid| uid.map(|uid| uid.to_string())),
             mutation_rates: value.mutation_rates,
             trait_modifiers: value.trait_modifiers,
+            eye_direction: value.eye_direction,
+            eye_fov: value.eye_fov,
             sensors: std::array::from_fn(|index| InspectionChannel {
                 name: SENSOR_LAYOUT[index].name,
                 value: value.sensors[index],

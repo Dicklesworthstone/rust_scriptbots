@@ -12,8 +12,11 @@ use std::{
     path::PathBuf,
 };
 
+mod resume;
+
 pub use execution::{
-    MatchRunReport, enforce_no_config_drift, run_match, run_tournament, run_tournament_with_jobs,
+    MatchRunReport, PreparedTournament, enforce_no_config_drift, run_match, run_tournament,
+    run_tournament_with_jobs,
 };
 pub use leaderboard::{
     ExcludedRunRecord, ExclusionReason, LeaderboardCheckError, LeaderboardPipelineOutcome,
@@ -24,9 +27,9 @@ pub use leaderboard::{
 };
 pub use rating::{
     AxisRatingOutcome, AxisRatings, BtPrior, FamilyRating, InferenceStatus, OrderEffectReport,
-    PairwiseComparison, PairwiseResult, PairwiseVerdict, RatingAxis, RatingError, RatingOptions,
-    RatingTable, analyze_order_effect, elo_to_theta, fit_bradley_terry, rate_reports,
-    rate_tournament, reduce_pairwise, theta_to_elo,
+    PairwiseComparison, PairwiseResult, PairwiseVerdict, PositionContrast, RatingAxis, RatingError,
+    RatingOptions, RatingTable, analyze_order_effect, elo_to_theta, fit_bradley_terry,
+    rate_reports, rate_tournament, reduce_pairwise, theta_to_elo,
 };
 
 /// Largest match count one spec may emit (orders × seeds).
@@ -70,7 +73,7 @@ pub enum OrderPolicy {
 pub struct MatchId(pub u64);
 
 /// One deterministic, auditable match assignment.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatchPlan {
     pub match_id: MatchId,
     /// Root spec seed this match derives from.
@@ -96,8 +99,163 @@ pub struct FamilyOutcome {
     pub max_lineage_depth: u32,
     /// First tick on which the family had no live agents.
     pub extinct_at: Option<u64>,
-    /// Reserved for the novelty archive.
+    /// Cumulative eligible behavioral cells visited by this arm divided by the
+    /// configured grid's total cells. Unavailable when disabled or unobserved.
     pub novelty_coverage: Option<f64>,
+}
+
+/// Versioned observations supporting one arm's behavioral-coverage score.
+///
+/// Coverage counts every eligible observed cell, including cells whose agent
+/// never became the global archive's winning elite and cells visited by agents
+/// that later died. It is not a k-nearest-neighbor novelty score or an elite share.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BehaviorCoverageEvidence {
+    pub schema_version: u16,
+    pub space: scriptbots_core::BehaviorSpaceV0,
+    pub sample_interval_ticks: u64,
+    pub min_lifetime_ticks: u32,
+    pub sampled_boundaries: u64,
+    pub eligible_observations: u64,
+    pub occupied_cells: u64,
+    pub total_cells: u64,
+}
+
+impl BehaviorCoverageEvidence {
+    const SCHEMA_VERSION: u16 = 1;
+
+    fn from_config(config: &scriptbots_core::ScriptBotsConfig) -> Result<Self, String> {
+        config
+            .archive_space
+            .validate_with_cap(config.archive_max_cells)
+            .map_err(|error| format!("invalid behavioral coverage space: {error}"))?;
+        if config.archive_interval == 0 {
+            return Err("behavioral coverage sample interval must be positive".to_owned());
+        }
+        let evidence = Self {
+            schema_version: Self::SCHEMA_VERSION,
+            space: config.archive_space.clone(),
+            sample_interval_ticks: config.archive_interval,
+            min_lifetime_ticks: config.archive_min_lifetime_ticks,
+            sampled_boundaries: 0,
+            eligible_observations: 0,
+            occupied_cells: 0,
+            total_cells: config
+                .archive_space
+                .total_cells()
+                .map_err(|error| format!("behavioral coverage cell count: {error}"))?,
+        };
+        evidence.validate(0)?;
+        Ok(evidence)
+    }
+
+    /// Observed coverage; no eligible samples must not become a fabricated zero.
+    #[must_use]
+    pub fn coverage(&self) -> Option<f64> {
+        if self.eligible_observations == 0 || self.total_cells == 0 {
+            None
+        } else {
+            let occupied = u32::try_from(self.occupied_cells).ok()?;
+            let total = u32::try_from(self.total_cells).ok()?;
+            Some(f64::from(occupied) / f64::from(total))
+        }
+    }
+
+    /// Why a configured coverage measurement cannot supply a rating value.
+    #[must_use]
+    pub const fn unavailable_reason(&self) -> Option<&'static str> {
+        if self.eligible_observations == 0 {
+            Some("no eligible behavioral observations at the configured archive cadence")
+        } else {
+            None
+        }
+    }
+
+    fn matches_config(&self, config: &scriptbots_core::ScriptBotsConfig) -> bool {
+        config.archive_enabled
+            && self.space == config.archive_space
+            && self.sample_interval_ticks == config.archive_interval
+            && self.min_lifetime_ticks == config.archive_min_lifetime_ticks
+    }
+
+    fn same_sampling(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version
+            && self.space == other.space
+            && self.sample_interval_ticks == other.sample_interval_ticks
+            && self.min_lifetime_ticks == other.min_lifetime_ticks
+            && self.sampled_boundaries == other.sampled_boundaries
+            && self.total_cells == other.total_cells
+    }
+
+    fn validate(&self, ticks: u64) -> Result<(), String> {
+        if self.schema_version != Self::SCHEMA_VERSION
+            || self.space.version != scriptbots_core::map_elites::BEHAVIOR_SPACE_SCHEMA_VERSION_V0
+        {
+            return Err("unsupported behavioral coverage evidence or space version".to_owned());
+        }
+        self.space
+            .validate()
+            .map_err(|error| format!("invalid behavioral coverage space: {error}"))?;
+        let cells = self
+            .space
+            .total_cells()
+            .map_err(|error| format!("behavioral coverage cell count: {error}"))?;
+        if self.sample_interval_ticks == 0
+            || self.total_cells != cells
+            || self.sampled_boundaries != ticks / self.sample_interval_ticks
+            || self.occupied_cells > cells
+            || self.occupied_cells > self.eligible_observations
+            || (self.eligible_observations == 0) != (self.occupied_cells == 0)
+            || ((self.sampled_boundaries == 0 || u64::from(self.min_lifetime_ticks) > ticks)
+                && self.eligible_observations != 0)
+        {
+            return Err("behavioral coverage counters disagree with their sampling contract".to_owned());
+        }
+        Ok(())
+    }
+}
+
+fn validate_behavior_coverage(
+    evidence: Option<&BehaviorCoverageEvidence>,
+    coverage: Option<f64>,
+    ticks: u64,
+) -> Result<(), String> {
+    let expected = if let Some(evidence) = evidence {
+        evidence.validate(ticks)?;
+        evidence.coverage()
+    } else {
+        None
+    };
+    if coverage.map(f64::to_bits) != expected.map(f64::to_bits) {
+        return Err("novelty coverage does not match its behavioral observation evidence".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_report_behavior_coverage(report: &MatchRunReport) -> Result<(), String> {
+    if !report.behavior_coverage.is_empty()
+        && report
+            .behavior_coverage
+            .keys()
+            .map(BrainKind::as_str)
+            .collect::<BTreeSet<_>>()
+            != report.outcome.per_family.keys().map(String::as_str).collect()
+    {
+        return Err("behavioral coverage evidence does not cover the entered arm matrix".to_owned());
+    }
+    let reference = report.behavior_coverage.values().next();
+    for (family, outcome) in &report.outcome.per_family {
+        let evidence = report.behavior_coverage.get(&BrainKind::from(family.clone()));
+        validate_behavior_coverage(evidence, outcome.novelty_coverage, report.outcome.ticks_run)
+            .map_err(|reason| format!("arm {family}: {reason}"))?;
+        if let (Some(reference), Some(evidence)) = (reference, evidence) {
+            if !reference.same_sampling(evidence) {
+                return Err("arms disagree on behavioral coverage sampling".to_owned());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Typed per-match result.
@@ -147,6 +305,8 @@ pub enum TournamentError {
     ZeroTicks,
     #[error("cohort size must be at least 1")]
     EmptyCohort,
+    #[error("tournament behavioral coverage refused: {reason}")]
+    BehaviorCoverage { reason: String },
     #[error("family {family} is entered more than once")]
     DuplicateFamilies { family: String },
     #[error("tournament family {family:?} is unavailable: {reason}")]
@@ -176,10 +336,44 @@ pub enum TournamentError {
         rerun_digest: String,
         results_digest: String,
     },
+    #[error(
+        "tournament terminal-world reproducibility check failed for match {match_id:016x}: differing lanes {differing_lanes:?}; verification digest {verification_digest}, primary digest {primary_digest}"
+    )]
+    TerminalReproducibility {
+        match_id: u64,
+        differing_lanes: Vec<String>,
+        primary_digest: String,
+        verification_digest: String,
+    },
     #[error("tournament publication refused: {reason}")]
     Publication { reason: String },
+    #[error("tournament recovery refused at {path}: {reason}")]
+    Resume { path: PathBuf, reason: String },
     #[error("{reason}")]
     UnbalancedOrders { reason: String },
+}
+
+/// Require complete scientific evidence from the exact terminal match boundary.
+fn validate_final_world_digest(
+    digest: &scriptbots_core::WorldDigestV1,
+    ticks: u64,
+) -> Result<(), String> {
+    digest
+        .validate_contract()
+        .map_err(|error| format!("invalid terminal world digest: {error}"))?;
+    if digest.tick.0 != ticks {
+        return Err(format!(
+            "terminal world digest is at tick {}, expected {ticks}",
+            digest.tick.0
+        ));
+    }
+    if !digest.evaluator_state_covered || !digest.factory_state_covered {
+        return Err(format!(
+            "terminal world digest has incomplete scientific coverage: evaluators {:?}, factories {:?}",
+            digest.uncovered_families, digest.uncovered_factory_families
+        ));
+    }
+    Ok(())
 }
 
 /// SplitMix64 finalizer used as a pure seed hash.
@@ -793,13 +987,14 @@ mod planning_tests {
 /// Match execution and outcome computation.
 pub mod execution {
     use super::{
-        FamilyOutcome, MAX_PARALLEL_MATCH_WORKERS, MatchOutcome, MatchPlan, TournamentError,
+        BehaviorCoverageEvidence, FamilyOutcome, MAX_PARALLEL_MATCH_WORKERS, MatchOutcome,
+        MatchPlan, TournamentError,
     };
     use crate::precedence::{ConfigLayerKind, ConfigLayerStatement, resolve_config_layers};
     use scriptbots_brain::BrainKind;
     #[cfg(feature = "neuro")]
     use scriptbots_brain_neuro::{NeuroflowBrainConfig, NeuroflowFamilyAdapter};
-    use scriptbots_core::{AgentData, ScriptBotsConfig, WorldState};
+    use scriptbots_core::{AgentData, ScriptBotsConfig, WorldDigestV1, WorldState};
     use std::{
         collections::{BTreeMap, HashMap},
         fs,
@@ -807,15 +1002,293 @@ pub mod execution {
     };
 
     /// A completed match plus the effective shared-config digest it ran under.
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
     pub struct MatchRunReport {
         pub outcome: MatchOutcome,
         pub config_digest: String,
         pub plan: super::MatchPlan,
         pub agents_final: BTreeMap<BrainKind, usize>,
+        /// All live agents, including open-world newcomers not attributed to an arm.
+        pub total_agents_final: usize,
+        /// Complete canonical science-state evidence captured after the last match step.
+        pub final_world_digest: WorldDigestV1,
         pub initial_brain_source_scalars: BTreeMap<BrainKind, usize>,
         pub initial_genome_digests: BTreeMap<BrainKind, String>,
         pub initial_mutation_rates: BTreeMap<BrainKind, Vec<scriptbots_core::MutationRates>>,
+        /// Per-arm sampling evidence; empty only when archive observation is disabled.
+        pub behavior_coverage: BTreeMap<BrainKind, BehaviorCoverageEvidence>,
+    }
+
+    // Additional observer state is bounded per match independently of the world's
+    // retained genomes. Never allocate a cell set per agent or retain tick history.
+    const MAX_BEHAVIOR_COVERAGE_BYTES: usize = 8 * 1024 * 1024;
+
+    struct ArmBehaviorCoverage {
+        evidence: BehaviorCoverageEvidence,
+        cells: Vec<u64>,
+    }
+
+    fn coverage_refusal(reason: impl std::fmt::Display) -> TournamentError {
+        TournamentError::BehaviorCoverage {
+            reason: reason.to_string(),
+        }
+    }
+
+    impl ArmBehaviorCoverage {
+        fn record(
+            &mut self,
+            descriptor: &scriptbots_core::BehaviorDescriptor,
+        ) -> Result<(), TournamentError> {
+            let cell = self
+                .evidence
+                .space
+                .cell_index(descriptor)
+                .map_err(coverage_refusal)?
+                .get();
+            let index = usize::try_from(cell / u64::from(u64::BITS))
+                .map_err(coverage_refusal)?;
+            let mask = 1_u64 << (cell % u64::from(u64::BITS));
+            let word = self
+                .cells
+                .get_mut(index)
+                .ok_or_else(|| coverage_refusal("behavioral cell exceeds its admitted bitset"))?;
+            let eligible = self
+                .evidence
+                .eligible_observations
+                .checked_add(1)
+                .ok_or_else(|| coverage_refusal("eligible observation count overflow"))?;
+            let occupied = self
+                .evidence
+                .occupied_cells
+                .checked_add(u64::from(*word & mask == 0))
+                .ok_or_else(|| coverage_refusal("occupied behavioral cell count overflow"))?;
+            *word |= mask;
+            self.evidence.eligible_observations = eligible;
+            self.evidence.occupied_cells = occupied;
+            Ok(())
+        }
+    }
+
+    struct BehaviorCoverageTracker {
+        arms: BTreeMap<BrainKind, ArmBehaviorCoverage>,
+    }
+
+    impl BehaviorCoverageTracker {
+        fn new(
+            config: &ScriptBotsConfig,
+            families: &[BrainKind],
+        ) -> Result<Option<Self>, TournamentError> {
+            if !config.archive_enabled {
+                return Ok(None);
+            }
+            let evidence = BehaviorCoverageEvidence::from_config(config)
+                .map_err(coverage_refusal)?;
+            let words = usize::try_from(evidence.total_cells.div_ceil(u64::from(u64::BITS)))
+                .map_err(coverage_refusal)?;
+            let bytes = words
+                .checked_mul(std::mem::size_of::<u64>())
+                .and_then(|per_arm| per_arm.checked_mul(families.len()))
+                .ok_or_else(|| coverage_refusal("behavioral coverage allocation size overflow"))?;
+            let limit = config.archive_max_bytes.min(MAX_BEHAVIOR_COVERAGE_BYTES);
+            if bytes > limit {
+                return Err(coverage_refusal(format!(
+                    "per-arm behavioral cell bitsets require {bytes} bytes, exceeding the {limit}-byte observer limit"
+                )));
+            }
+            let mut arms = BTreeMap::new();
+            for family in families {
+                let mut cells = Vec::new();
+                cells.try_reserve_exact(words).map_err(coverage_refusal)?;
+                cells.resize(words, 0);
+                if arms.insert(
+                    family.clone(),
+                    ArmBehaviorCoverage {
+                        evidence: evidence.clone(),
+                        cells,
+                    },
+                ).is_some() {
+                    return Err(coverage_refusal("duplicate behavioral coverage arm"));
+                }
+            }
+            Ok(Some(Self { arms }))
+        }
+
+        fn observe(
+            &mut self,
+            world: &WorldState,
+            arm_by_uid: &HashMap<scriptbots_core::AgentUid, BrainKind>,
+        ) -> Result<(), TournamentError> {
+            let tick = world.tick().0;
+            let first = self
+                .arms
+                .values()
+                .next()
+                .ok_or_else(|| coverage_refusal("behavioral coverage has no entered arms"))?;
+            if !first.evidence.matches_config(world.config()) || world.archive().is_none() {
+                return Err(coverage_refusal("behavioral coverage configuration changed during a match"));
+            }
+            let interval = first.evidence.sample_interval_ticks;
+            if tick == 0 || !tick.is_multiple_of(interval) {
+                return Ok(());
+            }
+            let boundary = tick / interval;
+            if self.arms.values().any(|arm| {
+                arm.evidence.sampled_boundaries.checked_add(1) != Some(boundary)
+            }) {
+                return Err(coverage_refusal("behavioral coverage skipped or repeated a sampling boundary"));
+            }
+            for arm in self.arms.values_mut() {
+                arm.evidence.sampled_boundaries = boundary;
+            }
+            // Use all eligible observed agents, not only global archive winners.
+            // Lineage attribution preserves distinct controls sharing one adapter.
+            for handle in world.agents().iter_handles() {
+                let Some(uid) = world.agent_uid(handle) else {
+                    continue;
+                };
+                let Some(family) = arm_by_uid.get(&uid) else {
+                    continue;
+                };
+                let Some(stats) = world.agent_stats().get(&uid) else {
+                    continue;
+                };
+                let Some(runtime) = world.agent_runtime(handle) else {
+                    continue;
+                };
+                let arm = self.arms.get_mut(family).ok_or_else(|| {
+                    coverage_refusal(format!("agent {uid:?} is attributed to an unplanned arm"))
+                })?;
+                if stats.ticks_observed < arm.evidence.min_lifetime_ticks
+                    || runtime.brain.genome().is_none()
+                {
+                    continue;
+                }
+                let descriptor = stats
+                    .compute_descriptor(&arm.evidence.space, runtime)
+                    .map_err(coverage_refusal)?;
+                arm.record(&descriptor)?;
+            }
+            Ok(())
+        }
+
+        fn into_evidence(self) -> BTreeMap<BrainKind, BehaviorCoverageEvidence> {
+            self.arms
+                .into_iter()
+                .map(|(family, arm)| (family, arm.evidence))
+                .collect()
+        }
+    }
+
+    /// One admitted tournament with its plan and configuration files resolved once.
+    ///
+    /// Repeated executions start independent worlds from these same inputs. Editing
+    /// a configuration file after admission cannot change a later match or the
+    /// independent reproducibility pass.
+    #[derive(Debug, Clone)]
+    pub struct PreparedTournament {
+        pub(super) plans: Vec<MatchPlan>,
+        pub(super) config: ScriptBotsConfig,
+        pub(super) ticks: u64,
+        pub(super) closed: bool,
+    }
+
+    impl PreparedTournament {
+        /// Validate the plan and available families, and freeze the effective configuration.
+        pub fn new(
+            spec: &super::TournamentSpec,
+            base_config: &ScriptBotsConfig,
+        ) -> Result<Self, TournamentError> {
+            let plans = super::plan(spec)?;
+            let config = resolve_spec_config(spec, base_config)?;
+            config
+                .validate()
+                .map_err(|error| TournamentError::UnbalancedOrders {
+                    reason: format!("invalid tournament configuration: {error}"),
+                })?;
+            for family in &spec.families {
+                adapter_for(family.as_str(), &config)?;
+            }
+            Ok(Self {
+                plans,
+                config,
+                ticks: spec.ticks,
+                closed: spec.closed,
+            })
+        }
+
+        /// The resolved shared configuration, before each match's seed and closure policy.
+        #[must_use]
+        pub const fn config(&self) -> &ScriptBotsConfig {
+            &self.config
+        }
+
+        /// Execute fresh worlds from the frozen inputs and return results in plan order.
+        pub fn run(&self, jobs: usize) -> Result<Vec<MatchRunReport>, TournamentError> {
+            self.run_with(jobs, &|match_plan| {
+                run_match(match_plan, self.ticks, self.closed, &self.config)
+            })
+        }
+
+        pub(super) fn run_with<F>(
+            &self,
+            jobs: usize,
+            run: &F,
+        ) -> Result<Vec<MatchRunReport>, TournamentError>
+        where
+            F: Fn(&MatchPlan) -> Result<MatchRunReport, TournamentError> + Sync,
+        {
+            let worker_count = jobs
+                .max(1)
+                .min(self.plans.len())
+                .min(MAX_PARALLEL_MATCH_WORKERS);
+            let reports = if worker_count == 1 {
+                self.plans.iter().map(run).collect::<Result<Vec<_>, _>>()?
+            } else {
+                let chunk_size = self.plans.len().div_ceil(worker_count);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(worker_count);
+                    for (worker_index, chunk) in self.plans.chunks(chunk_size).enumerate() {
+                        let handle = std::thread::Builder::new()
+                            .name(format!("scriptbots-tournament-{worker_index}"))
+                            .spawn_scoped(scope, move || {
+                                chunk
+                                    .iter()
+                                    .map(run)
+                                    .collect::<Result<Vec<_>, TournamentError>>()
+                            })
+                            .map_err(|error| TournamentError::UnbalancedOrders {
+                                reason: format!(
+                                    "spawning tournament worker {worker_index} failed: {error}"
+                                ),
+                            })?;
+                        handles.push(handle);
+                    }
+
+                    let mut ordered = Vec::with_capacity(self.plans.len());
+                    for handle in handles {
+                        let chunk =
+                            handle
+                                .join()
+                                .map_err(|_| TournamentError::UnbalancedOrders {
+                                    reason: "tournament worker panicked".to_owned(),
+                                })??;
+                        ordered.extend(chunk);
+                    }
+                    Ok::<Vec<MatchRunReport>, TournamentError>(ordered)
+                })?
+            };
+            enforce_no_config_drift(&reports)?;
+            if let Some(report) = reports.first() {
+                tracing::info!(
+                    target: "scriptbots::tournament",
+                    config_digest = report.config_digest,
+                    matches = reports.len(),
+                    jobs = worker_count,
+                    "tournament effective config verified across all arms"
+                );
+            }
+            Ok(reports)
+        }
     }
 
     fn config_layer_error(path: &Path, reason: impl std::fmt::Display) -> TournamentError {
@@ -1127,6 +1600,8 @@ pub mod execution {
         .to_hex()
         .to_string();
 
+        // Admission checks and fallible observer allocation precede the world.
+        let mut behavior_coverage = BehaviorCoverageTracker::new(&config, &plan.spawn_order)?;
         let mut world =
             WorldState::new(config).map_err(|error| TournamentError::UnbalancedOrders {
                 reason: format!("match world construction failed: {error}"),
@@ -1300,6 +1775,9 @@ pub mod execution {
             // that disappears before match completion must not evade the barrier proof.
             assert_no_cross_kind_mating(&world, &arm_by_uid)?;
             register_offspring_arms(&world, &mut arm_by_uid, &arm_by_registry_key);
+            if let Some(coverage) = &mut behavior_coverage {
+                coverage.observe(&world, &arm_by_uid)?;
+            }
             let counts = arm_counts(&world, &arm_by_uid);
             for family in &plan.spawn_order {
                 if counts.get(family).copied().unwrap_or(0) == 0 {
@@ -1308,6 +1786,9 @@ pub mod execution {
             }
         }
 
+        let behavior_coverage = behavior_coverage
+            .map(BehaviorCoverageTracker::into_evidence)
+            .unwrap_or_default();
         let columns = world.agents().columns();
         let generations = columns.generations();
         let mut total_live = 0_usize;
@@ -1382,11 +1863,22 @@ pub mod execution {
                     mean_lineage_depth,
                     max_lineage_depth,
                     extinct_at: extinct_at.get(family).copied(),
-                    novelty_coverage: None,
+                    novelty_coverage: behavior_coverage
+                        .get(family)
+                        .and_then(BehaviorCoverageEvidence::coverage),
                 },
             );
         }
 
+        for (family, evidence) in &behavior_coverage {
+            evidence.validate(ticks_run).map_err(coverage_refusal)?;
+            if let Some(reason) = evidence.unavailable_reason() {
+                outcome.warnings.push(format!(
+                    "family {}: novelty coverage unavailable: {reason}",
+                    family.as_str()
+                ));
+            }
+        }
         if !closed {
             outcome.warnings.push(
                 "open-world respawn active; survival share includes respawned agents".to_owned(),
@@ -1417,6 +1909,21 @@ pub mod execution {
 
         assert_no_cross_kind_mating(&world, &arm_by_uid)?;
 
+        let final_world_digest =
+            world
+                .world_digest_v1()
+                .map_err(|error| TournamentError::Publication {
+                    reason: format!(
+                        "match {:016x} terminal world digest failed: {error}",
+                        plan.match_id.0
+                    ),
+                })?;
+        super::validate_final_world_digest(&final_world_digest, ticks).map_err(|reason| {
+            TournamentError::Publication {
+                reason: format!("match {:016x}: {reason}", plan.match_id.0),
+            }
+        })?;
+
         for family in &plan.spawn_order {
             let family_outcome = outcome.family(family.clone()).ok_or_else(|| {
                 TournamentError::UnbalancedOrders {
@@ -1433,6 +1940,8 @@ pub mod execution {
                 biomass_share = family_outcome.biomass_share,
                 mean_lineage_depth = family_outcome.mean_lineage_depth,
                 extinct_at = ?family_outcome.extinct_at,
+                novelty_coverage = ?family_outcome.novelty_coverage,
+                behavior_coverage = ?behavior_coverage.get(family),
                 agents_final = family_live.get(family).copied().unwrap_or(0),
                 "match family outcome"
             );
@@ -1454,9 +1963,12 @@ pub mod execution {
             config_digest,
             plan: plan.clone(),
             agents_final: family_live,
+            total_agents_final: total_live,
+            final_world_digest,
             initial_brain_source_scalars,
             initial_genome_digests,
             initial_mutation_rates,
+            behavior_coverage,
         })
     }
 
@@ -1508,65 +2020,7 @@ pub mod execution {
         base_config: &ScriptBotsConfig,
         jobs: usize,
     ) -> Result<Vec<MatchRunReport>, TournamentError> {
-        let plans = super::plan(spec)?;
-        let effective_config = resolve_spec_config(spec, base_config)?;
-        for family in &spec.families {
-            adapter_for(family.as_str(), &effective_config)?;
-        }
-        let worker_count = jobs.max(1).min(plans.len()).min(MAX_PARALLEL_MATCH_WORKERS);
-        let reports = if worker_count == 1 {
-            plans
-                .iter()
-                .map(|match_plan| run_match(match_plan, spec.ticks, spec.closed, &effective_config))
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            let chunk_size = plans.len().div_ceil(worker_count);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(worker_count);
-                for (worker_index, chunk) in plans.chunks(chunk_size).enumerate() {
-                    let config = &effective_config;
-                    let handle = std::thread::Builder::new()
-                        .name(format!("scriptbots-tournament-{worker_index}"))
-                        .spawn_scoped(scope, move || {
-                            chunk
-                                .iter()
-                                .map(|match_plan| {
-                                    run_match(match_plan, spec.ticks, spec.closed, config)
-                                })
-                                .collect::<Result<Vec<_>, TournamentError>>()
-                        })
-                        .map_err(|error| TournamentError::UnbalancedOrders {
-                            reason: format!(
-                                "spawning tournament worker {worker_index} failed: {error}"
-                            ),
-                        })?;
-                    handles.push(handle);
-                }
-
-                let mut ordered = Vec::with_capacity(plans.len());
-                for handle in handles {
-                    let chunk =
-                        handle
-                            .join()
-                            .map_err(|_| TournamentError::UnbalancedOrders {
-                                reason: "tournament worker panicked".to_owned(),
-                            })??;
-                    ordered.extend(chunk);
-                }
-                Ok::<Vec<MatchRunReport>, TournamentError>(ordered)
-            })?
-        };
-        enforce_no_config_drift(&reports)?;
-        if let Some(report) = reports.first() {
-            tracing::info!(
-                target: "scriptbots::tournament",
-                config_digest = report.config_digest,
-                matches = reports.len(),
-                jobs = worker_count,
-                "tournament effective config verified across all arms"
-            );
-        }
-        Ok(reports)
+        PreparedTournament::new(spec, base_config)?.run(jobs)
     }
 
     /// Reject any cross-arm effective-config drift.
@@ -1589,6 +2043,158 @@ pub mod execution {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod behavior_coverage_tests {
+        use super::*;
+        use scriptbots_core::{BehaviorDescriptor, BehaviorSpaceV0, PhenotypeFeature, Position};
+        use scriptbots_core::map_elites::{Axis, BEHAVIOR_SPACE_SCHEMA_VERSION_V0};
+
+        fn coverage_config() -> ScriptBotsConfig {
+            ScriptBotsConfig {
+                world_width: 480,
+                world_height: 480,
+                food_cell_size: 40,
+                closed: true,
+                population_minimum: 0,
+                population_spawn_interval: 0,
+                reproduction_attempt_chance: 0.0,
+                rng_seed: Some(73),
+                archive_enabled: true,
+                archive_interval: 1,
+                archive_min_lifetime_ticks: 1,
+                archive_space: BehaviorSpaceV0 {
+                    version: BEHAVIOR_SPACE_SCHEMA_VERSION_V0,
+                    axes: vec![
+                        Axis::new("diet", PhenotypeFeature::DietTendency, (0.0, 1.0), 4)
+                            .expect("valid four-cell behavior space"),
+                    ],
+                },
+                ..ScriptBotsConfig::default()
+            }
+        }
+
+        #[test]
+        fn same_family_arms_keep_distinct_cells_after_death_without_changing_science() {
+            let config = ScriptBotsConfig {
+                aging_tick_interval: 1,
+                aging_health_decay_start: 1,
+                aging_health_decay_rate: 10.0,
+                aging_health_decay_max: 10.0,
+                ..coverage_config()
+            };
+            let arms = [BrainKind::new("mlp-a"), BrainKind::new("mlp-b")];
+            let mut tracker = BehaviorCoverageTracker::new(&config, &arms)
+                .expect("admitted coverage")
+                .expect("enabled coverage");
+            let mut world = WorldState::new(config).expect("real world");
+            let keys = register_entered_families(&mut world, &arms).expect("one shared MLP adapter");
+            assert_eq!(keys[&arms[0]], keys[&arms[1]]);
+            let mut attribution = HashMap::new();
+            for (arm_index, diet, x, y) in [
+                (0, 0.05, 100.0, 100.0),
+                (0, 0.35, 250.0, 100.0),
+                (1, 0.95, 100.0, 250.0),
+                (1, 0.95, 250.0, 250.0),
+            ] {
+                let id = world
+                    .try_spawn_agent_with(
+                        AgentData {
+                            position: Position::new(x, y),
+                            ..AgentData::default()
+                        },
+                        |runtime| runtime.herbivore_tendency = diet,
+                    )
+                    .expect("founder with a known behavior cell");
+                assert!(world.bind_agent_brain(id, keys[&arms[arm_index]]).unwrap());
+                attribution.insert(world.agent_uid(id).unwrap(), arms[arm_index].clone());
+            }
+
+            world.step().expect("first real archive boundary");
+            assert_eq!(world.agents().len(), 4);
+            let before = world.world_digest_v1().expect("canonical science before observation");
+            tracker.observe(&world, &attribution).expect("first sample");
+            assert_eq!(world.world_digest_v1().unwrap(), before);
+            assert_eq!(tracker.arms[&arms[0]].evidence.occupied_cells, 2);
+            assert_eq!(tracker.arms[&arms[1]].evidence.occupied_cells, 1);
+            assert_eq!(tracker.arms[&arms[0]].evidence.eligible_observations, 2);
+            assert_eq!(tracker.arms[&arms[1]].evidence.eligible_observations, 2);
+
+            world.step().expect("deterministic extinction boundary");
+            assert!(world.agents().is_empty(), "the deterministic aging fixture must die");
+            assert!(world.agent_stats().is_empty(), "dead agents no longer have live stats");
+            let before = world.world_digest_v1().expect("post-extinction science");
+            tracker.observe(&world, &attribution).expect("empty second sample");
+            assert_eq!(world.world_digest_v1().unwrap(), before);
+            let evidence = tracker.into_evidence();
+            for arm in &arms {
+                evidence[arm].validate(2).expect("complete sampling evidence");
+                assert_eq!(evidence[arm].sampled_boundaries, 2);
+                assert_eq!(evidence[arm].eligible_observations, 2);
+            }
+            assert_eq!(evidence[&arms[0]].coverage(), Some(0.5));
+            assert_eq!(evidence[&arms[1]].coverage(), Some(0.25));
+        }
+
+        #[test]
+        fn coverage_admission_is_bounded_and_invalid_samples_do_not_change_counts() {
+            let arms = [BrainKind::new("mlp-a"), BrainKind::new("mlp-b")];
+            let mut config = coverage_config();
+            config.archive_enabled = false;
+            assert!(BehaviorCoverageTracker::new(&config, &arms).unwrap().is_none());
+            config.archive_enabled = true;
+            config.archive_max_bytes = 15;
+            assert!(matches!(
+                BehaviorCoverageTracker::new(&config, &arms),
+                Err(TournamentError::BehaviorCoverage { .. })
+            ));
+            config.archive_max_bytes = 16;
+            let mut tracker = BehaviorCoverageTracker::new(&config, &arms)
+                .unwrap()
+                .unwrap();
+            let arm = tracker.arms.get_mut(&arms[0]).unwrap();
+            arm.record(&BehaviorDescriptor::new(vec![0.35])).unwrap();
+            arm.record(&BehaviorDescriptor::new(vec![0.35])).unwrap();
+            assert_eq!(arm.evidence.eligible_observations, 2);
+            assert_eq!(arm.evidence.occupied_cells, 1);
+            let before = arm.evidence.clone();
+            assert!(arm.record(&BehaviorDescriptor::new(vec![f32::NAN])).is_err());
+            assert_eq!(arm.evidence, before);
+            config.archive_space.version += 1;
+            assert!(matches!(
+                BehaviorCoverageTracker::new(&config, &arms),
+                Err(TournamentError::BehaviorCoverage { .. })
+            ));
+        }
+
+        #[test]
+        fn coverage_refuses_repeated_or_skipped_sampling_boundaries() {
+            let config = ScriptBotsConfig {
+                archive_interval: 2,
+                ..coverage_config()
+            };
+            let arms = [BrainKind::new("mlp-a"), BrainKind::new("mlp-b")];
+            let mut tracker = BehaviorCoverageTracker::new(&config, &arms).unwrap().unwrap();
+            let mut skipped = BehaviorCoverageTracker::new(&config, &arms).unwrap().unwrap();
+            let mut world = WorldState::new(config).unwrap();
+            let attribution = HashMap::new();
+            world.step().expect("tick before sampling");
+            tracker.observe(&world, &attribution).unwrap();
+            assert_eq!(tracker.arms[&arms[0]].evidence.sampled_boundaries, 0);
+            world.step().expect("first sampling boundary");
+            tracker.observe(&world, &attribution).unwrap();
+            assert!(tracker.observe(&world, &attribution).is_err());
+            world.step().expect("third tick");
+            world.step().expect("second sampling boundary");
+            assert!(skipped.observe(&world, &attribution).is_err());
+            tracker.observe(&world, &attribution).unwrap();
+            let evidence = tracker.into_evidence();
+            assert_eq!(evidence[&arms[0]].sampled_boundaries, 2);
+            assert_eq!(evidence[&arms[0]].coverage(), None);
+            assert!(evidence[&arms[0]].unavailable_reason().is_some());
+            evidence[&arms[0]].validate(4).unwrap();
+        }
     }
 }
 
@@ -1895,14 +2501,45 @@ pub mod rating {
         Undetermined { reason: String },
     }
 
+    /// Difference between two starting positions, with a simultaneous interval for this axis.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct PositionContrast {
+        pub first: u32,
+        pub second: u32,
+        /// Mean performance at the first position minus mean performance at the second.
+        pub difference: f64,
+        pub simultaneous_ci95: (f64, f64),
+    }
+
     /// Spawn-order effect diagnostic report.
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct OrderEffectReport {
         pub position_means: BTreeMap<u32, f64>,
         pub position_ci95: BTreeMap<u32, (f64, f64)>,
+        /// All position pairs, resampling the same seed clusters for every position.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub contrasts: Vec<PositionContrast>,
         /// `None` means the diagnostic could not be evaluated, rather than no effect.
         pub detected: Option<bool>,
         pub inference: InferenceStatus,
+    }
+
+    impl OrderEffectReport {
+        pub(super) fn write_contrasts(&self, out: &mut String) {
+            if self.contrasts.is_empty() {
+                return;
+            }
+            out.push_str("\nPaired position differences (first minus second), with simultaneous 95% bootstrap intervals across this axis:\n\n");
+            for contrast in &self.contrasts {
+                out.push_str(&format!(
+                    "- Positions {} and {}: {:+.3} {}\n",
+                    contrast.first,
+                    contrast.second,
+                    contrast.difference,
+                    format_interval(Some(contrast.simultaneous_ci95), 3),
+                ));
+            }
+        }
     }
 
     /// Multi-axis tournament rating table.
@@ -2043,6 +2680,7 @@ pub mod rating {
                                     ));
                                 }
                             }
+                            order_effect.write_contrasts(&mut out);
                             out.push('\n');
                         }
                     }
@@ -2069,6 +2707,8 @@ pub mod rating {
         FittingFailure { reason: String },
         #[error("non-finite value encountered in {context}")]
         NonFiniteValue { context: String },
+        #[error("invalid behavioral coverage evidence: {reason}")]
+        InvalidBehaviorCoverage { reason: String },
     }
 
     /// Fitted parameters from Bradley-Terry MM optimization.
@@ -2470,106 +3110,135 @@ pub mod rating {
         bootstrap_replicates: usize,
         min_seeds: usize,
     ) -> OrderEffectReport {
-        let mut values_by_pos: BTreeMap<u32, Vec<f64>> = BTreeMap::new();
-        let mut seed_by_pos_val: BTreeMap<u32, Vec<(u64, f64)>> = BTreeMap::new();
+        // Keep observations in canonical match order even when a caller changes
+        // the input order. The seed, rather than a rotation, is the sampling unit.
+        let mut matches: Vec<_> = outcomes.iter().collect();
+        matches.sort_by_key(|m| (m.seed, m.match_id.0));
+        let mut by_seed: BTreeMap<u64, Vec<(f64, usize)>> = BTreeMap::new();
+        let mut exposure: BTreeMap<u64, Vec<BTreeMap<&str, usize>>> = BTreeMap::new();
+        let mut totals: BTreeMap<u32, (f64, usize)> = BTreeMap::new();
+        let families: BTreeSet<_> = matches
+            .first()
+            .into_iter()
+            .flat_map(|m| m.spawn_order.iter().map(|family| family.as_str()))
+            .collect();
         let mut complete_inputs = true;
-
-        for m in outcomes {
+        let mut balanced = true;
+        for m in matches {
+            let order: BTreeSet<_> = m.spawn_order.iter().map(|family| family.as_str()).collect();
+            balanced &= order == families
+                && order.len() == m.spawn_order.len()
+                && m.per_family.len() == order.len();
+            let values = by_seed.entry(m.seed).or_default();
+            let positions = exposure.entry(m.seed).or_default();
             for (pos, family) in m.spawn_order.iter().enumerate() {
-                let pos_u32 = pos as u32;
+                if pos == values.len() {
+                    values.push((0.0, 0));
+                    positions.push(BTreeMap::new());
+                }
+                *positions[pos].entry(family.as_str()).or_default() += 1;
                 if let Some(outcome) = m.per_family.get(family.as_str())
                     && let Ok(Some(val)) =
                         extract_axis_value(outcome, axis, m.ticks_run, family.as_str())
                 {
-                    values_by_pos.entry(pos_u32).or_default().push(val);
-                    seed_by_pos_val
-                        .entry(pos_u32)
-                        .or_default()
-                        .push((m.seed, val));
+                    values[pos].0 += val;
+                    values[pos].1 += 1;
+                    let total = totals.entry(pos as u32).or_default();
+                    total.0 += val;
+                    total.1 += 1;
                 } else {
                     complete_inputs = false;
                 }
             }
         }
 
-        let mut position_means = BTreeMap::new();
-        for (pos, vals) in &values_by_pos {
-            let mean = if vals.is_empty() {
-                0.0
-            } else {
-                vals.iter().sum::<f64>() / vals.len() as f64
-            };
-            position_means.insert(*pos, mean);
-        }
+        let position_means: BTreeMap<_, _> = totals
+            .into_iter()
+            .map(|(pos, (sum, n))| (pos, sum / n as f64))
+            .collect();
 
         let mut inference = inference_requirements(seeds.len(), min_seeds, bootstrap_replicates);
-        if inference.is_computed()
-            && (!complete_inputs
-                || seed_by_pos_val.len() < 2
-                || seed_by_pos_val.values().any(|values| {
-                    values
-                        .iter()
-                        .map(|(seed, _)| *seed)
-                        .collect::<BTreeSet<_>>()
-                        .len()
-                        != seeds.len()
-                }))
-        {
-            inference = InferenceStatus::Unavailable {
-                reason: "complete position observations from every seed are required for order-effect inference"
-                    .to_owned(),
-            };
+        if inference.is_computed() {
+            if !complete_inputs || position_means.len() < 2 {
+                inference = InferenceStatus::Unavailable {
+                    reason: "complete position observations from every seed are required for order-effect inference".to_owned(),
+                };
+            } else if !balanced
+                || exposure
+                    .values()
+                    .any(|positions| positions.windows(2).any(|pair| pair[0] != pair[1]))
+            {
+                inference = InferenceStatus::Unavailable {
+                    reason: "every seed must rotate the same brain families equally across positions for order-effect inference".to_owned(),
+                };
+            }
         }
 
         let mut position_ci95 = BTreeMap::new();
+        let mut contrasts = Vec::new();
         if inference.is_computed() {
             let mut rng = SmallRng::seed_from_u64(ci_seed ^ 0x08D3_85E7);
-            let s_count = seeds.len();
-
-            for (pos, pairs) in &seed_by_pos_val {
-                let mut seed_map: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
-                for (s, v) in pairs {
-                    seed_map.entry(*s).or_default().push(*v);
-                }
-
-                let mut boot_means = Vec::with_capacity(bootstrap_replicates);
-                for _ in 0..bootstrap_replicates {
-                    let mut sample_vals = Vec::new();
-                    for _ in 0..s_count {
-                        let idx = rng.random_range(0..s_count);
-                        let s = seeds[idx];
-                        if let Some(vs) = seed_map.get(&s) {
-                            sample_vals.extend(vs.iter().copied());
-                        }
+            let clusters: Vec<_> = by_seed.into_values().collect();
+            let n_positions = position_means.len();
+            let mut samples = vec![Vec::with_capacity(bootstrap_replicates); n_positions];
+            let mut max_errors = Vec::with_capacity(bootstrap_replicates);
+            for _ in 0..bootstrap_replicates {
+                let mut sums = vec![0.0; n_positions];
+                let mut n = 0;
+                for _ in 0..clusters.len() {
+                    let cluster = &clusters[rng.random_range(0..clusters.len())];
+                    n += cluster[0].1;
+                    for (sum, (value, _)) in sums.iter_mut().zip(cluster) {
+                        *sum += value;
                     }
-                    let m = if sample_vals.is_empty() {
-                        0.0
-                    } else {
-                        sample_vals.iter().sum::<f64>() / sample_vals.len() as f64
-                    };
-                    boot_means.push(m);
                 }
-
-                boot_means.sort_by(|a, b| a.total_cmp(b));
-                let low_idx = ((0.025 * bootstrap_replicates as f64).floor() as usize)
-                    .min(bootstrap_replicates - 1);
-                let high_idx = ((0.975 * bootstrap_replicates as f64).floor() as usize)
-                    .min(bootstrap_replicates - 1);
-                position_ci95.insert(*pos, (boot_means[low_idx], boot_means[high_idx]));
+                let mut lowest = f64::INFINITY;
+                let mut highest = f64::NEG_INFINITY;
+                for (pos, sum) in sums.into_iter().enumerate() {
+                    let mean = sum / n as f64;
+                    samples[pos].push(mean);
+                    let error = mean - position_means[&(pos as u32)];
+                    lowest = lowest.min(error);
+                    highest = highest.max(error);
+                }
+                // The range of position errors is the maximum absolute centered
+                // difference over all position pairs in this paired replicate.
+                max_errors.push(highest - lowest);
+            }
+            let quantile =
+                |p: f64| ((p * bootstrap_replicates as f64) as usize).min(bootstrap_replicates - 1);
+            for (pos, values) in samples.iter_mut().enumerate() {
+                values.sort_by(f64::total_cmp);
+                position_ci95.insert(
+                    pos as u32,
+                    (values[quantile(0.025)], values[quantile(0.975)]),
+                );
+            }
+            max_errors.sort_by(f64::total_cmp);
+            let width = max_errors[quantile(0.95)];
+            for (&first, &mean) in &position_means {
+                for (&second, &other) in position_means.range((first + 1)..) {
+                    let difference = mean - other;
+                    contrasts.push(PositionContrast {
+                        first,
+                        second,
+                        difference,
+                        simultaneous_ci95: (difference - width, difference + width),
+                    });
+                }
             }
         }
 
         let detected = inference.is_computed().then(|| {
-            position_ci95.get(&0).is_some_and(|ci_zero| {
-                position_ci95
-                    .iter()
-                    .any(|(pos, ci)| *pos != 0 && (ci_zero.0 > ci.1 || ci_zero.1 < ci.0))
-            })
+            contrasts
+                .iter()
+                .any(|pair| pair.simultaneous_ci95.0 > 0.0 || pair.simultaneous_ci95.1 < 0.0)
         });
 
         OrderEffectReport {
             position_means,
             position_ci95,
+            contrasts,
             detected,
             inference,
         }
@@ -3094,6 +3763,29 @@ pub mod rating {
         reports: &[MatchRunReport],
         options: &RatingOptions,
     ) -> Result<RatingTable, RatingError> {
+        let mut sampling: Option<Option<&super::BehaviorCoverageEvidence>> = None;
+        for report in reports {
+            super::validate_report_behavior_coverage(report).map_err(|reason| {
+                RatingError::InvalidBehaviorCoverage {
+                    reason: format!("match {:?}: {reason}", report.outcome.match_id),
+                }
+            })?;
+            let current = report.behavior_coverage.values().next();
+            if let Some(reference) = sampling {
+                let compatible = match (reference, current) {
+                    (Some(reference), Some(current)) => reference.same_sampling(current),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !compatible {
+                    return Err(RatingError::InvalidBehaviorCoverage {
+                        reason: "matches disagree on behavioral coverage sampling".to_owned(),
+                    });
+                }
+            } else {
+                sampling = Some(current);
+            }
+        }
         let outcomes: Vec<MatchOutcome> = reports.iter().map(|r| r.outcome.clone()).collect();
         rate_tournament(&outcomes, options)
     }
@@ -3104,7 +3796,7 @@ pub mod leaderboard {
     use super::{
         FamilyOutcome, MatchId, MatchOutcome, MatchRunReport, OrderPolicy, RatingAxis,
         RatingOptions, RatingTable, TournamentError, TournamentSpec,
-        execution::run_tournament_with_jobs,
+        execution::PreparedTournament,
         rating::{format_interval, rate_tournament},
     };
     use crate::BuildProvenanceV0;
@@ -3456,7 +4148,13 @@ pub mod leaderboard {
         pub max_lineage_depth: u32,
         pub extinct_at: Option<u64>,
         pub novelty_coverage: Option<f64>,
+        /// Versioned sampling and cell counts behind the optional novelty score.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub behavior_coverage: Option<super::BehaviorCoverageEvidence>,
         pub agents_final: usize,
+        /// Absent only in historical rows, which cannot enter a new publication.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub final_world_digest: Option<scriptbots_core::WorldDigestV1>,
         pub config_digest: String,
         pub manifest_digest: String,
         pub reproducible: bool,
@@ -3569,7 +4267,9 @@ pub mod leaderboard {
                     max_lineage_depth: outcome.max_lineage_depth,
                     extinct_at: outcome.extinct_at,
                     novelty_coverage: outcome.novelty_coverage,
+                    behavior_coverage: report.behavior_coverage.get(&entered_family).cloned(),
                     agents_final,
+                    final_world_digest: Some(report.final_world_digest.clone()),
                     config_digest: config_digest.clone(),
                     manifest_digest: String::new(),
                     reproducible,
@@ -3607,6 +4307,8 @@ pub mod leaderboard {
             }
         }
         let mut seen = BTreeSet::new();
+        let mut terminal_by_match = BTreeMap::new();
+        let mut behavior_reference: Option<Option<&super::BehaviorCoverageEvidence>> = None;
         for row in rows {
             let key = (row.match_id, row.family.as_str());
             let Some(plan) = expected.get(&key) else {
@@ -3662,6 +4364,51 @@ pub mod leaderboard {
                     ),
                 });
             }
+            super::validate_behavior_coverage(
+                row.behavior_coverage.as_ref(),
+                row.novelty_coverage,
+                row.ticks_run,
+            )
+            .map_err(|reason| TournamentError::Publication {
+                reason: format!("result cell {} / {}: {reason}", row.match_id, row.family),
+            })?;
+            if let Some(previous) = behavior_reference {
+                let same = match (previous, row.behavior_coverage.as_ref()) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => left.same_sampling(right),
+                    _ => false,
+                };
+                if !same {
+                    return Err(TournamentError::Publication {
+                        reason: "result cells disagree on behavioral coverage sampling".to_owned(),
+                    });
+                }
+            } else {
+                behavior_reference = Some(row.behavior_coverage.as_ref());
+            }
+            let digest = row.final_world_digest.as_ref().ok_or_else(|| {
+                TournamentError::Publication {
+                    reason: format!(
+                        "result cell {} / {} lacks a terminal world digest; historical rows require a new execution before publication",
+                        row.match_id, row.family
+                    ),
+                }
+            })?;
+            super::validate_final_world_digest(digest, spec.ticks).map_err(|reason| {
+                TournamentError::Publication {
+                    reason: format!("result cell {} / {}: {reason}", row.match_id, row.family),
+                }
+            })?;
+            if let Some(previous) = terminal_by_match.insert(row.match_id, digest)
+                && previous != digest
+            {
+                return Err(TournamentError::Publication {
+                    reason: format!(
+                        "family rows for match {:016x} disagree on the terminal world digest",
+                        row.match_id
+                    ),
+                });
+            }
         }
         if seen.len() != expected.len() {
             return Err(TournamentError::Publication {
@@ -3670,6 +4417,86 @@ pub mod leaderboard {
                     seen.len(),
                     expected.len()
                 ),
+            });
+        }
+        Ok(())
+    }
+
+    fn require_identical_terminal_worlds(
+        primary: &[MatchRunReport],
+        verification: &[MatchRunReport],
+    ) -> Result<(), TournamentError> {
+        if primary.len() != verification.len() {
+            return Err(TournamentError::Publication {
+                reason: format!(
+                    "independent execution has {} matches; primary execution has {}",
+                    verification.len(),
+                    primary.len()
+                ),
+            });
+        }
+        for (primary, verification) in primary.iter().zip(verification) {
+            if primary.plan != verification.plan {
+                return Err(TournamentError::Publication {
+                    reason: format!(
+                        "independent execution plan differs for primary match {:016x} and verification match {:016x}",
+                        primary.plan.match_id.0, verification.plan.match_id.0
+                    ),
+                });
+            }
+            let first = &primary.final_world_digest;
+            let second = &verification.final_world_digest;
+            if first == second {
+                continue;
+            }
+            let differing_lanes = [
+                ("schema", first.schema != second.schema),
+                ("codec_version", first.codec_version != second.codec_version),
+                ("algorithm", first.algorithm != second.algorithm),
+                ("tick", first.tick != second.tick),
+                ("overall", first.overall != second.overall),
+                ("agents", first.agents != second.agents),
+                ("brains", first.brains != second.brains),
+                ("food", first.food != second.food),
+                ("terrain", first.terrain != second.terrain),
+                ("hydrology", first.hydrology != second.hydrology),
+                ("rng", first.rng != second.rng),
+                ("counters", first.counters != second.counters),
+                (
+                    "brain_registry",
+                    first.brain_registry != second.brain_registry,
+                ),
+                ("config", first.config != second.config),
+                ("effects", first.effects != second.effects),
+                (
+                    "derived_transition",
+                    first.derived_transition != second.derived_transition,
+                ),
+                ("origins", first.origins != second.origins),
+                (
+                    "evaluator_coverage",
+                    first.evaluator_state_covered != second.evaluator_state_covered
+                        || first.uncovered_families != second.uncovered_families,
+                ),
+                (
+                    "factory_coverage",
+                    first.factory_state_covered != second.factory_state_covered
+                        || first.uncovered_factory_families != second.uncovered_factory_families,
+                ),
+                (
+                    "agent_identity",
+                    first.agent_identity != second.agent_identity,
+                ),
+            ]
+            .into_iter()
+            .filter(|(_, differs)| *differs)
+            .map(|(lane, _)| lane.to_owned())
+            .collect();
+            return Err(TournamentError::TerminalReproducibility {
+                match_id: primary.plan.match_id.0,
+                differing_lanes,
+                primary_digest: first.overall.clone(),
+                verification_digest: second.overall.clone(),
             });
         }
         Ok(())
@@ -3914,6 +4741,18 @@ pub mod leaderboard {
         out.push_str(
             "| Reproductive Isolation | Cross-family births checked at every completed tick |\n",
         );
+        if let Some(evidence) = rows.iter().find_map(|row| row.behavior_coverage.as_ref()) {
+            out.push_str(&format!(
+                "| Behavioral Coverage | Cumulative distinct eligible cells per arm / {} configured cells; every {} ticks; minimum {} lifetime observations; evidence v{} |\n",
+                evidence.total_cells,
+                evidence.sample_interval_ticks,
+                evidence.min_lifetime_ticks,
+                evidence.schema_version
+            ));
+            out.push_str(
+                "| Coverage Interpretation | Includes cells visited by agents that later died and candidates that did not replace an archive elite; absent eligible observations remain unavailable |\n",
+            );
+        }
         let topology: BTreeSet<_> = rows
             .iter()
             .map(|row| row.initial_brain_source_scalars)
@@ -4108,6 +4947,7 @@ pub mod leaderboard {
                                 out.push_str(&format!("- Position {}: mean = {:.3}\n", pos, mean));
                             }
                         }
+                        order_effect.write_contrasts(&mut out);
                         out.push('\n');
                     }
                 }
@@ -4366,6 +5206,7 @@ pub mod leaderboard {
         check_target: Option<&Path>,
         check_reproducibility: bool,
         jobs: usize,
+        resume_dir: Option<&Path>,
     ) -> Result<LeaderboardPipelineOutcome, TournamentError> {
         let runtime_spec = if is_smoke {
             spec_file.to_smoke_spec()?
@@ -4414,8 +5255,8 @@ pub mod leaderboard {
             effective_base_config.reproduction_partner_chance = 0.0;
         }
 
-        let mut digest_config =
-            super::execution::resolve_spec_config(&runtime_spec, &effective_base_config)?;
+        let prepared = PreparedTournament::new(&runtime_spec, &effective_base_config)?;
+        let mut digest_config = prepared.config().clone();
         digest_config.rng_seed = None;
         digest_config.closed = runtime_spec.closed;
         let expected_config_digest = blake3::hash(
@@ -4436,6 +5277,21 @@ pub mod leaderboard {
             reason: format!("executed protocol serialization failed: {error}"),
         })?;
         let protocol_digest = blake3::hash(&protocol_bytes).to_hex().to_string();
+        let journal = resume_dir
+            .map(|directory| {
+                super::resume::Journal::open(
+                    directory,
+                    &prepared,
+                    spec_file,
+                    &runtime_spec,
+                    build_provenance,
+                    &protocol_digest,
+                    &expected_config_digest,
+                    is_smoke,
+                    require_identical_rerun,
+                )
+            })
+            .transpose()?;
 
         tracing::info!(
             target: "scriptbots::tournament::leaderboard",
@@ -4452,7 +5308,10 @@ pub mod leaderboard {
             "starting tournament leaderboard execution"
         );
 
-        let reports = run_tournament_with_jobs(&runtime_spec, &effective_base_config, jobs)?;
+        let reports = match &journal {
+            Some(journal) => journal.run(&prepared, super::resume::Pass::Primary, jobs)?,
+            None => prepared.run(jobs)?,
+        };
         super::enforce_no_config_drift(&reports)?;
 
         let config_digest = reports
@@ -4552,11 +5411,14 @@ pub mod leaderboard {
         if require_identical_rerun {
             tracing::info!(
                 target: "scriptbots::tournament::leaderboard",
-                "running second pass to verify byte-level reproducibility gate"
+                "checking independent second pass for terminal science and artifact reproducibility"
             );
-            let reports_rerun =
-                run_tournament_with_jobs(&runtime_spec, &effective_base_config, jobs)?;
+            let reports_rerun = match &journal {
+                Some(journal) => journal.run(&prepared, super::resume::Pass::Verification, jobs)?,
+                None => prepared.run(jobs)?,
+            };
             super::enforce_no_config_drift(&reports_rerun)?;
+            require_identical_terminal_worlds(&reports, &reports_rerun)?;
             let rows_rerun = reports_to_result_rows(
                 &reports_rerun,
                 &spec_file.tournament.sense_backend,
@@ -4626,7 +5488,7 @@ pub mod leaderboard {
             tracing::info!(
                 target: "scriptbots::tournament::leaderboard",
                 digest = %results_digest,
-                "reproducibility gate passed: identical rows, ratings and document across execution passes"
+                "reproducibility gate passed: identical terminal science, rows, ratings and document across execution passes"
             );
         }
 
@@ -4731,6 +5593,12 @@ pub mod leaderboard {
         #[arg(long = "out")]
         pub out: Option<PathBuf>,
 
+        /// Keep completed matches and resume missing work with the same inputs and binary.
+        /// Primary and independent verification passes are retained separately;
+        /// an interrupted unfinished match restarts from its initial seed.
+        #[arg(long = "resume-dir")]
+        pub resume_dir: Option<PathBuf>,
+
         /// Check target markdown file (e.g. docs/leaderboard.md) to detect drift against committed table.
         #[arg(long = "check")]
         pub check: Option<PathBuf>,
@@ -4739,7 +5607,7 @@ pub mod leaderboard {
         #[arg(long = "smoke")]
         pub smoke: bool,
 
-        /// Verify byte-level reproducibility by running twice and comparing output hashes.
+        /// Require identical terminal science digests and artifact bytes across independent passes.
         #[arg(long = "check-reproducibility")]
         pub check_reproducibility: bool,
 
@@ -4800,6 +5668,7 @@ pub mod leaderboard {
             args.check.as_deref(),
             args.check_reproducibility,
             args.jobs,
+            args.resume_dir.as_deref(),
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -6019,10 +6888,20 @@ mod tests {
         let report_unif =
             analyze_order_effect(&uniform_matches, RatingAxis::SurvivalShare, 0x5678, 500);
         assert_eq!(
-            report_unif.detected,
-            Some(false),
-            "equal position outcomes must not detect order effect"
+            report_unif.detected, None,
+            "family and position are confounded"
         );
+        assert!(report_unif.contrasts.is_empty());
+        let mut balanced_matches = skewed_matches.clone();
+        for m in &mut balanced_matches {
+            for value in m.per_family.values_mut() {
+                value.survival_share = 0.5;
+            }
+        }
+        let balanced_null =
+            analyze_order_effect(&balanced_matches, RatingAxis::SurvivalShare, 0x5678, 500);
+        assert_eq!(balanced_null.detected, Some(false));
+        assert_eq!(balanced_null.contrasts[0].simultaneous_ci95, (0.0, 0.0));
 
         let one_seed =
             analyze_order_effect(&skewed_matches[..2], RatingAxis::SurvivalShare, 42, 500);
@@ -6042,6 +6921,39 @@ mod tests {
             assert_eq!(insufficient_resampling.detected, None);
             assert!(insufficient_resampling.position_ci95.is_empty());
         }
+    }
+
+    #[test]
+    fn position_contrasts_preserve_shared_seed_variation_and_reject_missing_rotations() {
+        // Half the worlds support much deeper lineages. Position 0 gains exactly
+        // one generation in *each* world, regardless of which family occupies it.
+        let seeds: Vec<_> = (1..=16).map(|seed| (seed, 0.5)).collect();
+        let mut matches = rating_fixture(&seeds);
+        for m in &mut matches {
+            for (position, family) in m.spawn_order.iter().enumerate() {
+                let baseline = if m.seed % 2 == 0 { 100.0 } else { 0.0 };
+                m.per_family
+                    .get_mut(family.as_str())
+                    .unwrap()
+                    .mean_lineage_depth = baseline + if position == 0 { 1.0 } else { 0.0 };
+            }
+        }
+        let analyze = |matches: &[MatchOutcome]| {
+            analyze_order_effect(matches, RatingAxis::MeanLineageDepth, 7, 500)
+        };
+        let report = analyze(&matches);
+        assert!(report.position_ci95[&0].0 <= report.position_ci95[&1].1);
+        assert_eq!(report.detected, Some(true));
+        assert_eq!(report.contrasts[0].difference, 1.0);
+        assert_eq!(report.contrasts[0].simultaneous_ci95, (1.0, 1.0));
+        matches.reverse();
+        assert_eq!(analyze(&matches), report);
+        matches.pop();
+        let partial = analyze(&matches);
+        assert_eq!(partial.detected, None);
+        assert!(partial.position_ci95.is_empty());
+        assert!(partial.contrasts.is_empty());
+        assert_eq!(partial.position_means.len(), 2);
     }
 
     #[test]
@@ -6140,7 +7052,9 @@ mod tests {
             max_lineage_depth: 5,
             extinct_at: None,
             novelty_coverage: None,
+            behavior_coverage: None,
             agents_final: 10,
+            final_world_digest: None,
             config_digest: "cfg-123".to_string(),
             manifest_digest: "mnf-123".to_string(),
             sense_backend: "cpu_simd".to_string(),
@@ -6379,6 +7293,7 @@ mod tests {
             None, // check_target
             true, // check_reproducibility
             2,    // jobs
+            None, // resume_dir
         )
         .expect("smoke leaderboard execution");
 
@@ -6432,7 +7347,19 @@ mod tests {
         );
         assert!(!outcome.leaderboard_md.contains("20000 ticks per match"));
 
-        for mutation in 0..14 {
+        let other_world_digest = rows
+            .iter()
+            .find(|row| {
+                row.match_id != rows[0].match_id
+                    && row.final_world_digest != rows[0].final_world_digest
+            })
+            .and_then(|row| row.final_world_digest.clone())
+            .expect("another actually executed match has a different terminal world");
+        other_world_digest
+            .validate_contract()
+            .expect("alternate match supplies valid terminal evidence");
+        assert_eq!(other_world_digest.tick.0, runtime_spec.ticks);
+        for mutation in 0..16 {
             let mut altered = rows.clone();
             match mutation {
                 0 => altered[0].seed ^= 1,
@@ -6449,6 +7376,8 @@ mod tests {
                 11 => altered[0].family = "unplanned-family".to_owned(),
                 12 => altered[0].initial_mutation_rates.clear(),
                 13 => altered[0].initial_mutation_rates[0].primary = -1.0,
+                14 => altered[0].final_world_digest = Some(other_world_digest.clone()),
+                15 => altered[0].novelty_coverage = Some(0.25),
                 _ => unreachable!(),
             }
             // The altered row has a valid content digest: the semantic guard must still refuse it.
@@ -6483,6 +7412,7 @@ mod tests {
                 None,
                 false,
                 2,
+                None,
             ),
             Err(TournamentError::Publication { .. })
         ));
@@ -6647,6 +7577,7 @@ mod tests {
             None,
             true,
             1,
+            None,
         )
         .expect("3-family tournament with reproduction barrier must succeed");
 

@@ -24,7 +24,19 @@ use scriptbots_runtime::{
     ApplicationState, CommandEnvelope, CommandId, HostCommand, HostPort, JournalState,
     RenderSnapshot, ScientificRevision, channel::ChannelHostPort,
 };
-use smallvec::SmallVec;
+use scriptbots_runtime::portable_replay as replay_kernel;
+
+mod portable_replay;
+mod step_batches;
+
+use portable_replay::ReplayScientificInput;
+pub use portable_replay::{
+    MAX_PORTABLE_REPLAY_BYTES, PORTABLE_REPLAY_SCHEMA, PortableReplayReview, seek_portable_replay,
+};
+pub use step_batches::{
+    MAX_STEP_BATCH_ID_BYTES, MAX_STEP_BATCH_PAGE_BYTES, MAX_STEP_BATCH_PAGE_SIZE, StepBatchDto,
+    StepBatchEntryDto, StepBatchPhase, StepBatchSubmissionState,
+};
 
 /// Snapshot of configuration state returned to external clients.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -66,6 +78,147 @@ pub struct SimulationStatusDto {
     pub command_queue_depth: usize,
     /// Publication identity for detecting stale observations while science is paused.
     pub snapshot_revision: u64,
+}
+
+/// Exact, bounded browser observation of one immutable owner publication.
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOwnerStatusDto {
+    pub schema: String,
+    pub identity: RemoteOwnerIdentityDto,
+    #[schema(value_type = String)]
+    pub lifecycle: scriptbots_runtime::HostLifecycle,
+    pub playback: RemoteOwnerPlaybackDto,
+    /// Rules and reason belong to this exact publication, never a later config read.
+    #[schema(value_type = Object)]
+    pub pause_rules: scriptbots_core::ControlSettings,
+    /// The owner latched this reason at a completed tick; manual pauses have none.
+    pub auto_pause_reason: Option<String>,
+    pub health: String,
+    pub blocker: Option<String>,
+    pub fault: Option<RemoteOwnerFaultDto>,
+}
+
+/// Decimal strings preserve full-width identities in ordinary browser JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOwnerIdentityDto {
+    pub session_id: String,
+    pub publication_revision: String,
+    pub scientific_revision: String,
+    pub control_revision: String,
+    pub config_revision: String,
+    pub tick: String,
+}
+
+/// Browser playback uses the same field names as its remote canvas projection.
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOwnerPlaybackDto {
+    pub paused: bool,
+    pub speed_multiplier: f32,
+}
+
+/// Typed fault identity; bounded diagnostic text never becomes HTML in the client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteOwnerFaultDto {
+    Scientific {
+        tick: String,
+        code: String,
+        message: String,
+        diagnostic_truncated: bool,
+    },
+    Journal {
+        session_id: String,
+        batch_sequence: String,
+        code: String,
+        message: String,
+        diagnostic_truncated: bool,
+    },
+    Protocol {
+        code: String,
+        message: String,
+        diagnostic_truncated: bool,
+    },
+}
+
+fn bounded_owner_diagnostic(value: &str, byte_limit: usize) -> (String, bool) {
+    let mut end = value.len().min(byte_limit);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    (value[..end].to_owned(), end != value.len())
+}
+
+impl RemoteOwnerStatusDto {
+    fn from_snapshot(snapshot: &RenderSnapshot) -> Self {
+        use scriptbots_runtime::{HostFault, HostHealth};
+
+        // Even worst-case JSON escaping of these two text budgets fits the
+        // browser's 16 KiB response ceiling, with room for all exact identities.
+        let fault = snapshot.health.fault().map(|fault| {
+            let (code, message) = match fault {
+                HostFault::Scientific { code, message, .. }
+                | HostFault::Protocol { code, message } => (code.as_str(), message.as_str()),
+                HostFault::Journal { failure, .. } => {
+                    (failure.code.as_str(), failure.message.as_str())
+                }
+            };
+            let (code, code_truncated) = bounded_owner_diagnostic(code, 128);
+            let (message, message_truncated) = bounded_owner_diagnostic(message, 2048);
+            let diagnostic_truncated = code_truncated || message_truncated;
+            match fault {
+                HostFault::Scientific { tick, .. } => RemoteOwnerFaultDto::Scientific {
+                    tick: tick.0.to_string(),
+                    code,
+                    message,
+                    diagnostic_truncated,
+                },
+                HostFault::Journal { batch_id, .. } => RemoteOwnerFaultDto::Journal {
+                    session_id: batch_id.session_id().get().to_string(),
+                    batch_sequence: batch_id.sequence().to_string(),
+                    code,
+                    message,
+                    diagnostic_truncated,
+                },
+                HostFault::Protocol { .. } => RemoteOwnerFaultDto::Protocol {
+                    code,
+                    message,
+                    diagnostic_truncated,
+                },
+            }
+        });
+        Self {
+            schema: "scriptbots.remote-owner-status.v1".to_owned(),
+            identity: RemoteOwnerIdentityDto {
+                session_id: snapshot.session_id.get().to_string(),
+                publication_revision: snapshot.revision.get().to_string(),
+                scientific_revision: snapshot.revisions.scientific.get().to_string(),
+                control_revision: snapshot.revisions.control.get().to_string(),
+                config_revision: snapshot.revisions.config.get().to_string(),
+                tick: snapshot.world.tick.to_string(),
+            },
+            lifecycle: snapshot.lifecycle,
+            playback: RemoteOwnerPlaybackDto {
+                paused: snapshot.playback.paused,
+                speed_multiplier: snapshot.playback.speed_multiplier,
+            },
+            pause_rules: snapshot.config.control.clone(),
+            auto_pause_reason: snapshot.auto_pause_reason.clone(),
+            health: match &snapshot.health {
+                HostHealth::Healthy => "healthy",
+                HostHealth::Blocked(_) => "blocked",
+                HostHealth::Faulted(_) => "faulted",
+            }
+            .to_owned(),
+            blocker: snapshot
+                .health
+                .blocker()
+                .map(|blocker| format!("{blocker:?}")),
+            fault,
+        }
+    }
 }
 
 /// Snapshot describing the current hydrology state.
@@ -180,6 +333,8 @@ pub struct KnobUpdate {
 /// Errors produced by the control domain when mutating configuration.
 #[derive(Debug, Error)]
 pub enum ControlError {
+    #[error("step batch reservation capacity exhausted: {0}")]
+    StepBatchCapacity(String),
     #[error("experiment execution capacity exhausted: {0}")]
     ExperimentCapacity(String),
     #[error("an experiment comparison is already running; retry after it completes")]
@@ -278,9 +433,13 @@ pub const JOURNAL_STATE_NOT_REQUIRED: &str = "not_required";
 ///
 /// The two axes are independent by design: application tracks
 /// `admitted`/`applied`/`rejected`/`failed`, journal tracks
-/// `not_required`/`pending`/`committed_volatile`/`durable`. Both axes come from the
-/// authoritative host receipt; admission alone does not advance either axis.
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+/// `not_required`/`pending`/`committed_volatile`/`durable`/`failed`. Both axes come from
+/// the authoritative host receipt; admission alone does not advance either axis.
+///
+/// When `applied_tick` is present, all three revisions identify that command's
+/// retained application boundary. Otherwise the revisions describe the latest
+/// published observation, not a completed application or a failure boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct CommandStatusDto {
     pub command_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -290,9 +449,53 @@ pub struct CommandStatusDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Object)]
     pub rejection_reason: Option<Value>,
+    /// Diagnosis from an admitted command whose application failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_failure: Option<CommandFailureDto>,
     pub journal_state: String,
+    /// Both receipt axes have settled under this owner's journal commitment contract.
+    /// This does not imply durable success: terminal failures and explicitly volatile
+    /// owners can settle too. Legacy receipts without this field remain unconfirmed.
+    #[serde(default)]
+    pub settled: bool,
+    /// Independent journal failure; an applied command can still carry this failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_failure: Option<CommandFailureDto>,
+    /// Exact retained application tick, absent for admitted, rejected and failed commands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_tick: Option<u64>,
     pub control_revision: u64,
     pub scientific_revision: u64,
+    pub config_revision: u64,
+}
+
+/// Bounded diagnostic from one authoritative command-status axis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct CommandFailureDto {
+    /// Owner-provided machine-readable category, at most 128 UTF-8 bytes.
+    pub code: String,
+    /// Owner-provided detail, at most 512 UTF-8 bytes.
+    pub message: String,
+    /// True when either diagnostic field was clipped at the transport boundary.
+    pub diagnostic_truncated: bool,
+}
+
+impl CommandFailureDto {
+    pub const MAX_CODE_BYTES: usize = 128;
+    pub const MAX_MESSAGE_BYTES: usize = 512;
+
+    fn from_diagnostic(code: &str, message: &str) -> Self {
+        // Two failures plus the WebSocket envelope and a 1024-byte request ID
+        // fit its 16 KiB ceiling even under worst-case JSON escaping.
+        let (code, code_truncated) = bounded_owner_diagnostic(code, Self::MAX_CODE_BYTES);
+        let (message, message_truncated) =
+            bounded_owner_diagnostic(message, Self::MAX_MESSAGE_BYTES);
+        Self {
+            code,
+            message,
+            diagnostic_truncated: code_truncated || message_truncated,
+        }
+    }
 }
 
 /// Retry authority for exactly the observed failed experiment generation.
@@ -403,7 +606,7 @@ pub struct MapApplyRequestBody {
     pub idempotency_key: Option<String>,
 }
 
-/// Largest step batch a single control request may submit.
+/// Largest step plan a control service may reserve without executing it.
 pub const MAX_STEP_BATCH: u64 = 100_000;
 /// Largest procedural map (in cells) a single generate request may build.
 pub const MAX_GENERATED_MAP_CELLS: u64 = 4096 * 4096;
@@ -715,6 +918,375 @@ pub struct ExperimentComparisonDto {
     pub status_generation: u64,
 }
 
+/// Procedures used for the reported intervals and p-values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ExperimentComparisonInference {
+    pub p_value_procedure: crate::lab::stats::PValueProcedure,
+    /// Actual number of paired sign assignments evaluated per endpoint.
+    pub sign_assignments_evaluated: usize,
+    pub confidence_interval_procedure: crate::lab::stats::ConfidenceIntervalProcedure,
+}
+
+/// Paired results in the requested metric order. The correction in `params`
+/// was applied once across all of these endpoints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExperimentComparisonFamily {
+    pub params: crate::lab::stats::AnalysisParams,
+    /// Absent for descriptive-only cohorts and reports written before procedure metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference: Option<ExperimentComparisonInference>,
+    pub comparisons: Vec<ExperimentComparisonDto>,
+}
+
+/// Maximum number of challengers compared with one shared baseline.
+pub const MAX_EXPERIMENT_COMPARISON_CHALLENGERS: usize = 7;
+/// Maximum encoded complete comparison report shared by REST and MCP.
+pub const MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES: usize = 256 * 1024;
+
+/// One complete, source-verified family across the requested arms and endpoints.
+///
+/// Rows are challenger-major, then metric-major, in the request's order. Every
+/// raw p-value enters one Benjamini-Hochberg correction across this entire
+/// rectangle. The common provenance names the single observed status generation;
+/// companion runs outside the selected family need not have completed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ExperimentComparisonFamilyDto {
+    pub schema_version: u16,
+    pub experiment_id: String,
+    pub baseline_variant: String,
+    pub challenger_variants: Vec<String>,
+    pub metrics: Vec<String>,
+    pub endpoint_tick: u64,
+    pub matched_seeds: Vec<u64>,
+    pub plan_digest: String,
+    pub status_generation: u64,
+    pub params: crate::lab::stats::AnalysisParams,
+    /// Explicitly null when the cohort contains only one independent seed pair.
+    pub inference: Option<ExperimentComparisonInference>,
+    pub comparisons: Vec<ExperimentComparisonDto>,
+}
+
+impl ExperimentComparisonFamily {
+    fn single(self) -> Result<ExperimentComparisonDto, ControlError> {
+        let [comparison] = <[_; 1]>::try_from(self.comparisons).map_err(|_| {
+            ControlError::Serialization("expected exactly one endpoint comparison".into())
+        })?;
+        Ok(comparison)
+    }
+}
+
+fn validate_experiment_comparison_family(
+    experiment_id: &str,
+    baseline_variant: &str,
+    challenger_variants: &[&str],
+    metrics: &[&str],
+) -> Result<(), ControlError> {
+    use crate::experiment_runner::{
+        EXPERIMENT_ENDPOINT_METRICS, MAX_RUN_COMPONENT_BYTES, validate_path_component,
+    };
+
+    if challenger_variants.is_empty()
+        || challenger_variants.len() > MAX_EXPERIMENT_COMPARISON_CHALLENGERS
+    {
+        return Err(ControlError::BadRequest(format!(
+            "choose between one and {MAX_EXPERIMENT_COMPARISON_CHALLENGERS} challenger variants"
+        )));
+    }
+    for (label, value) in [
+        ("experiment_id", experiment_id),
+        ("baseline_variant", baseline_variant),
+    ]
+    .into_iter()
+    .chain(
+        challenger_variants
+            .iter()
+            .map(|&id| ("challenger_variant", id)),
+    ) {
+        if value.len() > MAX_RUN_COMPONENT_BYTES {
+            return Err(ControlError::BadRequest(format!(
+                "{label} exceeds the {MAX_RUN_COMPONENT_BYTES}-byte experiment identity bound"
+            )));
+        }
+        validate_path_component(label, value)
+            .map_err(|error| ControlError::BadRequest(error.to_string()))?;
+    }
+    for (index, &challenger) in challenger_variants.iter().enumerate() {
+        if baseline_variant == challenger || challenger_variants[..index].contains(&challenger) {
+            return Err(ControlError::BadRequest(
+                "comparison requires distinct baseline and challenger variants".into(),
+            ));
+        }
+    }
+    if metrics.is_empty() || metrics.len() > EXPERIMENT_ENDPOINT_METRICS.len() {
+        return Err(ControlError::BadRequest(format!(
+            "choose between one and {} experiment endpoints",
+            EXPERIMENT_ENDPOINT_METRICS.len()
+        )));
+    }
+    for (index, metric) in metrics.iter().enumerate() {
+        if !EXPERIMENT_ENDPOINT_METRICS.contains(metric) {
+            return Err(ControlError::BadRequest(format!(
+                "unsupported experiment endpoint metric; expected one of {}",
+                EXPERIMENT_ENDPOINT_METRICS.join(", ")
+            )));
+        }
+        if metrics[..index].contains(metric) {
+            return Err(ControlError::BadRequest(format!(
+                "duplicate experiment endpoint '{metric}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Compare two arms of a standalone saved experiment using the same verified
+/// bundles, restored endpoints and paired statistics as the managed service.
+/// This path never starts workers, resumes runs, or writes experiment state.
+pub fn compare_saved_experiment_variants(
+    runner: &crate::experiment_runner::MatchedSeedExperimentRunner,
+    state_file: &Path,
+    baseline_variant: &str,
+    challenger_variant: &str,
+    metric: &str,
+) -> Result<ExperimentComparisonDto, ControlError> {
+    compare_saved_experiment_metrics(
+        runner,
+        state_file,
+        baseline_variant,
+        challenger_variant,
+        &[metric],
+    )?
+    .single()
+}
+
+/// Verify the selected cohorts once and analyze every requested endpoint in
+/// one multiple-comparison family. Any missing endpoint refuses the family.
+pub fn compare_saved_experiment_metrics(
+    runner: &crate::experiment_runner::MatchedSeedExperimentRunner,
+    state_file: &Path,
+    baseline_variant: &str,
+    challenger_variant: &str,
+    metrics: &[&str],
+) -> Result<ExperimentComparisonFamily, ControlError> {
+    let family = compare_saved_experiment_family(
+        runner,
+        state_file,
+        baseline_variant,
+        &[challenger_variant],
+        metrics,
+    )?;
+    Ok(ExperimentComparisonFamily {
+        params: family.params,
+        inference: family.inference,
+        comparisons: family.comparisons,
+    })
+}
+
+/// Compare selected arms of a saved experiment as one jointly analyzed endpoint
+/// family, without launching workers or changing any scientific artifact.
+pub fn compare_saved_experiment_family(
+    runner: &crate::experiment_runner::MatchedSeedExperimentRunner,
+    state_file: &Path,
+    baseline_variant: &str,
+    challenger_variants: &[&str],
+    metrics: &[&str],
+) -> Result<ExperimentComparisonFamilyDto, ControlError> {
+    validate_experiment_comparison_family(
+        &runner.experiment_id,
+        baseline_variant,
+        challenger_variants,
+        metrics,
+    )?;
+    compare_verified_variant_endpoints(
+        runner,
+        state_file,
+        baseline_variant,
+        challenger_variants,
+        metrics,
+    )
+}
+
+fn compare_verified_variant_endpoints(
+    runner: &crate::experiment_runner::MatchedSeedExperimentRunner,
+    state_file: &Path,
+    baseline_variant: &str,
+    challenger_variants: &[&str],
+    requested_metrics: &[&str],
+) -> Result<ExperimentComparisonFamilyDto, ControlError> {
+    use crate::experiment_runner::RunState;
+    use crate::lab::stats::{
+        AnalysisParams, RunSummary, RunSummaryParts, analyze_matched_seed_runs,
+    };
+
+    let experiment_id = &runner.experiment_id;
+    let variant_ids = std::iter::once(baseline_variant)
+        .chain(challenger_variants.iter().copied())
+        .collect::<Vec<_>>();
+    let variants = variant_ids
+        .iter()
+        .copied()
+        .map(|id| {
+            runner
+                .variants
+                .iter()
+                .find(|variant| variant.variant_id == id)
+                .ok_or_else(|| {
+                    ControlError::NotFound(format!(
+                        "variant '{id}' is not in experiment '{experiment_id}'"
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let status = runner
+        .status_snapshot(state_file)
+        .map_err(|error| ControlError::Serialization(error.to_string()))?;
+    if let Some(run) = status.runs.iter().find(|run| {
+        variant_ids.contains(&run.variant_id.as_str()) && run.state != RunState::Completed
+    }) {
+        return Err(ControlError::Conflict(format!(
+            "comparison run '{}' is {:?}; every declared seed must be completed",
+            run.run_id, run.state
+        )));
+    }
+    let endpoints = runner
+        .verified_comparison_endpoints(state_file, &status, &variant_ids)
+        .map_err(|error| ControlError::Serialization(error.to_string()))?;
+    let matched_seeds = endpoints[0]
+        .iter()
+        .map(|state| state.summary.seed)
+        .collect::<Vec<_>>();
+    let mut summaries = Vec::with_capacity(matched_seeds.len().saturating_mul(variant_ids.len()));
+    for (arm, states) in endpoints.into_iter().enumerate() {
+        let variant = variants[arm];
+        for state in states {
+            let metrics = state.summary.available_metrics();
+            if let Some(metric) = requested_metrics
+                .iter()
+                .copied()
+                .find(|metric| !metrics.get(*metric).is_some_and(|value| value.is_finite()))
+            {
+                return Err(ControlError::Conflict(format!(
+                    "endpoint '{metric}' is unavailable for run '{}' at tick {}; missing values are not replaced with zero",
+                    state.run_id, state.tick
+                )));
+            }
+            summaries.push(RunSummary::from_verified_parts(RunSummaryParts {
+                summary_path: Some(
+                    runner
+                        .output_dir
+                        .join(&state.run_id)
+                        .join("exports/summary.csv")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                run_id: state.run_id,
+                arm_id: u16::try_from(arm).expect("bounded comparison arms fit u16"),
+                seed: state.summary.seed,
+                config_digest: state.config_digest,
+                digest: state.scientific_digest,
+                ticks: state.tick,
+                metrics,
+                summary_artifact_digest: state.summary_artifact_digest,
+                variant_id: variant.variant_id.clone(),
+                config_overrides: variant.config_overrides.clone(),
+                interventions: variant.interventions.clone(),
+                brain_family: state.summary.brain_family,
+            }));
+        }
+    }
+    let metrics = requested_metrics
+        .iter()
+        .map(|&metric| metric.to_owned())
+        .collect::<Vec<_>>();
+    let analysis = analyze_matched_seed_runs(&summaries, &metrics, AnalysisParams::default())
+        .map_err(|error| ControlError::Conflict(format!("comparison unavailable: {error}")))?;
+    if analysis.effects.len() != requested_metrics.len() * challenger_variants.len() {
+        return Err(ControlError::Serialization(
+            "analysis returned an incomplete endpoint family".into(),
+        ));
+    }
+    let mut comparisons = Vec::with_capacity(analysis.effects.len());
+    for (index, effect) in analysis.effects.into_iter().enumerate() {
+        let challenger_index = index / requested_metrics.len();
+        if effect.control_arm != 0
+            || usize::from(effect.treatment_arm) != challenger_index + 1
+            || effect.metric != requested_metrics[index % requested_metrics.len()]
+            || effect.n_pairs != matched_seeds.len()
+        {
+            return Err(ControlError::Serialization(
+                "analysis changed the requested arm, endpoint or matched-seed family".into(),
+            ));
+        }
+        if !effect.mean_difference.is_finite()
+            || effect
+                .standardized_effect
+                .is_some_and(|value| !value.is_finite())
+            || effect
+                .ci_95
+                .is_some_and(|(low, high)| !low.is_finite() || !high.is_finite())
+            || !effect.raw_p_value.is_finite()
+            || !effect.adjusted.adjusted_p_value.is_finite()
+        {
+            return Err(ControlError::Serialization(
+                "comparison produced a non-finite endpoint estimate".into(),
+            ));
+        }
+        let descriptive_only = effect.n_pairs < 2;
+        comparisons.push(ExperimentComparisonDto {
+            experiment_id: experiment_id.clone(),
+            baseline_variant: baseline_variant.to_owned(),
+            challenger_variant: challenger_variants[challenger_index].to_owned(),
+            metric: effect.metric,
+            endpoint_tick: runner.max_ticks,
+            matched_seeds: matched_seeds.clone(),
+            mean_difference: effect.mean_difference,
+            ci_95: effect.ci_95,
+            standardized_effect: effect.standardized_effect,
+            p_value: (!descriptive_only).then_some(effect.raw_p_value),
+            adjusted_p_value: (!descriptive_only).then_some(effect.adjusted.adjusted_p_value),
+            significant: (!descriptive_only).then_some(effect.adjusted.rejected),
+            descriptive_only,
+            underpowered_reason: effect
+                .underpowered_reason
+                .map(|reason| reason.description()),
+            undefined_effect_reason: effect.undefined_reason.map(|reason| reason.description()),
+            plan_digest: status.plan_digest.clone(),
+            status_generation: status.generation,
+        });
+    }
+    let result = ExperimentComparisonFamilyDto {
+        schema_version: 1,
+        experiment_id: experiment_id.clone(),
+        baseline_variant: baseline_variant.to_owned(),
+        challenger_variants: challenger_variants
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect(),
+        metrics,
+        endpoint_tick: runner.max_ticks,
+        matched_seeds: matched_seeds.clone(),
+        plan_digest: status.plan_digest,
+        status_generation: status.generation,
+        params: analysis.params,
+        inference: (matched_seeds.len() >= 2).then_some(ExperimentComparisonInference {
+            p_value_procedure: analysis.p_value_procedure,
+            sign_assignments_evaluated: analysis.sign_assignments_evaluated,
+            confidence_interval_procedure: analysis.confidence_interval_procedure,
+        }),
+        comparisons,
+    };
+    if serde_json::to_vec_pretty(&result)
+        .map_err(ControlError::serialization)?
+        .len()
+        > MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES
+    {
+        return Err(ControlError::PayloadTooLarge(
+            "comparison family exceeds its encoded response bound".into(),
+        ));
+    }
+    Ok(result)
+}
+
 /// Summary of an experiment for paginated listings.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ExperimentSummaryDto {
@@ -778,8 +1350,17 @@ pub struct CheckpointBranchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Object)]
     pub intervention: Option<crate::branch_study::StudyIntervention>,
+    /// Completed transitions after the saved cut before applying the intervention.
+    /// Zero applies at the saved boundary. Must be less than `ticks`; a nonzero
+    /// delay requires an intervention and leaves an observed transition afterward.
+    #[serde(default, skip_serializing_if = "checkpoint_branch_delay_is_zero")]
+    pub intervention_delay_ticks: u64,
     /// Required retry identity. A changed request cannot reuse an admitted key.
     pub idempotency_key: String,
+}
+
+const fn checkpoint_branch_delay_is_zero(delay: &u64) -> bool {
+    *delay == 0
 }
 
 impl CheckpointBranchRequest {
@@ -805,6 +1386,16 @@ impl CheckpointBranchRequest {
             return Err(ControlError::BadRequest(format!(
                 "ticks must be in 1..={MAX_CHECKPOINT_BRANCH_TICKS}"
             )));
+        }
+        if self.intervention_delay_ticks >= self.ticks {
+            return Err(ControlError::BadRequest(
+                "intervention_delay_ticks must be less than ticks so the intervention has an observed transition".to_owned(),
+            ));
+        }
+        if self.intervention_delay_ticks != 0 && self.intervention.is_none() {
+            return Err(ControlError::BadRequest(
+                "a nonzero intervention_delay_ticks requires an intervention".to_owned(),
+            ));
         }
         if self.idempotency_key.trim().is_empty()
             || self.idempotency_key.len() > MAX_CHECKPOINT_BRANCH_KEY_BYTES
@@ -1018,165 +1609,11 @@ pub struct PaginatedArtifactsResponse {
 }
 
 /// Maximum artifact download size enforced at boundary (64 MB).
-pub const MAX_ARTIFACT_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ARTIFACT_DOWNLOAD_BYTES: usize =
+    scriptbots_runtime::lab_workflows::LAB_MAX_ARTIFACT_BYTES;
 
 /// Standard FIPS 180-4 SHA-256 digest in pure Rust.
-#[allow(
-    clippy::many_single_char_names,
-    clippy::too_many_lines,
-    clippy::cast_possible_truncation
-)]
-pub fn compute_sha256(data: &[u8]) -> String {
-    let mut h: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    let k: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0x00);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, item) in w.iter_mut().take(16).enumerate() {
-            *item = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let mut a = h[0];
-        let mut b = h[1];
-        let mut c = h[2];
-        let mut d = h[3];
-        let mut e = h[4];
-        let mut f = h[5];
-        let mut g = h[6];
-        let mut h_val = h[7];
-
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h_val
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(k[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h_val = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(h_val);
-    }
-
-    format!(
-        "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
-        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]
-    )
-}
+pub use replay_kernel::compute_sha256;
 
 /// Compute hex BLAKE3 hash of arbitrary bytes.
 pub fn compute_blake3(data: &[u8]) -> String {
@@ -1331,6 +1768,161 @@ fn sync_checkpoint_directory(path: &Path) -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+const NATIVE_ARTIFACT_EXPORT_SCHEMA: &str = "scriptbots.native-artifact-export.v1";
+const MAX_NATIVE_ARTIFACT_EXPORT_MANIFEST_BYTES: usize = 32 * 1024;
+
+/// Copy provenance, separate from checkpoint/journal durability receipts.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeArtifactExportManifestV1 {
+    schema: String,
+    request_id: String,
+    // A decimal string preserves the complete identity in ordinary JSON tools.
+    source_session_id: String,
+    artifact: scriptbots_runtime::lab_workflows::LabArtifact,
+    export_directory: String,
+    output_path: String,
+    manifest_path: String,
+}
+
+fn native_artifact_export_path_is_canonical(path: &Path, canonical: &Path) -> bool {
+    if path == canonical {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut requested = path.components();
+        let mut resolved = canonical.components();
+        let (Some(Component::Prefix(left)), Some(Component::Prefix(right))) =
+            (requested.next(), resolved.next())
+        else {
+            return false;
+        };
+        // Windows canonicalize adds this prefix without changing the location.
+        let same_prefix = match (left.kind(), right.kind()) {
+            (Prefix::Disk(left), Prefix::VerbatimDisk(right)) => left.eq_ignore_ascii_case(&right),
+            (
+                Prefix::UNC(left_server, left_share),
+                Prefix::VerbatimUNC(right_server, right_share),
+            ) => left_server == right_server && left_share == right_share,
+            _ => false,
+        };
+        same_prefix && requested.eq(resolved)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn verify_native_artifact_export_directory(
+    path: &Path,
+    expected: Option<&fs::Metadata>,
+) -> Result<fs::Metadata, ControlError> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| ControlError::Serialization(error.to_string()))?;
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| ControlError::Serialization(error.to_string()))?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || !native_artifact_export_path_is_canonical(path, &canonical)
+        || expected.is_some_and(|expected| !same_artifact_identity(expected, &metadata))
+    {
+        return Err(ControlError::BadRequest(format!(
+            "native artifact export directory {} is aliased, replaced or not a directory",
+            path.display()
+        )));
+    }
+    Ok(metadata)
+}
+
+fn native_artifact_export_existing_ancestor(
+    path: &Path,
+) -> Result<(PathBuf, fs::Metadata), ControlError> {
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                return verify_native_artifact_export_directory(ancestor, None)
+                    .map(|metadata| (ancestor.to_path_buf(), metadata));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ControlError::Serialization(error.to_string())),
+        }
+    }
+    Err(ControlError::BadRequest(
+        "native artifact export has no existing absolute parent directory".to_owned(),
+    ))
+}
+
+/// Keep a partial write intact when the filesystem cannot complete the copy.
+/// The writer argument makes that real I/O failure boundary independently testable.
+fn write_native_artifact_export_file(
+    path: &Path,
+    bytes: &[u8],
+    write: impl FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<fs::File, ControlError> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| ControlError::Serialization(error.to_string()))?;
+    verify_open_artifact(path, &file)?;
+    write(&mut file, bytes).map_err(|error| ControlError::Serialization(error.to_string()))?;
+    file.sync_all()
+        .map_err(|error| ControlError::Serialization(error.to_string()))?;
+    verify_open_artifact(path, &file)?;
+    Ok(file)
+}
+
+fn verify_native_artifact_export_file(
+    path: &Path,
+    written: &fs::File,
+    max_bytes: usize,
+    byte_size: u64,
+    checksum_blake3: &str,
+    checksum_sha256: &str,
+) -> Result<(), ControlError> {
+    let (read, bytes) = open_artifact_file_bounded(path, max_bytes, false)?;
+    verify_artifact_identity(
+        &written
+            .metadata()
+            .map_err(|error| ControlError::Serialization(error.to_string()))?,
+        &read
+            .metadata()
+            .map_err(|error| ControlError::Serialization(error.to_string()))?,
+    )?;
+    if bytes.len() as u64 != byte_size
+        || compute_blake3(&bytes) != checksum_blake3
+        || compute_sha256(&bytes) != checksum_sha256
+    {
+        return Err(ControlError::InvalidPatch(format!(
+            "native artifact export {} failed copied-byte verification",
+            path.display()
+        )));
+    }
+    verify_open_artifact(path, written)
+}
+
+fn preserve_native_artifact_export_failure(path: &Path, error: ControlError) -> ControlError {
+    ControlError::Serialization(format!(
+        "native artifact export was not confirmed: {error}; any partial or existing files are preserved at {}",
+        path.display()
+    ))
 }
 
 const MAX_EXPERIMENT_DEFINITION_BYTES: u64 = 1024 * 1024;
@@ -1499,9 +2091,10 @@ fn valid_world_digest_v1(value: &str) -> bool {
 fn checkpoint_branch_specs(
     request: &CheckpointBranchRequest,
     source_tick: u64,
-) -> Vec<crate::branch_study::StudyBranchSpec> {
+) -> Result<Vec<crate::branch_study::StudyBranchSpec>, ControlError> {
     use crate::branch_study::StudyBranchSpec;
 
+    request.validate_shape()?;
     let mut branches = vec![StudyBranchSpec {
         branch_id: "control".to_owned(),
         description: format!("{}: unchanged scientific future", request.branch_name),
@@ -1509,14 +2102,21 @@ fn checkpoint_branch_specs(
         scheduled_tick: None,
     }];
     if let Some(intervention) = request.intervention.clone() {
+        let scheduled_tick = source_tick
+            .checked_add(request.intervention_delay_ticks)
+            .ok_or_else(|| {
+                ControlError::BadRequest(
+                    "saved checkpoint tick plus intervention delay overflows".to_owned(),
+                )
+            })?;
         branches.push(StudyBranchSpec {
             branch_id: "treatment".to_owned(),
             description: format!("{}: requested intervention", request.branch_name),
             intervention: Some(intervention),
-            scheduled_tick: Some(source_tick),
+            scheduled_tick: Some(scheduled_tick),
         });
     }
-    branches
+    Ok(branches)
 }
 
 fn write_checkpoint_branch_record(
@@ -1634,7 +2234,7 @@ impl CheckpointBranchDefinitionV1 {
             || self.plan.source_checkpoint.as_deref()
                 != Some(directory.join("study/source_checkpoint.bin").as_path())
             || serde_json::to_vec(&self.plan.branches).map_err(ControlError::serialization)?
-                != serde_json::to_vec(&checkpoint_branch_specs(&self.request, self.source_tick))
+                != serde_json::to_vec(&checkpoint_branch_specs(&self.request, self.source_tick)?)
                     .map_err(ControlError::serialization)?
         {
             return Err(checkpoint_branch_catalog_error(
@@ -1642,6 +2242,9 @@ impl CheckpointBranchDefinitionV1 {
                 "admission version, request, plan or source identity mismatch",
             ));
         }
+        // Recovery never executes a future. Admission already validated the exact
+        // envelope bound by source_checksum_blake3, including its continuity policy.
+        // Apply universal limits here so complete-source receipts remain discoverable.
         crate::branch_study::validate_study_config(&self.plan.config)
             .map_err(|error| checkpoint_branch_catalog_error(directory, error))?;
         Ok(())
@@ -1875,16 +2478,22 @@ impl ExperimentJob {
         self.runner
             .verify_completed_status(&self.state_file, &status)
             .map_err(|error| experiment_catalog_error(&self.state_file, error))?;
-        services.publish_experiment_artifacts(&status, &self.artifact_root)?;
+        DataServices::publish_experiment_artifacts(
+            &services.artifacts,
+            &status,
+            &self.artifact_root,
+        )?;
         *published = Some(status.generation);
         Ok(())
     }
 
     /// Start (or restart) the batch worker. `running` is raised before the
     /// thread exists so a status read can never observe a false idle gap.
+    /// Retain only the artifact catalog, not the service that owns this worker:
+    /// the final external owner must remain able to cancel and join the batch.
     fn start(
         &mut self,
-        services: std::sync::Arc<DataServices>,
+        artifacts: Arc<Mutex<BTreeMap<String, RetainedArtifact>>>,
         mut reservation: ExperimentExecutionReservation,
     ) {
         use std::sync::atomic::Ordering;
@@ -1902,9 +2511,12 @@ impl ExperimentJob {
             .spawn(move || {
                 let _reservation = reservation;
                 let outcome = match runner.execute_batch_until_cancelled(&state_file, &cancel) {
-                    Ok(status) => services
-                        .publish_experiment_artifacts(&status, &artifact_root)
-                        .map_err(|error| format!("artifact publication failed: {error}")),
+                    Ok(status) => DataServices::publish_experiment_artifacts(
+                        &artifacts,
+                        &status,
+                        &artifact_root,
+                    )
+                    .map_err(|error| format!("artifact publication failed: {error}")),
                     Err(error) => Err(error.to_string()),
                 };
                 if let Err(error) = outcome {
@@ -2018,6 +2630,8 @@ impl ExperimentJob {
 }
 
 /// Canonical in-process data services managing experiments, checkpoints, and artifacts.
+/// Releasing the final owner cancels and joins its workers at their existing safe
+/// boundaries. Use explicit shutdown to receive any worker errors directly.
 #[derive(Debug)]
 pub struct DataServices {
     experiments: Mutex<BTreeMap<String, ExperimentJob>>,
@@ -2063,7 +2677,7 @@ impl CheckpointBranchJob {
     fn start(
         &mut self,
         runner: crate::branch_study::BranchStudyOrchestrator,
-        checkpoint: scriptbots_core::WorldCheckpointV1,
+        checkpoint: CatalogCheckpoint,
         artifact_root: PathBuf,
         artifacts: Arc<Mutex<BTreeMap<String, RetainedArtifact>>>,
         reservation: ExperimentExecutionReservation,
@@ -2078,7 +2692,14 @@ impl CheckpointBranchJob {
             .stack_size(32 * 1024 * 1024)
             .spawn(move || {
                 let _reservation = reservation;
-                let result = runner.execute_from_checkpoint(&checkpoint, Some(&cancel));
+                let result = match &checkpoint {
+                    CatalogCheckpoint::Science(checkpoint) => {
+                        runner.execute_from_checkpoint(checkpoint, Some(&cancel))
+                    }
+                    CatalogCheckpoint::Host(checkpoint) => {
+                        runner.execute_from_host_checkpoint(checkpoint, Some(&cancel))
+                    }
+                };
                 let result = match result {
                     Ok(report) => stage_checkpoint_branch_artifacts(
                         &artifact_root,
@@ -2437,6 +3058,41 @@ fn stage_checkpoint_branch_artifacts(
         output.join(artifact_path),
         Some((*byte_size, checksum_blake3.clone())),
     );
+    // The report retains only the overall source digest. Derive the full run-ID
+    // input from the exact admitted envelope, rather than trusting a bundle's
+    // self-consistent manifest or reconstructing missing digest lanes.
+    let source_bytes = read_artifact_file_bounded(
+        &output.join(artifact_path),
+        usize::try_from(*byte_size)
+            .map_err(|error| ControlError::PayloadTooLarge(error.to_string()))?,
+    )?;
+    if source_bytes.len() as u64 != *byte_size || compute_blake3(&source_bytes) != *checksum_blake3
+    {
+        return Err(ControlError::InvalidPatch(
+            "checkpoint branch source differs from its immutable admission".to_owned(),
+        ));
+    }
+    let source =
+        CatalogCheckpoint::decode(scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA, &source_bytes)
+            .or_else(|_| {
+                CatalogCheckpoint::decode(
+                    scriptbots_core::WORLD_CHECKPOINT_V1_SCHEMA,
+                    &source_bytes,
+                )
+            })?;
+    let science = source.science();
+    if science.tick().0 != definition.source_tick
+        || science.source_digest().overall != definition.world_digest_v1
+        || serde_json::to_vec(science.config()).map_err(ControlError::serialization)?
+            != serde_json::to_vec(&definition.plan.config).map_err(ControlError::serialization)?
+    {
+        return Err(ControlError::InvalidPatch(
+            "checkpoint branch source does not describe its admitted plan".to_owned(),
+        ));
+    }
+    let source_digest = science.source_digest().clone();
+    drop(source);
+    drop(source_bytes);
     for (branch, spec) in report.branch_reports.iter().zip(&definition.plan.branches) {
         let bundle = output.join(format!("bundle_{}", branch.branch_id));
         if !branch.bundle_verified
@@ -2470,6 +3126,26 @@ fn stage_checkpoint_branch_artifacts(
         {
             return Err(ControlError::PayloadTooLarge(
                 "checkpoint branch bundle contains too many artifacts".to_owned(),
+            ));
+        }
+        let expected_manifest = definition
+            .plan
+            .bundle_manifest(spec, &source_digest, &report.source)
+            .map_err(|error| ControlError::InvalidPatch(error.to_string()))?;
+        if parsed.manifest != expected_manifest
+            || parsed.digests.max_tick != definition.target_tick
+            || parsed.artifacts.len() != crate::branch_study::STUDY_BRANCH_ARTIFACTS.len()
+            || crate::branch_study::STUDY_BRANCH_ARTIFACTS
+                .iter()
+                .any(|(path, artifact_type)| {
+                    !parsed.artifacts.iter().any(|artifact| {
+                        artifact.relative_path == *path && artifact.artifact_type == *artifact_type
+                    })
+                })
+        {
+            return Err(ControlError::InvalidPatch(
+                "checkpoint branch bundle identity or artifact roster differs from its admitted study"
+                    .to_owned(),
             ));
         }
         // Bundle checksums alone cannot bind an intact bundle copied from another
@@ -2639,6 +3315,68 @@ struct RetainedCheckpoint {
     source_scheduled_input_count: u64,
 }
 
+/// An immutable catalog source keeps its declared codec and complete science authority.
+enum CatalogCheckpoint {
+    Science(Box<scriptbots_core::WorldCheckpointV1>),
+    Host(Box<scriptbots_runtime::HostCheckpointV1>),
+}
+
+impl CatalogCheckpoint {
+    fn decode(schema: &str, bytes: &[u8]) -> Result<Self, ControlError> {
+        match schema {
+            scriptbots_core::WORLD_CHECKPOINT_V1_SCHEMA => {
+                scriptbots_core::WorldCheckpointV1::decode(bytes)
+                    .map(|checkpoint| Self::Science(Box::new(checkpoint)))
+                    .map_err(|error| ControlError::Serialization(error.to_string()))
+            }
+            scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA => {
+                scriptbots_runtime::HostCheckpointV1::decode(bytes)
+                    .map(|checkpoint| Self::Host(Box::new(checkpoint)))
+                    .map_err(|error| ControlError::Serialization(error.to_string()))
+            }
+            _ => Err(ControlError::InvalidPatch(
+                "unsupported checkpoint catalog schema".into(),
+            )),
+        }
+    }
+
+    fn science(&self) -> &scriptbots_core::WorldCheckpointV1 {
+        match self {
+            Self::Science(checkpoint) => checkpoint,
+            Self::Host(checkpoint) => checkpoint.world_checkpoint(),
+        }
+    }
+
+    fn schema(&self) -> &'static str {
+        match self {
+            Self::Science(_) => scriptbots_core::WORLD_CHECKPOINT_V1_SCHEMA,
+            Self::Host(_) => scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA,
+        }
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, ControlError> {
+        match self {
+            Self::Science(checkpoint) => checkpoint
+                .encode()
+                .map_err(|error| ControlError::Serialization(error.to_string())),
+            Self::Host(checkpoint) => checkpoint
+                .encode()
+                .map_err(|error| ControlError::Serialization(error.to_string())),
+        }
+    }
+
+    /// Explicitly extracting the raw component must not discard retained auxiliary science.
+    #[cfg(test)]
+    fn standalone_science(&self) -> Result<scriptbots_core::WorldCheckpointV1, ControlError> {
+        match self {
+            Self::Science(checkpoint) => checkpoint.validate_standalone_restore(),
+            Self::Host(checkpoint) => checkpoint.validate_standalone_projection(),
+        }
+        .map_err(|error| ControlError::BadRequest(error.to_string()))?;
+        Ok(self.science().clone())
+    }
+}
+
 const CHECKPOINT_CATALOG_SUFFIX: &str = ".checkpoint.json";
 const CHECKPOINT_CATALOG_READY_SUFFIX: &str = ".checkpoint.ready";
 const MAX_CHECKPOINT_CATALOG_RECORD_BYTES: usize = 16 * 1024;
@@ -2651,7 +3389,7 @@ const MAX_CHECKPOINT_DISCOVERY_BYTES: u64 = 256 * 1024 * 1024;
 
 // Admission limits for a saved remote canvas, not a total resident-memory guarantee.
 const MAX_CHECKPOINT_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CHECKPOINT_PREVIEW_GRID_CELLS: u64 = 262_144;
+#[cfg(test)]
 const MAX_CHECKPOINT_PREVIEW_HISTORY: usize = 10_000;
 
 /// A completed file catalog entry, published only after the original writer
@@ -2674,8 +3412,8 @@ struct CheckpointRequestAdmission {
     idempotency_key: String,
     request_hash: String,
     metadata: CheckpointMetadataDto,
-    /// Original capture context only. WorldCheckpointV1 excludes host identity,
-    /// and recovery never adopts this session.
+    /// Original capture context only. Recovery never adopts this session or owner,
+    /// including when the saved artifact carries the complete owner envelope.
     source_session: scriptbots_runtime::HostSessionId,
 }
 
@@ -2864,7 +3602,11 @@ fn read_checkpoint_catalog_record(
         || record.checksum_blake3 != compute_blake3(&encoded)
         || metadata.checkpoint_id != id
         || !id.ends_with(&format!("-t{}", metadata.tick))
-        || metadata.schema != scriptbots_core::WORLD_CHECKPOINT_V1_SCHEMA
+        || !matches!(
+            metadata.schema.as_str(),
+            scriptbots_core::WORLD_CHECKPOINT_V1_SCHEMA
+                | scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA
+        )
         || metadata.byte_size == 0
         || metadata
             .description
@@ -2897,8 +3639,9 @@ fn verify_checkpoint_catalog_payload(
     {
         return Err(checkpoint_catalog_error(&path, "artifact identity changed"));
     }
-    let checkpoint = scriptbots_core::WorldCheckpointV1::decode(&bytes)
+    let source = CatalogCheckpoint::decode(&metadata.schema, &bytes)
         .map_err(|error| checkpoint_catalog_error(&path, error))?;
+    let checkpoint = source.science();
     if checkpoint.tick().0 != metadata.tick
         || checkpoint.agent_count() != metadata.agent_count
         || checkpoint.source_digest().overall != metadata.world_digest_v1
@@ -2994,12 +3737,76 @@ fn write_checkpoint_catalog(
 }
 
 /// Hard bound on the complete checkpoint-to-current verification interval.
-pub(crate) const MAX_EVENT_REVIEW_TICKS: u64 = 1_024;
+pub(crate) const MAX_EVENT_REVIEW_TICKS: u64 = replay_kernel::MAX_EVENT_REVIEW_TICKS;
 
 pub(crate) struct EventCanvasReview {
     pub snapshot: Arc<RenderSnapshot>,
     pub checkpoint_id: String,
     pub base_tick: u64,
+    pub verification: scriptbots_runtime::lab_workflows::LabReplayVerification,
+}
+
+/// Admission checks for a remote reconstruction. These bound retained inputs and
+/// completed populations, not a tick's transient allocations or execution time.
+#[derive(Clone, Copy)]
+struct CanvasReplayLimits {
+    max_agents: usize,
+}
+
+#[cfg(test)]
+type CanvasReplayPendingInputs = replay_kernel::ReplayPendingInputs;
+
+impl CanvasReplayLimits {
+    const REMOTE: Self = Self {
+        max_agents: scriptbots_runtime::remote::REMOTE_MAX_AGENTS,
+    };
+
+    fn shared(self) -> replay_kernel::ReplayLimits {
+        replay_kernel::ReplayLimits {
+            max_agents: self.max_agents,
+        }
+    }
+
+    fn validate_config(
+        self,
+        config: &ScriptBotsConfig,
+        population: usize,
+    ) -> Result<(), ControlError> {
+        self.shared()
+            .validate_config(config, population)
+            .map_err(Into::into)
+    }
+
+    #[cfg(test)]
+    fn admit_command(
+        self,
+        world: &WorldState,
+        command: &ControlCommand,
+        pending: &mut CanvasReplayPendingInputs,
+    ) -> Result<(), ControlError> {
+        self.shared()
+            .admit_command(world, command, pending)
+            .map_err(Into::into)
+    }
+
+    #[cfg(test)]
+    fn archive_spawn_count(
+        world: &WorldState,
+        selector: &scriptbots_core::CellSelector,
+        headroom: Option<u32>,
+    ) -> Result<usize, ControlError> {
+        replay_kernel::ReplayLimits::archive_spawn_count(world, selector, headroom)
+            .map_err(Into::into)
+    }
+
+    #[cfg(test)]
+    fn validate_step(
+        self,
+        world: &WorldState,
+        pending: &CanvasReplayPendingInputs,
+    ) -> Result<(), ControlError> {
+        self.shared().validate_step(world, pending).map_err(Into::into)
+    }
 }
 
 #[derive(Debug)]
@@ -3034,6 +3841,54 @@ impl CheckpointRetentionState {
             })?
             .verify()
             .map_err(|error| ControlError::CheckpointRetentionUnavailable(error.to_string()))
+    }
+
+    /// A cached receipt is usable only while its completed catalog still names
+    /// the same saved cut in exactly one retained root. Payload bytes are
+    /// verified separately by downloads and exact capture retries.
+    fn verify_completed_catalog(
+        &self,
+        directory: &Path,
+        expected: &CheckpointMetadataDto,
+    ) -> Result<(), ControlError> {
+        if self.directories.len() > MAX_CHECKPOINT_DISCOVERY_ENTRIES {
+            return Err(ControlError::CheckpointCapacity(
+                "checkpoint discovery directory budget exceeded".into(),
+            ));
+        }
+        let id = &expected.checkpoint_id;
+        let mut found = None;
+        for root in self.directories.keys() {
+            self.verify_directory(root)?;
+            let path = root.join(format!("{id}{CHECKPOINT_CATALOG_READY_SUFFIX}"));
+            match fs::symlink_metadata(&path) {
+                Ok(_) if found.is_some() => {
+                    return Err(ControlError::Conflict(format!(
+                        "checkpoint {id} appears in multiple retained directories"
+                    )));
+                }
+                Ok(_) => found = Some(root),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(checkpoint_catalog_error(&path, error)),
+            }
+        }
+        let Some(found) = found else {
+            return Err(checkpoint_catalog_error(
+                &directory.join(format!("{id}{CHECKPOINT_CATALOG_READY_SUFFIX}")),
+                "cached checkpoint completion marker is missing",
+            ));
+        };
+        if found != directory {
+            return Err(ControlError::Conflict(format!(
+                "checkpoint {id} changed its retained artifact root"
+            )));
+        }
+        if read_checkpoint_catalog(directory, id)? != *expected {
+            return Err(ControlError::Conflict(format!(
+                "checkpoint {id} has conflicting retained descriptors"
+            )));
+        }
+        Ok(())
     }
 
     fn request_admission(
@@ -3617,27 +4472,28 @@ impl DataServices {
             .checkpoint_retention
             .lock()
             .map_err(|_| ControlError::Lock)?;
-        if retention.directories.len() > MAX_CHECKPOINT_DISCOVERY_ENTRIES {
-            return Err(ControlError::CheckpointCapacity(
-                "checkpoint discovery directory budget exceeded".into(),
-            ));
+        let metadata = self
+            .checkpoints
+            .lock()
+            .map_err(|_| ControlError::Lock)?
+            .get(id)
+            .cloned()
+            .ok_or_else(|| ControlError::NotFound(format!("checkpoint '{id}' not found")))?;
+        let artifact = self
+            .artifacts
+            .lock()
+            .map_err(|_| ControlError::Lock)?
+            .get(id)
+            .cloned()
+            .ok_or_else(|| {
+                ControlError::Conflict(format!("checkpoint {id} lost its retained artifact"))
+            })?;
+        if artifact.metadata != checkpoint_artifact_metadata(&metadata) {
+            return Err(ControlError::Conflict(format!(
+                "checkpoint {id} has conflicting retained artifact metadata"
+            )));
         }
-        let mut found = false;
-        for directory in retention.directories.keys() {
-            retention.verify_directory(directory)?;
-            let path = directory.join(format!("{id}{CHECKPOINT_CATALOG_READY_SUFFIX}"));
-            match fs::symlink_metadata(&path) {
-                Ok(_) if found => {
-                    return Err(ControlError::Conflict(format!(
-                        "checkpoint {id} appears in multiple retained directories"
-                    )));
-                }
-                Ok(_) => found = true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(checkpoint_catalog_error(&path, error)),
-            }
-        }
-        Ok(())
+        retention.verify_completed_catalog(&artifact.directory, &metadata)
     }
 
     /// Recover only completed descriptors in leased roots. Uncatalogued binary
@@ -3703,6 +4559,23 @@ impl DataServices {
         let mut identity_counts = BTreeMap::new();
         for (_, id) in &paths {
             *identity_counts.entry(id.clone()).or_insert(0_usize) += 1;
+        }
+        for id in self
+            .checkpoints
+            .lock()
+            .map_err(|_| ControlError::Lock)?
+            .keys()
+            .filter(|id| {
+                valid_checkpoint_catalog_id(id)
+                    && requested.is_none_or(|requested| requested == id.as_str())
+                    && !identity_counts.contains_key(*id)
+            })
+        {
+            first_error.get_or_insert_with(|| {
+                ControlError::CheckpointRetentionUnavailable(format!(
+                    "checkpoint {id} lost its completed catalog marker; cached metadata cannot establish recoverability"
+                ))
+            });
         }
         for (id, count) in &identity_counts {
             if *count > 1 {
@@ -3968,11 +4841,12 @@ impl DataServices {
     /// Publish only completed, bounded, verified bundles. Stage the entire slice
     /// before taking the catalog lock so a failure cannot expose a partial slice.
     fn publish_experiment_artifacts(
-        &self,
+        artifacts: &Mutex<BTreeMap<String, RetainedArtifact>>,
         status: &crate::experiment_runner::ExperimentBatchStatus,
         root: &Path,
     ) -> Result<(), ControlError> {
-        self.publish_experiment_artifact_records(
+        Self::publish_experiment_artifact_records(
+            artifacts,
             &status.experiment_id,
             status
                 .runs
@@ -3986,7 +4860,7 @@ impl DataServices {
     /// Publish a selected, semantically verified run or the completed batch slice.
     /// Keep catalog identities immutable and expose no files from a failed slice.
     fn publish_experiment_artifact_records<'a>(
-        &self,
+        artifacts: &Mutex<BTreeMap<String, RetainedArtifact>>,
         experiment_id: &str,
         runs: impl IntoIterator<Item = &'a crate::experiment_runner::RunRecord>,
         root: &Path,
@@ -4123,7 +4997,7 @@ impl DataServices {
                 );
             }
         }
-        let mut catalog = self.artifacts.lock().map_err(|_| ControlError::Lock)?;
+        let mut catalog = artifacts.lock().map_err(|_| ControlError::Lock)?;
         for (id, observed) in &staged {
             if let Some(retained) = catalog.get(id)
                 && (retained.directory != observed.directory
@@ -4277,6 +5151,18 @@ impl Default for DataServices {
     }
 }
 
+impl Drop for DataServices {
+    fn drop(&mut self) {
+        // Workers retain their catalog and reservation state, never this owner.
+        // Thus its final external release can signal every sibling before joining
+        // any of them, without a worker retaining itself or joining its own thread.
+        // Explicit runtime shutdown remains the fallible, caller-visible path.
+        if let Err(error) = self.shutdown_experiments() {
+            tracing::error!(%error, "experiment services failed during drop");
+        }
+    }
+}
+
 /// Shared handle used by REST, CLI, and MCP surfaces to access the running world.
 #[derive(Clone)]
 pub struct ControlHandle {
@@ -4284,9 +5170,13 @@ pub struct ControlHandle {
     knobs_cache: KnobsCache,
     command_counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
     command_namespace: u64,
+    step_batches: Arc<step_batches::StepBatchRegistry>,
     database_path: Option<std::path::PathBuf>,
     checkpoint_writer: Option<scriptbots_storage::StorageCheckpointWriter>,
     data_services: std::sync::Arc<DataServices>,
+    lab_export_directory: Arc<Result<String, String>>,
+    #[cfg(feature = "bevy_render")]
+    native_view: Arc<Mutex<Option<scriptbots_bevy::native_view::NativeViewControl>>>,
 }
 
 fn allocate_control_command_namespace() -> u64 {
@@ -4310,10 +5200,42 @@ impl ControlHandle {
             knobs_cache: std::sync::Arc::new(Mutex::new(None)),
             command_counter: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             command_namespace: allocate_control_command_namespace(),
+            step_batches: Arc::new(step_batches::StepBatchRegistry::default()),
             database_path: None,
             checkpoint_writer: None,
             data_services: std::sync::Arc::new(DataServices::default()),
+            lab_export_directory: Arc::new(crate::renderer::configured_lab_export_directory()),
+            #[cfg(feature = "bevy_render")]
+            native_view: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn lab_export_directory(&self) -> Result<&str, ControlError> {
+        self.lab_export_directory
+            .as_ref()
+            .as_deref()
+            .map_err(|error| ControlError::BadRequest(error.clone()))
+    }
+
+    /// Attach or detach the in-process native presentation endpoint.
+    #[cfg(feature = "bevy_render")]
+    pub fn attach_native_view(
+        &self,
+        view: Option<scriptbots_bevy::native_view::NativeViewControl>,
+    ) -> Result<(), ControlError> {
+        *self.native_view.lock().map_err(|_| ControlError::Lock)? = view;
+        Ok(())
+    }
+
+    #[cfg(feature = "bevy_render")]
+    pub(crate) fn native_view(
+        &self,
+    ) -> Result<Option<scriptbots_bevy::native_view::NativeViewControl>, ControlError> {
+        Ok(self
+            .native_view
+            .lock()
+            .map_err(|_| ControlError::Lock)?
+            .clone())
     }
 
     /// Immutable owner identity, available without requesting or advancing a snapshot.
@@ -4430,6 +5352,9 @@ impl ControlHandle {
                 "artifacts_storage".into(),
                 "map_generation".into(),
                 "narrative_search".into(),
+                "narrative_run_catalog".into(),
+                "narrative_island_catalog".into(),
+                "narrative_population_history".into(),
             ],
         }
     }
@@ -4455,6 +5380,7 @@ impl ControlHandle {
                 "/api/v1/experiments".into(),
                 "/api/v1/experiments/{experiment_id}".into(),
                 "/api/v1/experiments/{experiment_id}/compare".into(),
+                "/api/v1/experiments/{experiment_id}/compare-family".into(),
                 "/api/v1/experiments/{experiment_id}/runs/{run_id}/artifacts".into(),
                 "/api/v1/experiments/{experiment_id}/cancel".into(),
                 "/api/v1/experiments/{experiment_id}/resume".into(),
@@ -4468,8 +5394,23 @@ impl ControlHandle {
                 "/api/v1/artifacts".into(),
                 "/api/v1/artifacts/{artifact_id}".into(),
                 "/api/v1/artifacts/{artifact_id}/download".into(),
+                "/api/narrative/runs".into(),
+                "/api/narrative/islands".into(),
+                "/api/narrative/population".into(),
             ],
             mcp_tools: vec![
+                "replay_capabilities".into(),
+                "replay_review".into(),
+                "artifact_export_destination".into(),
+                "artifact_export".into(),
+                "get_observatory".into(),
+                "list_creatures".into(),
+                "inspect_creature".into(),
+                "get_selection".into(),
+                "update_selection".into(),
+                "creature_action".into(),
+                "get_native_view".into(),
+                "set_native_view".into(),
                 "list_presets".into(),
                 "apply_preset".into(),
                 "list_knobs".into(),
@@ -4479,6 +5420,9 @@ impl ControlHandle {
                 "pause".into(),
                 "resume".into(),
                 "step".into(),
+                "create_step_batch".into(),
+                "advance_step_batch".into(),
+                "get_step_batch".into(),
                 "set_speed".into(),
                 "get_status".into(),
                 "shutdown".into(),
@@ -4488,12 +5432,16 @@ impl ControlHandle {
                 "intervene".into(),
                 "narrative_search".into(),
                 "narrative_around".into(),
+                "narrative_runs".into(),
+                "narrative_islands".into(),
+                "narrative_population".into(),
                 "get_version".into(),
                 "get_schema".into(),
                 "experiment_create".into(),
                 "experiment_list".into(),
                 "experiment_status".into(),
                 "experiment_compare".into(),
+                "experiment_compare_family".into(),
                 "experiment_run_artifacts".into(),
                 "experiment_cancel".into(),
                 "experiment_resume".into(),
@@ -4514,8 +5462,12 @@ impl ControlHandle {
                 "ExperimentBatchStatusDto".into(),
                 "ExperimentSummaryDto".into(),
                 "ExperimentComparisonDto".into(),
+                "ExperimentComparisonFamilyDto".into(),
+                "ExperimentComparisonInference".into(),
+                "AnalysisParams".into(),
                 "ExperimentRunArtifactsDto".into(),
                 "ExperimentComparisonRequest".into(),
+                "ExperimentComparisonFamilyRequest".into(),
                 "ExperimentCreateRequest".into(),
                 "ExperimentRetryFailedRequest".into(),
                 "ExperimentVariantDto".into(),
@@ -4533,6 +5485,12 @@ impl ControlHandle {
                 "PaginatedArtifactsResponse".into(),
                 "CommandStatusDto".into(),
                 "SimulationStatusDto".into(),
+                "NarrativeRunCatalogDto".into(),
+                "NarrativeRunCatalogEntryDto".into(),
+                "NarrativeIslandCatalogDto".into(),
+                "NarrativeIslandCatalogEntryDto".into(),
+                "NarrativePopulationDto".into(),
+                "NarrativePopulationTickDto".into(),
             ],
         }
     }
@@ -4754,7 +5712,7 @@ impl ControlHandle {
                 grid_cells,
             )?;
             definition.persist(&output_dir)?;
-            job.start(std::sync::Arc::clone(&self.data_services), reservation);
+            job.start(Arc::clone(&self.data_services.artifacts), reservation);
             lock.insert(experiment_id.clone(), job);
         }
         // Admission has happened even if the first status read fails. Publish
@@ -4848,7 +5806,8 @@ impl ControlHandle {
         let mut progress = runner
             .checkpoint_progress_snapshot(&state_file, &status, true)
             .map_err(|error| experiment_catalog_error(&state_file, error))?;
-        let artifacts = self.data_services.publish_experiment_artifact_records(
+        let artifacts = DataServices::publish_experiment_artifact_records(
+            &self.data_services.artifacts,
             experiment_id,
             std::iter::once(record),
             &root,
@@ -4917,37 +5876,39 @@ impl ControlHandle {
         challenger_variant: &str,
         metric: &str,
     ) -> Result<ExperimentComparisonDto, ControlError> {
-        use crate::experiment_runner::{
-            EXPERIMENT_ENDPOINT_METRICS, MAX_RUN_COMPONENT_BYTES, RunState, validate_path_component,
-        };
-        use crate::lab::stats::{
-            AnalysisParams, RunSummary, RunSummaryParts, analyze_matched_seed_runs,
-        };
+        let family = self.compare_experiment_family(
+            experiment_id,
+            baseline_variant,
+            &[challenger_variant],
+            &[metric],
+        )?;
+        ExperimentComparisonFamily {
+            params: family.params,
+            inference: family.inference,
+            comparisons: family.comparisons,
+        }
+        .single()
+    }
 
-        for (label, value) in [
-            ("experiment_id", experiment_id),
-            ("baseline_variant", baseline_variant),
-            ("challenger_variant", challenger_variant),
-        ] {
-            if value.len() > MAX_RUN_COMPONENT_BYTES {
-                return Err(ControlError::BadRequest(format!(
-                    "{label} exceeds the {MAX_RUN_COMPONENT_BYTES}-byte experiment identity bound"
-                )));
-            }
-            validate_path_component(label, value)
-                .map_err(|error| ControlError::BadRequest(error.to_string()))?;
-        }
-        if baseline_variant == challenger_variant {
-            return Err(ControlError::BadRequest(
-                "comparison requires two distinct variants".into(),
-            ));
-        }
-        if !EXPERIMENT_ENDPOINT_METRICS.contains(&metric) {
-            return Err(ControlError::BadRequest(format!(
-                "unsupported experiment endpoint metric; expected one of {}",
-                EXPERIMENT_ENDPOINT_METRICS.join(", ")
-            )));
-        }
+    /// Compare every requested challenger and endpoint with one shared baseline.
+    ///
+    /// All selected runs are verified once at one immutable status observation,
+    /// and all endpoint p-values are corrected jointly. A missing or unavailable
+    /// member refuses the entire family; there are no independently accepted
+    /// pairwise fragments. The same bounded analysis slot is shared with `/compare`.
+    pub fn compare_experiment_family(
+        &self,
+        experiment_id: &str,
+        baseline_variant: &str,
+        challenger_variants: &[&str],
+        metrics: &[&str],
+    ) -> Result<ExperimentComparisonFamilyDto, ControlError> {
+        validate_experiment_comparison_family(
+            experiment_id,
+            baseline_variant,
+            challenger_variants,
+            metrics,
+        )?;
         // The slot protects only read/analysis capacity, not mutable science.
         // Recover its empty value after a panic; RAII releases it on every return.
         let _comparison = match self.data_services.experiment_comparison.try_lock() {
@@ -4969,123 +5930,13 @@ impl ControlHandle {
             })?;
             (Arc::clone(&job.runner), job.state_file.clone())
         };
-        let variants = [baseline_variant, challenger_variant]
-            .map(|id| {
-                runner
-                    .variants
-                    .iter()
-                    .find(|variant| variant.variant_id == id)
-                    .ok_or_else(|| {
-                        ControlError::NotFound(format!(
-                            "variant '{id}' is not in experiment '{experiment_id}'"
-                        ))
-                    })
-            })
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
-        let status = runner
-            .status_snapshot(&state_file)
-            .map_err(|error| ControlError::Serialization(error.to_string()))?;
-        if let Some(run) = status.runs.iter().find(|run| {
-            (run.variant_id == baseline_variant || run.variant_id == challenger_variant)
-                && run.state != RunState::Completed
-        }) {
-            return Err(ControlError::Conflict(format!(
-                "comparison run '{}' is {:?}; every declared seed must be completed",
-                run.run_id, run.state
-            )));
-        }
-        let endpoints = runner
-            .verified_comparison_endpoints(
-                &state_file,
-                &status,
-                baseline_variant,
-                challenger_variant,
-            )
-            .map_err(|error| ControlError::Serialization(error.to_string()))?;
-        let matched_seeds = endpoints[0]
-            .iter()
-            .map(|state| state.summary.seed)
-            .collect::<Vec<_>>();
-        let mut summaries = Vec::with_capacity(matched_seeds.len().saturating_mul(2));
-        for (arm, states) in endpoints.into_iter().enumerate() {
-            let variant = variants[arm];
-            for state in states {
-                let metrics = state.summary.available_metrics();
-                if !metrics.get(metric).is_some_and(|value| value.is_finite()) {
-                    return Err(ControlError::Conflict(format!(
-                        "endpoint '{metric}' is unavailable for run '{}' at tick {}; missing values are not replaced with zero",
-                        state.run_id, state.tick
-                    )));
-                }
-                summaries.push(RunSummary::from_verified_parts(RunSummaryParts {
-                    summary_path: Some(
-                        runner
-                            .output_dir
-                            .join(&state.run_id)
-                            .join("exports/summary.csv")
-                            .to_string_lossy()
-                            .into_owned(),
-                    ),
-                    run_id: state.run_id,
-                    arm_id: u16::try_from(arm).expect("two comparison arms fit u16"),
-                    seed: state.summary.seed,
-                    config_digest: state.config_digest,
-                    digest: state.scientific_digest,
-                    ticks: state.tick,
-                    metrics,
-                    summary_artifact_digest: state.summary_artifact_digest,
-                    variant_id: variant.variant_id.clone(),
-                    config_overrides: variant.config_overrides.clone(),
-                    interventions: variant.interventions.clone(),
-                    brain_family: state.summary.brain_family,
-                }));
-            }
-        }
-        let mut analysis =
-            analyze_matched_seed_runs(&summaries, &[metric.to_owned()], AnalysisParams::default())
-                .map_err(|error| {
-                    ControlError::Conflict(format!("comparison unavailable: {error}"))
-                })?;
-        let effect = analysis.effects.pop().ok_or_else(|| {
-            ControlError::Serialization("comparison produced no endpoint effect".into())
-        })?;
-        if !effect.mean_difference.is_finite()
-            || effect
-                .standardized_effect
-                .is_some_and(|value| !value.is_finite())
-            || effect
-                .ci_95
-                .is_some_and(|(low, high)| !low.is_finite() || !high.is_finite())
-            || !effect.raw_p_value.is_finite()
-            || !effect.adjusted.adjusted_p_value.is_finite()
-        {
-            return Err(ControlError::Serialization(
-                "comparison produced a non-finite endpoint estimate".into(),
-            ));
-        }
-        let descriptive_only = effect.n_pairs < 2;
-        Ok(ExperimentComparisonDto {
-            experiment_id: experiment_id.to_owned(),
-            baseline_variant: baseline_variant.to_owned(),
-            challenger_variant: challenger_variant.to_owned(),
-            metric: metric.to_owned(),
-            endpoint_tick: runner.max_ticks,
-            matched_seeds,
-            mean_difference: effect.mean_difference,
-            ci_95: effect.ci_95,
-            standardized_effect: effect.standardized_effect,
-            p_value: (!descriptive_only).then_some(effect.raw_p_value),
-            adjusted_p_value: (!descriptive_only).then_some(effect.adjusted.adjusted_p_value),
-            significant: (!descriptive_only).then_some(effect.adjusted.rejected),
-            descriptive_only,
-            underpowered_reason: effect
-                .underpowered_reason
-                .map(|reason| reason.description()),
-            undefined_effect_reason: effect.undefined_reason.map(|reason| reason.description()),
-            plan_digest: status.plan_digest,
-            status_generation: status.generation,
-        })
+        compare_verified_variant_endpoints(
+            &runner,
+            &state_file,
+            baseline_variant,
+            challenger_variants,
+            metrics,
+        )
     }
 
     /// Request cooperative cancellation at the next durable tick boundary.
@@ -5216,7 +6067,7 @@ impl ControlHandle {
         if let Ok(mut error) = job.last_error.lock() {
             *error = None;
         }
-        job.start(std::sync::Arc::clone(&self.data_services), reservation);
+        job.start(Arc::clone(&self.data_services.artifacts), reservation);
         job.status_dto(true)
     }
 
@@ -5291,6 +6142,7 @@ impl ControlHandle {
     }
 
     /// Create a simulation checkpoint and register it as an artifact.
+    /// Retain the full owner envelope when standalone science would lose future state.
     /// Keyed retries can recover the original completed cut after catalog reopen;
     /// this does not resume or adopt the original owner or persistence session.
     pub fn create_checkpoint(
@@ -5384,11 +6236,71 @@ impl ControlHandle {
         }
         retention.refresh()?;
         retention.admit(0)?;
-        let captured = self.host.capture_checkpoint_cut()?;
-        let checkpoint = &captured.checkpoint;
-        let encoded_bytes = checkpoint
-            .encode()
-            .map_err(|e| ControlError::Serialization(e.to_string()))?;
+        // The raw owner query checks both enabled features and retained hidden science.
+        // Preserve its existing admission contract; only a refusal needs the stricter
+        // full-owner query. Each successful cut supplies all of its own provenance.
+        let (
+            source,
+            source_session,
+            source_scientific_revision,
+            source_config_revision,
+            source_persistence_interval,
+            source_scheduled_input_count,
+        ) = match self.host.capture_checkpoint_cut() {
+            Ok(captured) => (
+                CatalogCheckpoint::Science(Box::new(captured.checkpoint)),
+                captured.session_id,
+                captured.scientific_revision,
+                captured.config_revision,
+                captured.persistence_interval,
+                captured.scheduled_input_count,
+            ),
+            Err(_) => {
+                let captured =
+                    self.host
+                        .capture_host_checkpoint_v1()
+                        .map_err(|error| match error {
+                            scriptbots_runtime::HostCheckpointError::Host(error) => {
+                                ControlError::Host(error)
+                            }
+                            other => ControlError::Host(
+                                scriptbots_runtime::HostAccessError::ProtocolViolation {
+                                    message: other.to_string(),
+                                },
+                            ),
+                        })?;
+                let source_session = captured.session_id();
+                let source_scientific_revision = captured.scientific_revision();
+                let source_config_revision = captured.config_revision();
+                let source_persistence_interval = captured.config().persistence_interval;
+                let source_scheduled_input_count = captured
+                    .remaining_schedule()
+                    .and_then(|remaining| remaining.last())
+                    .map_or(
+                        captured.completed_schedule_sequence().unwrap_or(0),
+                        |patch| patch.sequence,
+                    );
+                let source = match captured.validate_standalone_projection() {
+                    Ok(()) => {
+                        CatalogCheckpoint::Science(Box::new(captured.world_checkpoint().clone()))
+                    }
+                    Err(scriptbots_core::WorldCheckpointError::RequiresHostContinuity {
+                        ..
+                    }) => CatalogCheckpoint::Host(Box::new(captured)),
+                    Err(error) => return Err(ControlError::Serialization(error.to_string())),
+                };
+                (
+                    source,
+                    source_session,
+                    source_scientific_revision,
+                    source_config_revision,
+                    source_persistence_interval,
+                    source_scheduled_input_count,
+                )
+            }
+        };
+        let checkpoint = source.science();
+        let encoded_bytes = source.encode()?;
         if encoded_bytes.len() > MAX_ARTIFACT_DOWNLOAD_BYTES {
             return Err(ControlError::PayloadTooLarge(
                 "checkpoint exceeds the artifact download byte bound".to_owned(),
@@ -5398,7 +6310,7 @@ impl ControlHandle {
             .map_err(|error| ControlError::Serialization(error.to_string()))?;
         retention.admit(byte_size)?;
         let tick = checkpoint.tick().0;
-        let schema = scriptbots_core::WORLD_CHECKPOINT_V1_SCHEMA.to_string();
+        let schema = source.schema().to_string();
 
         let blake3_hex = compute_blake3(&encoded_bytes);
         let sha256_hex = compute_sha256(&encoded_bytes);
@@ -5431,11 +6343,11 @@ impl ControlHandle {
             directory: dir,
             database_metadata: serde_json::json!({"source": "control_api", "description": request.description}),
             acknowledged: false,
-            source_session: captured.session_id,
-            source_scientific_revision: captured.scientific_revision,
-            source_config_revision: captured.config_revision,
-            source_persistence_interval: captured.persistence_interval,
-            source_scheduled_input_count: captured.scheduled_input_count,
+            source_session,
+            source_scientific_revision,
+            source_config_revision,
+            source_persistence_interval,
+            source_scheduled_input_count,
         };
         if let Some(key) = request.idempotency_key.as_deref() {
             let admitted = write_checkpoint_request_admission(&retained.directory, key, &retained);
@@ -5475,6 +6387,9 @@ impl ControlHandle {
         mut retained: RetainedCheckpoint,
     ) -> Result<CheckpointMetadataDto, ControlError> {
         retention.verify_directory(&retained.directory)?;
+        if retained.acknowledged {
+            retention.verify_completed_catalog(&retained.directory, &retained.metadata)?;
+        }
         let path = retained.directory.join(&retained.artifact.relative_path);
         let (file, bytes) = open_artifact_file_bounded(
             &path,
@@ -5514,19 +6429,35 @@ impl ControlHandle {
                     retained.metadata.checkpoint_id,
                 )))?;
             retention.verify_directory(&retained.directory)?;
-            let checkpoint = scriptbots_core::WorldCheckpointV1::decode(&bytes)
-                .map_err(|error| ControlError::Serialization(error.to_string()))?;
+            let checkpoint = CatalogCheckpoint::decode(&retained.metadata.schema, &bytes)?;
             if let Some(writer) = &self.checkpoint_writer {
-                writer.record(&retained.metadata.checkpoint_id, &checkpoint, &retained.database_metadata)
-                    .map_err(|error| match error {
-                        scriptbots_storage::StorageError::CheckpointCapacityExceeded { .. } => ControlError::CheckpointCapacity(error.to_string()),
-                        other => ControlError::CheckpointRetentionUnavailable(format!(
-                            "checkpoint {} persistence receipt is unconfirmed: {other}; retained file and request identity permit exact retry",
-                            retained.metadata.checkpoint_id,
-                        )),
-                    })?;
+                let recorded = match &checkpoint {
+                    CatalogCheckpoint::Science(science) => writer
+                        .record(
+                            &retained.metadata.checkpoint_id,
+                            science,
+                            &retained.database_metadata,
+                        )
+                        .map(|_| ()),
+                    CatalogCheckpoint::Host(owner) => writer
+                        .record_host(
+                            &retained.metadata.checkpoint_id,
+                            owner,
+                            &retained.database_metadata,
+                        )
+                        .map(|_| ()),
+                };
+                recorded.map_err(|error| match error {
+                    scriptbots_storage::StorageError::CheckpointCapacityExceeded { .. } => {
+                        ControlError::CheckpointCapacity(error.to_string())
+                    }
+                    other => ControlError::CheckpointRetentionUnavailable(format!(
+                        "checkpoint {} persistence receipt is unconfirmed: {other}; retained file and request identity permit exact retry",
+                        retained.metadata.checkpoint_id,
+                    )),
+                })?;
             }
-            // A raw .bin can exist after an unconfirmed write. Publish its
+            // A payload .bin can exist after an unconfirmed write. Publish its
             // immutable descriptor only after the original persistence receipt,
             // so restart discovery cannot turn an incomplete capture into one.
             write_checkpoint_catalog(&retained.directory, &retained.metadata)?;
@@ -5847,6 +6778,175 @@ impl ControlHandle {
         Ok((artifact, bytes))
     }
 
+    /// Copy the exact selected retained bytes into one exclusive export capsule.
+    ///
+    /// Every file is synced and read back before a receipt is returned. Unix also
+    /// syncs the directory entries; this is not a host-journal durability receipt.
+    /// Parent identity checks detect aliases/replacements but do not make an
+    /// untrusted, concurrently modified directory tree an isolation boundary.
+    /// Failures preserve every created file and report its containing directory.
+    pub(crate) fn export_lab_artifact(
+        &self,
+        request_id: &str,
+        session_id: scriptbots_runtime::HostSessionId,
+        expected: &scriptbots_runtime::lab_workflows::LabArtifact,
+        export_directory: &str,
+    ) -> Result<scriptbots_runtime::lab_workflows::LabArtifactExportReceipt, ControlError> {
+        use scriptbots_runtime::lab_workflows::{
+            LabArtifactExportReceipt, artifact_export_request_identity_is_valid,
+        };
+
+        if session_id != self.session_id() {
+            return Err(ControlError::Conflict(
+                "native artifact export belongs to a different source session".to_owned(),
+            ));
+        }
+        if !artifact_export_request_identity_is_valid(request_id) {
+            return Err(ControlError::BadRequest(
+                "native artifact export request identity is unsafe or exceeds its bound".to_owned(),
+            ));
+        }
+        expected.validate().map_err(ControlError::BadRequest)?;
+        if expected.byte_size > MAX_ARTIFACT_DOWNLOAD_BYTES as u64 {
+            return Err(ControlError::PayloadTooLarge(
+                "native artifact exceeds the export byte bound".to_owned(),
+            ));
+        }
+        let root = Path::new(export_directory);
+        if !root.is_absolute()
+            || export_directory.len() > 4096
+            || export_directory.chars().any(char::is_control)
+            || root
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(ControlError::BadRequest(
+                "native artifact export requires a bounded absolute directory without traversal"
+                    .to_owned(),
+            ));
+        }
+
+        // Verify the retained source and every frozen catalog field before mkdir
+        // or exclusive file creation. Never reconstruct a scientific artifact.
+        let (actual, bytes) = self.read_artifact_bytes(&expected.artifact_id)?;
+        if actual.artifact_id != expected.artifact_id
+            || actual.filename != expected.filename
+            || actual.content_type != expected.content_type
+            || actual.byte_size != expected.byte_size
+            || actual.checksum_blake3 != expected.checksum_blake3
+            || actual.checksum_sha256 != expected.checksum_sha256
+            || actual.created_at_utc != expected.created_at_utc
+            || actual.relative_path != expected.relative_path
+        {
+            return Err(ControlError::Conflict(
+                "native artifact catalog changed after selection; refresh before exporting"
+                    .to_owned(),
+            ));
+        }
+        let capsule = root.join(request_id);
+        let output_path = capsule.join(&expected.filename);
+        let manifest_path = capsule.join("export-manifest.json");
+        let path_string = |path: &Path| {
+            path.to_str().map(str::to_owned).ok_or_else(|| {
+                ControlError::BadRequest("native artifact export path is not UTF-8".to_owned())
+            })
+        };
+        let receipt = LabArtifactExportReceipt {
+            request_id: request_id.to_owned(),
+            session_id,
+            artifact: expected.clone(),
+            export_directory: export_directory.to_owned(),
+            output_path: path_string(&output_path)?,
+            manifest_path: path_string(&manifest_path)?,
+        };
+        let manifest = NativeArtifactExportManifestV1 {
+            schema: NATIVE_ARTIFACT_EXPORT_SCHEMA.to_owned(),
+            request_id: request_id.to_owned(),
+            source_session_id: session_id.get().to_string(),
+            artifact: expected.clone(),
+            export_directory: export_directory.to_owned(),
+            output_path: receipt.output_path.clone(),
+            manifest_path: receipt.manifest_path.clone(),
+        };
+        let manifest_bytes =
+            serde_json::to_vec_pretty(&manifest).map_err(ControlError::serialization)?;
+        if manifest_bytes.len() > MAX_NATIVE_ARTIFACT_EXPORT_MANIFEST_BYTES {
+            return Err(ControlError::PayloadTooLarge(
+                "native artifact export manifest exceeds its byte bound".to_owned(),
+            ));
+        }
+        let (ancestor, ancestor_identity) = native_artifact_export_existing_ancestor(root)?;
+        let directories = (|| -> Result<Vec<(PathBuf, fs::Metadata)>, ControlError> {
+            fs::create_dir_all(root)
+                .map_err(|error| ControlError::Serialization(error.to_string()))?;
+            verify_native_artifact_export_directory(&ancestor, Some(&ancestor_identity))?;
+            let mut directories = Vec::new();
+            for directory in root
+                .ancestors()
+                .take_while(|path| *path != ancestor.as_path())
+            {
+                directories.push((
+                    directory.to_path_buf(),
+                    verify_native_artifact_export_directory(directory, None)?,
+                ));
+            }
+            directories.push((ancestor, ancestor_identity));
+            Ok(directories)
+        })()
+        .map_err(|error| preserve_native_artifact_export_failure(root, error))?;
+
+        let result = (|| -> Result<(), ControlError> {
+            // An existing capsule, even an empty one from an unconfirmed attempt,
+            // is never reused. A later explicit export must have a new identity.
+            fs::create_dir(&capsule).map_err(|error| ControlError::Conflict(error.to_string()))?;
+            let capsule_identity = verify_native_artifact_export_directory(&capsule, None)?;
+            for (directory, identity) in &directories {
+                verify_native_artifact_export_directory(directory, Some(identity))?;
+            }
+            let payload =
+                write_native_artifact_export_file(&output_path, &bytes, |file, bytes| {
+                    file.write_all(bytes)
+                })?;
+            verify_native_artifact_export_file(
+                &output_path,
+                &payload,
+                MAX_ARTIFACT_DOWNLOAD_BYTES,
+                expected.byte_size,
+                &expected.checksum_blake3,
+                &expected.checksum_sha256,
+            )?;
+            let saved_manifest = write_native_artifact_export_file(
+                &manifest_path,
+                &manifest_bytes,
+                |file, bytes| file.write_all(bytes),
+            )?;
+            verify_native_artifact_export_file(
+                &manifest_path,
+                &saved_manifest,
+                MAX_NATIVE_ARTIFACT_EXPORT_MANIFEST_BYTES,
+                manifest_bytes.len() as u64,
+                &compute_blake3(&manifest_bytes),
+                &compute_sha256(&manifest_bytes),
+            )?;
+            for (directory, identity) in std::iter::once((&capsule, &capsule_identity)).chain(
+                directories
+                    .iter()
+                    .map(|(directory, identity)| (directory, identity)),
+            ) {
+                verify_native_artifact_export_directory(directory, Some(identity))?;
+                #[cfg(unix)]
+                sync_checkpoint_directory(directory)
+                    .map_err(|error| ControlError::Serialization(error.to_string()))?;
+                verify_native_artifact_export_directory(directory, Some(identity))?;
+            }
+            verify_open_artifact(&output_path, &payload)?;
+            verify_open_artifact(&manifest_path, &saved_manifest)?;
+            Ok(())
+        })();
+        result.map_err(|error| preserve_native_artifact_export_failure(&capsule, error))?;
+        Ok(receipt)
+    }
+
     /// Admit a finite independent future from an exact retained scientific cut.
     ///
     /// Retry identities and terminal receipts survive reopening the same artifact
@@ -5893,16 +6993,17 @@ impl ControlHandle {
                 "retained checkpoint branches reached {MAX_RETAINED_CHECKPOINT_BRANCHES}; existing identities and artifacts are preserved"
             )));
         }
-        let checkpoint = self.verified_canvas_checkpoint(&request.checkpoint_id)?;
-        crate::branch_study::validate_study_config(checkpoint.config())
+        let checkpoint = self.verified_canvas_source(&request.checkpoint_id)?;
+        let science = checkpoint.science();
+        crate::branch_study::validate_study_config(science.config())
             .map_err(|error| ControlError::BadRequest(error.to_string()))?;
-        if checkpoint.agent_count() as u64 > crate::branch_study::MAX_STUDY_POPULATION {
+        if science.agent_count() as u64 > crate::branch_study::MAX_STUDY_POPULATION {
             return Err(ControlError::PayloadTooLarge(format!(
                 "checkpoint population exceeds branch-study limit {}",
                 crate::branch_study::MAX_STUDY_POPULATION,
             )));
         }
-        let (width, height) = checkpoint
+        let (width, height) = science
             .config()
             .food_dimensions()
             .map_err(|error| ControlError::BadRequest(error.to_string()))?;
@@ -5911,8 +7012,8 @@ impl ControlHandle {
             1,
             u64::from(width) * u64::from(height),
         )?;
-        let (world, preset) = Self::restore_canvas_world_and_preset(&checkpoint, None)?;
-        let preset = preset.ok_or_else(|| {
+        let world = Self::restore_catalog_world(&checkpoint)?;
+        let preset = crate::brains::checkpoint_brain_preset(science).ok_or_else(|| {
             ControlError::BadRequest(
                 "checkpoint branching requires a versioned compiled application brain preset"
                     .to_owned(),
@@ -5920,14 +7021,14 @@ impl ControlHandle {
         })?;
         let base_seed = world.agent_substream_protocol_v1().root_seed();
         drop(world);
-        let source_tick = checkpoint.tick().0;
+        let source_tick = science.tick().0;
         let target_tick = source_tick.checked_add(request.ticks).ok_or_else(|| {
             ControlError::BadRequest("checkpoint branch target tick overflows".to_owned())
         })?;
         let root = self.artifacts_dir();
         let directory = root.join("branches").join(&branch_id);
         let output = directory.join("study");
-        let branches = checkpoint_branch_specs(&request, source_tick);
+        let branches = checkpoint_branch_specs(&request, source_tick)?;
         let runner = BranchStudyOrchestrator::new(
             BranchStudyPlan {
                 study_id: branch_id.clone(),
@@ -5939,17 +7040,19 @@ impl ControlHandle {
                 checkpoint_tick: source_tick,
                 horizon_ticks: request.ticks,
                 brain_preset: preset,
-                config: checkpoint.config().clone(),
+                config: science.config().clone(),
                 source_checkpoint: None,
                 branches,
             },
             output.clone(),
         );
-        // Reuse the runner's exact raw-cut restrictions, supported adapters and
-        // work accounting. No reconstructed world survives this preflight.
-        let source = runner
-            .validate_from_checkpoint(&checkpoint)
-            .map_err(|error| ControlError::BadRequest(error.to_string()))?;
+        // Reuse the runner's source-specific restrictions, supported adapters and
+        // treatment/work bounds. No reconstructed world survives this preflight.
+        let source = match &checkpoint {
+            CatalogCheckpoint::Science(checkpoint) => runner.validate_from_checkpoint(checkpoint),
+            CatalogCheckpoint::Host(checkpoint) => runner.validate_from_host_checkpoint(checkpoint),
+        }
+        .map_err(|error| ControlError::BadRequest(error.to_string()))?;
         let mut retained_plan = runner.plan.clone();
         retained_plan.source_checkpoint = Some(output.join("source_checkpoint.bin"));
         let definition = CheckpointBranchDefinitionV1 {
@@ -5959,7 +7062,7 @@ impl ControlHandle {
             request_hash,
             source_tick,
             target_tick,
-            world_digest_v1: checkpoint.source_digest().overall.clone(),
+            world_digest_v1: science.source_digest().overall.clone(),
             source_byte_size: source.len() as u64,
             source_checksum_blake3: compute_blake3(&source),
             plan: retained_plan,
@@ -6049,6 +7152,49 @@ impl ControlHandle {
                 ControlError::NotFound(format!("checkpoint branch '{branch_id}' not found"))
             })?
             .status_dto()
+    }
+
+    /// Read the requested treatment boundary from the immutable admission, including
+    /// recovered studies. A receipt's display name is never a treatment authority.
+    pub(crate) fn checkpoint_branch_intervention_tick(
+        &self,
+        branch_id: &str,
+    ) -> Result<Option<u64>, ControlError> {
+        if !valid_checkpoint_branch_identifier(branch_id) {
+            return Err(ControlError::BadRequest(
+                "invalid checkpoint branch identifier".to_owned(),
+            ));
+        }
+        let mut jobs = self
+            .data_services
+            .checkpoint_branches
+            .lock()
+            .map_err(|_| ControlError::Lock)?;
+        self.data_services
+            .recover_checkpoint_branches_locked(&mut jobs, Some(branch_id))?;
+        let definition = &jobs
+            .get(branch_id)
+            .ok_or_else(|| {
+                ControlError::NotFound(format!("checkpoint branch '{branch_id}' not found"))
+            })?
+            .definition;
+        definition
+            .request
+            .intervention
+            .as_ref()
+            .map(|_| {
+                definition
+                    .source_tick
+                    .checked_add(definition.request.intervention_delay_ticks)
+                    .filter(|tick| *tick < definition.target_tick)
+                    .ok_or_else(|| {
+                        ControlError::Conflict(
+                            "checkpoint branch treatment boundary is outside its admitted horizon"
+                                .into(),
+                        )
+                    })
+            })
+            .transpose()
     }
 
     /// Discover admitted studies from bounded metadata, without reading bundle
@@ -6199,8 +7345,8 @@ impl ControlHandle {
         &self,
         checkpoint_id: &str,
     ) -> Result<Arc<RenderSnapshot>, ControlError> {
-        let checkpoint = self.verified_canvas_checkpoint(checkpoint_id)?;
-        self.project_canvas_world(Self::restore_canvas_world(&checkpoint)?)
+        let checkpoint = self.verified_canvas_source(checkpoint_id)?;
+        self.project_canvas_world(Self::restore_catalog_world(&checkpoint)?)
     }
 
     /// Project saved science for remote review with explicit resource admission bounds.
@@ -6212,8 +7358,8 @@ impl ControlHandle {
         &self,
         checkpoint_id: &str,
     ) -> Result<(CheckpointMetadataDto, Arc<RenderSnapshot>), ControlError> {
-        let (metadata, checkpoint) = self.read_bounded_canvas_checkpoint(checkpoint_id)?;
-        let snapshot = self.project_canvas_world(Self::restore_canvas_world(&checkpoint)?)?;
+        let (metadata, checkpoint, _, _) = self.read_bounded_canvas_checkpoint(checkpoint_id)?;
+        let snapshot = self.project_canvas_world(Self::restore_catalog_world(&checkpoint)?)?;
         Ok((metadata, snapshot))
     }
 
@@ -6224,7 +7370,7 @@ impl ControlHandle {
     fn read_bounded_canvas_checkpoint(
         &self,
         checkpoint_id: &str,
-    ) -> Result<(CheckpointMetadataDto, scriptbots_core::WorldCheckpointV1), ControlError> {
+    ) -> Result<(CheckpointMetadataDto, CatalogCheckpoint, PathBuf, Vec<u8>), ControlError> {
         if checkpoint_id.len() > MAX_CHECKPOINT_BRANCH_ID_BYTES
             || !valid_checkpoint_catalog_id(checkpoint_id)
         {
@@ -6317,7 +7463,10 @@ impl ControlHandle {
             ));
         }
         let checkpoint = Self::decode_canvas_checkpoint(&metadata, &artifact, &bytes)?;
-        Self::validate_checkpoint_preview_config(checkpoint.config(), checkpoint.agent_count())?;
+        Self::validate_checkpoint_preview_config(
+            checkpoint.science().config(),
+            checkpoint.science().agent_count(),
+        )?;
         if find_directory()? != directory
             || read_checkpoint_catalog_record(&directory, checkpoint_id)? != metadata
         {
@@ -6326,32 +7475,31 @@ impl ControlHandle {
             ));
         }
         validate_cached_identity()?;
-        Ok((metadata, checkpoint))
+        Ok((metadata, checkpoint, directory, bytes))
     }
 
     fn validate_checkpoint_preview_config(
         config: &ScriptBotsConfig,
         agent_count: usize,
     ) -> Result<(), ControlError> {
-        let (width, height) = config
-            .food_dimensions()
-            .map_err(|error| ControlError::InvalidPatch(error.to_string()))?;
-        if agent_count > scriptbots_runtime::remote::REMOTE_MAX_AGENTS
-            || u64::from(width) * u64::from(height) > MAX_CHECKPOINT_PREVIEW_GRID_CELLS
-            || config.history_capacity > MAX_CHECKPOINT_PREVIEW_HISTORY
-            || config.narrative_capacity > MAX_CHECKPOINT_PREVIEW_HISTORY
-        {
-            return Err(ControlError::PayloadTooLarge(
-                "checkpoint preview exceeds its agent, grid or history admission bound".into(),
-            ));
-        }
-        Ok(())
+        replay_kernel::validate_checkpoint_preview_config(config, agent_count).map_err(Into::into)
     }
 
+    /// Read the raw science component only when it can stand alone without
+    /// dropping auxiliary state retained by a complete source.
+    #[cfg(test)]
     fn verified_canvas_checkpoint(
         &self,
         checkpoint_id: &str,
     ) -> Result<scriptbots_core::WorldCheckpointV1, ControlError> {
+        self.verified_canvas_source(checkpoint_id)?
+            .standalone_science()
+    }
+
+    fn verified_canvas_source(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<CatalogCheckpoint, ControlError> {
         let metadata = self.get_checkpoint(checkpoint_id)?;
         let (artifact, bytes) = self.read_artifact_bytes(checkpoint_id)?;
         Self::decode_canvas_checkpoint(&metadata, &artifact, &bytes)
@@ -6361,13 +7509,12 @@ impl ControlHandle {
         metadata: &CheckpointMetadataDto,
         artifact: &ArtifactMetadataDto,
         bytes: &[u8],
-    ) -> Result<scriptbots_core::WorldCheckpointV1, ControlError> {
-        let checkpoint = scriptbots_core::WorldCheckpointV1::decode(bytes)
-            .map_err(|error| ControlError::Serialization(error.to_string()))?;
-        if metadata.schema != scriptbots_core::WORLD_CHECKPOINT_V1_SCHEMA
-            || metadata.tick != checkpoint.tick().0
-            || metadata.agent_count != checkpoint.agent_count()
-            || metadata.world_digest_v1 != checkpoint.source_digest().overall
+    ) -> Result<CatalogCheckpoint, ControlError> {
+        let checkpoint = CatalogCheckpoint::decode(&metadata.schema, bytes)?;
+        let science = checkpoint.science();
+        if metadata.tick != science.tick().0
+            || metadata.agent_count != science.agent_count()
+            || metadata.world_digest_v1 != science.source_digest().overall
             || metadata.byte_size != artifact.byte_size
             || metadata.checksum_blake3 != artifact.checksum_blake3
             || metadata.checksum_sha256 != artifact.checksum_sha256
@@ -6377,6 +7524,34 @@ impl ControlHandle {
             ));
         }
         Ok(checkpoint)
+    }
+
+    fn restore_catalog_world(checkpoint: &CatalogCheckpoint) -> Result<WorldState, ControlError> {
+        match checkpoint {
+            CatalogCheckpoint::Science(science) => Self::restore_canvas_world(science),
+            CatalogCheckpoint::Host(owner) => {
+                let science = owner.world_checkpoint();
+                let registry = crate::brains::create_brain_registry_for_checkpoint(science)
+                    .map_err(|error| {
+                        ControlError::BadRequest(format!(
+                            "checkpoint registry does not match the compiled application adapters: {error}"
+                        ))
+                    })?;
+                let world = owner
+                    .restore_science_projection(registry)
+                    .map_err(|error| ControlError::Serialization(error.to_string()))?;
+                let actual_digest = world
+                    .world_digest_v1()
+                    .map_err(|error| ControlError::Serialization(error.to_string()))?;
+                if &actual_digest != science.source_digest() {
+                    return Err(ControlError::InvalidPatch(
+                        "reconstructed checkpoint scientific digest differs from its saved cut"
+                            .into(),
+                    ));
+                }
+                Ok(world)
+            }
+        }
     }
 
     fn restore_canvas_world(
@@ -6429,8 +7604,15 @@ impl ControlHandle {
     }
 
     fn project_canvas_world(&self, world: WorldState) -> Result<Arc<RenderSnapshot>, ControlError> {
+        Self::project_canvas_for_session(self.host.session_id(), world)
+    }
+
+    fn project_canvas_for_session(
+        session_id: scriptbots_runtime::HostSessionId,
+        world: WorldState,
+    ) -> Result<Arc<RenderSnapshot>, ControlError> {
         let projection = scriptbots_runtime::HostCore::new(
-            self.host.session_id(),
+            session_id,
             world,
             scriptbots_runtime::HostCoreOptions {
                 initial_playback: scriptbots_runtime::PlaybackSnapshot {
@@ -6445,45 +7627,283 @@ impl ControlHandle {
         Ok(projection.latest_snapshot())
     }
 
-    /// Reconstruct an older event from ticks and complete observed input histories.
-    /// Configuration schedules require their complete committed outcome history;
-    /// scientific commands retain the configuration revision observed at application.
-    /// Other scientific revisions refuse before stepping. The atomic current digest
-    /// must also match before the reconstructed target is published.
-    /// Saved source cuts are science-only; archive resurrection requires archive
-    /// authority they do not contain and is explicitly refused.
-    pub(crate) fn event_canvas(&self, target_tick: u64) -> Result<EventCanvasReview, ControlError> {
-        let retained = self
+    /// Review a caller-selected checkpoint and target without choosing another source.
+    ///
+    /// Exact saved cuts need no current-owner replay history. Later targets require
+    /// this owner's acknowledged cut and the same complete input/current-digest
+    /// checks used for narrative review. Neither path changes the live owner.
+    pub(crate) fn replay_canvas_from_checkpoint(
+        &self,
+        session_id: scriptbots_runtime::HostSessionId,
+        expected: &scriptbots_runtime::lab_workflows::LabCheckpoint,
+        target_tick: u64,
+    ) -> Result<EventCanvasReview, ControlError> {
+        if session_id != self.session_id() {
+            return Err(ControlError::Conflict(
+                "native replay review belongs to a different owner session".into(),
+            ));
+        }
+        if expected.checkpoint_id.len() > MAX_CHECKPOINT_BRANCH_ID_BYTES
+            || !valid_checkpoint_catalog_id(&expected.checkpoint_id)
+        {
+            return Err(ControlError::BadRequest(
+                "native replay review checkpoint identity is invalid".into(),
+            ));
+        }
+        if target_tick < expected.tick {
+            return Err(ControlError::BadRequest(
+                "review target precedes the selected checkpoint".into(),
+            ));
+        }
+        let metadata = self.get_checkpoint(&expected.checkpoint_id)?;
+        if metadata.checkpoint_id != expected.checkpoint_id
+            || metadata.tick != expected.tick
+            || metadata.agent_count != expected.agent_count
+            || metadata.byte_size != expected.byte_size
+            || metadata.world_digest_v1 != expected.world_digest
+        {
+            return Err(ControlError::Conflict(
+                "selected checkpoint metadata changed; refresh before reviewing".into(),
+            ));
+        }
+
+        let retained = self.retained_checkpoint_for_replay(session_id, &metadata, target_tick)?;
+        if let Some(retained) = &retained {
+            let artifact = self.retained_artifact(&metadata.checkpoint_id)?;
+            if artifact.directory != retained.directory || artifact.metadata != retained.artifact {
+                return Err(ControlError::Conflict(
+                    "selected checkpoint changed its retained source directory or artifact".into(),
+                ));
+            }
+        }
+        let (artifact, bytes) = self.read_artifact_bytes(&metadata.checkpoint_id)?;
+        let checkpoint = Self::decode_canvas_checkpoint(&metadata, &artifact, &bytes)?;
+        match retained {
+            Some(retained) => {
+                self.replay_retained_canvas(&retained, &checkpoint, target_tick, None)
+            }
+            None => Ok(EventCanvasReview {
+                snapshot: self.project_canvas_world(Self::restore_catalog_world(&checkpoint)?)?,
+                checkpoint_id: metadata.checkpoint_id,
+                base_tick: checkpoint.science().tick().0,
+                verification: scriptbots_runtime::lab_workflows::LabReplayVerification::SavedCut,
+            }),
+        }
+    }
+
+    /// Review an explicitly selected saved source through the remote admission lane.
+    ///
+    /// Read and decode the bounded artifact once, without triggering general catalog
+    /// recovery. Later targets reuse the native replay proof and check resource
+    /// admission at every configuration/input/tick boundary of the complete interval.
+    /// The caller owns concurrency and response deadlines; no live owner is changed.
+    pub(crate) fn replay_canvas_from_checkpoint_bounded(
+        &self,
+        session_id: scriptbots_runtime::HostSessionId,
+        checkpoint_id: &str,
+        target_tick: u64,
+    ) -> Result<(CheckpointMetadataDto, EventCanvasReview), ControlError> {
+        if session_id != self.session_id() {
+            return Err(ControlError::Conflict(
+                "checkpoint replay belongs to a different owner session".into(),
+            ));
+        }
+        let (metadata, checkpoint, directory, _) =
+            self.read_bounded_canvas_checkpoint(checkpoint_id)?;
+        if target_tick < metadata.tick {
+            return Err(ControlError::BadRequest(
+                "review target precedes the selected checkpoint".into(),
+            ));
+        }
+        let retained = self.retained_checkpoint_for_replay(session_id, &metadata, target_tick)?;
+        let review = match retained {
+            Some(retained) => {
+                if retained.directory != directory {
+                    return Err(ControlError::Conflict(
+                        "selected checkpoint changed its retained source directory".into(),
+                    ));
+                }
+                self.replay_retained_canvas(
+                    &retained,
+                    &checkpoint,
+                    target_tick,
+                    Some(CanvasReplayLimits::REMOTE),
+                )?
+            }
+            None => EventCanvasReview {
+                snapshot: self.project_canvas_world(Self::restore_catalog_world(&checkpoint)?)?,
+                checkpoint_id: metadata.checkpoint_id.clone(),
+                base_tick: checkpoint.science().tick().0,
+                verification: scriptbots_runtime::lab_workflows::LabReplayVerification::SavedCut,
+            },
+        };
+        Ok((metadata, review))
+    }
+
+    fn retained_checkpoint_for_replay(
+        &self,
+        session_id: scriptbots_runtime::HostSessionId,
+        metadata: &CheckpointMetadataDto,
+        target_tick: u64,
+    ) -> Result<Option<RetainedCheckpoint>, ControlError> {
+        if target_tick == metadata.tick {
+            return Ok(None);
+        }
+        self.acknowledged_replay_checkpoint(session_id, metadata)
+            .map(Some)
+    }
+
+    fn acknowledged_replay_checkpoint(
+        &self,
+        session_id: scriptbots_runtime::HostSessionId,
+        metadata: &CheckpointMetadataDto,
+    ) -> Result<RetainedCheckpoint, ControlError> {
+        let retention = self
             .data_services
+            .checkpoint_retention
+            .lock()
+            .map_err(|_| ControlError::Lock)?;
+        let mut matches = retention
+            .requests
+            .values()
+            .filter(|entry| entry.metadata.checkpoint_id == metadata.checkpoint_id);
+        let retained = matches.next().ok_or_else(|| {
+            ControlError::BadRequest(
+                "selected checkpoint has no acknowledged current-owner replay history; only its saved cut can be reviewed".into(),
+            )
+        })?;
+        if matches.next().is_some()
+            || !retained.acknowledged
+            || retained.source_session != session_id
+            || retained.metadata != *metadata
+            || retained.artifact != checkpoint_artifact_metadata(metadata)
+        {
+            return Err(ControlError::Conflict(
+                "selected checkpoint replay history is ambiguous, unacknowledged or belongs to another source".into(),
+            ));
+        }
+        retention.verify_completed_catalog(&retained.directory, metadata)?;
+        Ok(retained.clone())
+    }
+
+    /// Select an acknowledged checkpoint from this owner without reading artifact bytes.
+    /// A client must still verify the chosen artifact and replay interval before display.
+    fn nearest_replay_source(&self, target_tick: u64) -> Result<RetainedCheckpoint, ControlError> {
+        let session = self.session_id();
+        self.data_services
             .checkpoint_retention
             .lock()
             .map_err(|_| ControlError::Lock)?
             .requests
             .values()
-            .filter(|entry| entry.acknowledged && entry.metadata.tick <= target_tick)
-            .max_by_key(|entry| (entry.metadata.tick, entry.source_scientific_revision.get()))
+            .filter(|entry| {
+                entry.acknowledged
+                    && entry.source_session == session
+                    && entry.metadata.tick <= target_tick
+            })
+            .max_by(|left, right| {
+                (
+                    left.metadata.tick,
+                    left.source_scientific_revision.get(),
+                    &left.metadata.checkpoint_id,
+                )
+                    .cmp(&(
+                        right.metadata.tick,
+                        right.source_scientific_revision.get(),
+                        &right.metadata.checkpoint_id,
+                    ))
+            })
             .cloned()
             .ok_or_else(|| {
                 ControlError::NotFound(format!(
-                    "no source-bound checkpoint at or before event tick {target_tick}"
+                    "no source-bound checkpoint at or before event tick {target_tick} for this owner session"
                 ))
-            })?;
+            })
+    }
+
+    pub(crate) fn event_replay_source(
+        &self,
+        target_tick: u64,
+    ) -> Result<CheckpointMetadataDto, ControlError> {
+        Ok(self.nearest_replay_source(target_tick)?.metadata)
+    }
+
+    /// Reconstruct an older event from ticks and complete observed input histories.
+    /// Configuration schedules require their complete committed outcome history;
+    /// scientific commands retain the configuration revision observed at application.
+    /// Other scientific revisions refuse before stepping. The atomic current digest
+    /// must also match before the reconstructed target is published.
+    /// Complete sources retain their companion science during reconstruction.
+    /// Archive resurrection additionally requires a complete source checkpoint
+    /// whose retained behavioral archive is replayed with the scientific inputs.
+    pub(crate) fn event_canvas(&self, target_tick: u64) -> Result<EventCanvasReview, ControlError> {
+        let retained = self.nearest_replay_source(target_tick)?;
         let checkpoint_id = retained.metadata.checkpoint_id.clone();
-        let checkpoint = self.verified_canvas_checkpoint(&checkpoint_id)?;
-        let base_tick = checkpoint.tick().0;
+        let checkpoint = self.verified_canvas_source(&checkpoint_id)?;
+        let base_tick = checkpoint.science().tick().0;
         if target_tick == base_tick {
             return Ok(EventCanvasReview {
-                snapshot: self.project_canvas_world(Self::restore_canvas_world(&checkpoint)?)?,
+                snapshot: self.project_canvas_world(Self::restore_catalog_world(&checkpoint)?)?,
                 checkpoint_id,
                 base_tick,
+                verification: scriptbots_runtime::lab_workflows::LabReplayVerification::SavedCut,
             });
         }
+        self.replay_retained_canvas(&retained, &checkpoint, target_tick, None)
+    }
+
+    fn replay_retained_canvas(
+        &self,
+        retained: &RetainedCheckpoint,
+        checkpoint: &CatalogCheckpoint,
+        target_tick: u64,
+        limits: Option<CanvasReplayLimits>,
+    ) -> Result<EventCanvasReview, ControlError> {
         let current = self.host.scientific_digest_cut()?;
-        Self::validate_event_review_boundary(&retained, &current, target_tick)?;
-        let published = self.read_snapshot()?;
-        Self::validate_event_review_schedule(&retained, &current, &published)?;
         let (config_audit, scientific_commands) =
-            match Self::validate_event_review_span(&retained, &current, target_tick) {
+            self.capture_replay_inputs(retained, &current, target_tick)?;
+        if let Some(limits) = limits {
+            limits.validate_config(
+                checkpoint.science().config(),
+                checkpoint.science().agent_count(),
+            )?;
+        }
+        let world = Self::replay_event_canvas_world_restored(
+            Self::restore_catalog_world(checkpoint)?,
+            checkpoint.science(),
+            &current.digest,
+            &config_audit,
+            &scientific_commands,
+            target_tick,
+            retained.source_persistence_interval,
+            retained.source_config_revision,
+            limits,
+        )?;
+        // The replay checked this exact captured endpoint. A target can retain
+        // queued boundary inputs, so do not invent a settled target digest.
+        Ok(EventCanvasReview {
+            snapshot: self.project_canvas_world(world)?,
+            checkpoint_id: retained.metadata.checkpoint_id.clone(),
+            base_tick: checkpoint.science().tick().0,
+            verification:
+                scriptbots_runtime::lab_workflows::LabReplayVerification::CapturedInterval {
+                    verified_through_tick: current.digest.tick.0,
+                    captured_current_digest: current.digest.overall,
+                },
+        })
+    }
+
+    fn capture_replay_inputs(
+        &self,
+        retained: &RetainedCheckpoint,
+        current: &scriptbots_runtime::WorldDigestCut,
+        target_tick: u64,
+    ) -> Result<(Vec<ConfigAuditEntry>, Vec<ReplayScientificInput>), ControlError> {
+        Self::validate_event_review_boundary(retained, current, target_tick)?;
+        let published = self.read_snapshot()?;
+        Self::validate_event_review_schedule(retained, current, &published)?;
+        Ok(
+            match Self::validate_event_review_span(retained, current, target_tick) {
                 Ok(()) => (Vec::new(), Vec::new()),
                 Err(error) => {
                     if retained.source_config_revision > current.config_revision
@@ -6495,210 +7915,81 @@ impl ControlHandle {
                     let audit = if retained.source_config_revision == current.config_revision {
                         Vec::new()
                     } else {
-                        Self::event_review_config_audit(&retained, &current, &published)?
+                        Self::event_review_config_audit(retained, current, &published)?
                     };
                     let commands = Self::event_review_scientific_commands(
-                        &retained,
-                        &current,
+                        retained,
+                        current,
                         target_tick,
                         &audit,
                     )?;
                     (audit, commands)
                 }
-            };
-        let world = Self::replay_event_canvas_world(
-            &checkpoint,
-            &current.digest,
-            &config_audit,
-            &scientific_commands,
-            target_tick,
-            retained.source_persistence_interval,
-            retained.source_config_revision,
-        )?;
-        Ok(EventCanvasReview {
-            snapshot: self.project_canvas_world(world)?,
-            checkpoint_id,
-            base_tick,
-        })
+            },
+        )
     }
 
+    #[cfg(test)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "raw-science fixtures exercise the same admitted replay loop"
+    )]
     fn replay_event_canvas_world(
         checkpoint: &scriptbots_core::WorldCheckpointV1,
         current: &scriptbots_core::WorldDigestV1,
         config_audit: &[ConfigAuditEntry],
-        scientific_commands: &[scriptbots_runtime::AppliedScientificCommand],
+        scientific_commands: &[ReplayScientificInput],
         target_tick: u64,
         source_persistence_interval: u32,
         source_config_revision: scriptbots_runtime::ConfigRevision,
+        limits: Option<CanvasReplayLimits>,
     ) -> Result<WorldState, ControlError> {
-        let mut world = Self::restore_canvas_world(checkpoint)?;
-        let restored_config_revision = world.config_revision();
-        let mut edits = config_audit.iter().peekable();
-        let mut commands = scientific_commands.iter().peekable();
-        let mut target = None;
-        loop {
-            if world.tick().0 == target_tick {
-                // Capture before this boundary's inputs can enqueue interventions. A
-                // previous tick must have consumed its pending inputs; the unchanged
-                // quiescent capture refuses any deferred work that survived that tick.
-                let precursor = world
-                    .capture_checkpoint_quiescent()
-                    .map_err(|error| ControlError::Serialization(error.to_string()))?;
-                // Biased terrain changes derived food profiles which a science-only
-                // checkpoint cannot restore. Preserve the existing typed companion for
-                // this in-memory projection, without asserting live owner continuity.
-                let continuity = world
-                    .capture_host_continuity_v1(&precursor)
-                    .map_err(|error| ControlError::Serialization(error.to_string()))?;
-                target = Some((
-                    precursor,
-                    continuity,
-                    Self::event_review_config_revision(
-                        &world,
-                        restored_config_revision,
-                        source_config_revision,
-                    )?,
-                    edits.clone(),
-                    commands.clone(),
-                ));
-            }
-            Self::apply_event_review_boundary_inputs(
-                &mut world,
-                &mut edits,
-                &mut commands,
-                source_persistence_interval,
-                source_config_revision,
-                restored_config_revision,
-            )?;
-            if world.tick() == current.tick {
-                break;
-            }
-            world
-                .step()
-                .map_err(|error| ControlError::Serialization(error.to_string()))?;
+        if let Some(limits) = limits {
+            limits.validate_config(checkpoint.config(), checkpoint.agent_count())?;
         }
-        if edits.peek().is_some() {
-            return Err(ControlError::InvalidPatch(
-                "event replay left recorded configuration edits unapplied".into(),
-            ));
-        }
-        if commands.peek().is_some() {
-            return Err(ControlError::InvalidPatch(
-                "event replay left recorded scientific commands unapplied".into(),
-            ));
-        }
-        if world
-            .world_digest_v1()
-            .map_err(|error| ControlError::Serialization(error.to_string()))?
-            != *current
-        {
-            return Err(ControlError::InvalidPatch(
-                "event replay differs from the captured current scientific digest; canvas unchanged".into(),
-            ));
-        }
-        let (target, continuity, target_revision, mut target_edits, mut target_commands) =
-            target.ok_or_else(|| {
-                ControlError::InvalidPatch(
-                    "event replay did not capture the requested target tick".into(),
-                )
-            })?;
-        let mut target_world = Self::restore_canvas_world_parts(&target, Some(&continuity))?;
-        let restored_target_revision = target_world.config_revision();
-        // The current-digest oracle has now checked the entire interval. Reapply only
-        // the target's same-tick inputs, including queued interventions, through the
-        // identical boundary applier; no second science replay or live-owner mutation.
-        Self::apply_event_review_boundary_inputs(
-            &mut target_world,
-            &mut target_edits,
-            &mut target_commands,
+        Self::replay_event_canvas_world_restored(
+            Self::restore_canvas_world(checkpoint)?,
+            checkpoint,
+            current,
+            config_audit,
+            scientific_commands,
+            target_tick,
             source_persistence_interval,
-            target_revision,
-            restored_target_revision,
-        )?;
-        Ok(target_world)
+            source_config_revision,
+            limits,
+        )
     }
 
-    fn event_review_config_revision(
-        world: &WorldState,
-        restored_config_revision: u64,
-        source_config_revision: scriptbots_runtime::ConfigRevision,
-    ) -> Result<scriptbots_runtime::ConfigRevision, ControlError> {
-        world
-            .config_revision()
-            .checked_sub(restored_config_revision)
-            .and_then(|delta| source_config_revision.get().checked_add(delta))
-            .map(scriptbots_runtime::ConfigRevision::new)
-            .ok_or_else(|| {
-                ControlError::InvalidPatch(
-                    "recorded scientific command configuration differs".into(),
-                )
-            })
-    }
-
-    fn apply_event_review_boundary_inputs(
-        world: &mut WorldState,
-        edits: &mut std::iter::Peekable<std::slice::Iter<'_, ConfigAuditEntry>>,
-        commands: &mut std::iter::Peekable<
-            std::slice::Iter<'_, scriptbots_runtime::AppliedScientificCommand>,
-        >,
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "replay inputs, original revision axes, full-interval proof and remote admission must share one ordered reconstruction"
+    )]
+    fn replay_event_canvas_world_restored(
+        world: WorldState,
+        checkpoint: &scriptbots_core::WorldCheckpointV1,
+        current: &scriptbots_core::WorldDigestV1,
+        config_audit: &[ConfigAuditEntry],
+        scientific_commands: &[ReplayScientificInput],
+        target_tick: u64,
         source_persistence_interval: u32,
         source_config_revision: scriptbots_runtime::ConfigRevision,
-        restored_config_revision: u64,
-    ) -> Result<(), ControlError> {
-        loop {
-            if let Some(entry) = commands
-                .peek()
-                .filter(|entry| entry.boundary().tick == world.tick())
-            {
-                let mismatch = || {
-                    ControlError::InvalidPatch(
-                        "recorded scientific command configuration differs".into(),
-                    )
-                };
-                let replayed_config_revision = Self::event_review_config_revision(
-                    world,
-                    restored_config_revision,
-                    source_config_revision,
-                )?;
-                let command_config_revision = entry.boundary().revisions.config;
-                if replayed_config_revision > command_config_revision {
-                    return Err(mismatch());
-                }
-                if replayed_config_revision == command_config_revision {
-                    let entry = commands.next().expect("peeked scientific command");
-                    scriptbots_core::apply_control_command(world, entry.command().clone())
-                        .map_err(|error| ControlError::InvalidPatch(error.to_string()))?;
-                    continue;
-                }
-                if !edits
-                    .peek()
-                    .is_some_and(|entry| entry.tick == world.tick().0)
-                {
-                    return Err(mismatch());
-                }
-            }
-            if !edits
-                .peek()
-                .is_some_and(|entry| entry.tick == world.tick().0)
-            {
-                return Ok(());
-            }
-            // Commands partition the config audit by the revision they observed,
-            // preserving arbitrary input/edit ordering at a shared completed tick.
-            let expected = world.config_revision().checked_add(1).ok_or_else(|| {
-                ControlError::InvalidPatch("replayed configuration revision saturated".into())
-            })?;
-            Self::apply_event_review_config(
-                world,
-                edits.next().expect("peeked audit entry"),
-                source_persistence_interval,
-            )?;
-            if world.config_revision() != expected {
-                return Err(ControlError::InvalidPatch(
-                    "recorded config edit did not advance its revision".into(),
-                ));
-            }
-        }
+        limits: Option<CanvasReplayLimits>,
+    ) -> Result<WorldState, ControlError> {
+        replay_kernel::reconstruct_interval(
+            world,
+            checkpoint,
+            current,
+            config_audit,
+            scientific_commands,
+            target_tick,
+            source_persistence_interval,
+            source_config_revision,
+            limits.map(CanvasReplayLimits::shared),
+            &portable_replay::replay_registry,
+            &|_, _| Ok(()),
+        )
+        .map_err(Into::into)
     }
 
     fn validate_event_review_boundary(
@@ -6807,46 +8098,13 @@ impl ControlHandle {
         Ok(())
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "interval, input authority and revision-order checks form one completeness proof"
-    )]
     fn event_review_scientific_commands(
         retained: &RetainedCheckpoint,
         current: &scriptbots_runtime::WorldDigestCut,
         target_tick: u64,
         config_audit: &[ConfigAuditEntry],
-    ) -> Result<Vec<scriptbots_runtime::AppliedScientificCommand>, ControlError> {
-        let span = Self::validate_event_review_boundary(retained, current, target_tick)?;
-        let missing = || {
-            ControlError::BadRequest(
-                "event review needs complete recorded scientific inputs for intervening \
-                 scientific revisions and their observed configuration revisions"
-                    .into(),
-            )
-        };
-        let config_count = u64::try_from(config_audit.len()).map_err(|_| missing())?;
-        if retained.source_config_revision.checked_next().is_none()
-            || current.config_revision.checked_next().is_none()
-            || current
-                .config_revision
-                .get()
-                .checked_sub(retained.source_config_revision.get())
-                != Some(config_count)
-            || config_audit
-                .first()
-                .is_some_and(|entry| entry.tick < retained.metadata.tick)
-            || config_audit
-                .last()
-                .is_some_and(|entry| entry.tick > current.digest.tick.0)
-            || config_audit
-                .windows(2)
-                .any(|entries| entries[0].tick > entries[1].tick)
-        {
-            return Err(missing());
-        }
-        let source_revision = retained.source_scientific_revision.get();
-        let current_revision = current.scientific_revision.get();
+    ) -> Result<Vec<ReplayScientificInput>, ControlError> {
+        Self::validate_event_review_boundary(retained, current, target_tick)?;
         let commands: Vec<_> = current
             .scientific_commands
             .iter()
@@ -6854,76 +8112,47 @@ impl ControlHandle {
                 entry.boundary().revisions.scientific > retained.source_scientific_revision
                     && entry.boundary().revisions.scientific <= current.scientific_revision
             })
-            .cloned()
+            .map(ReplayScientificInput::from)
             .collect();
-        let mut previous_tick = retained.metadata.tick;
-        let mut previous_config_revision = retained.source_config_revision;
-        // A tick advances science once; each recorded scientific command advances it once.
-        // Check every boundary, so an omitted or different scientific input leaves a gap.
-        for (index, entry) in commands.iter().enumerate() {
-            if let ControlCommand::Intervention(command) = entry.command()
-                && matches!(
-                    command.intervention,
-                    scriptbots_core::Intervention::SpawnFromArchive { .. }
-                )
-            {
-                return Err(ControlError::BadRequest(
-                    "event review requires a source-bound behavioral archive \
-                     for archive resurrection"
-                        .into(),
-                ));
-            }
-            let boundary = entry.boundary();
-            let elapsed = boundary.tick.0.checked_sub(retained.metadata.tick);
-            let ordinal = u64::try_from(index)
-                .ok()
-                .and_then(|index| index.checked_add(1));
-            let expected = elapsed
-                .and_then(|ticks| source_revision.checked_add(ticks))
-                .and_then(|revision| ordinal.and_then(|ordinal| revision.checked_add(ordinal)));
-            // The observed revision partitions the complete audit at this command:
-            // applied edits cannot be later, and unapplied edits cannot be earlier.
-            // Equality deliberately allows either side of an edit at the same tick.
-            let config_index = boundary
-                .revisions
-                .config
-                .get()
-                .checked_sub(retained.source_config_revision.get())
-                .and_then(|index| usize::try_from(index).ok())
-                .filter(|index| *index <= config_audit.len())
-                .ok_or_else(missing)?;
-            if expected != Some(boundary.revisions.scientific.get())
-                || boundary.tick.0 < previous_tick
-                || boundary.tick > current.digest.tick
-                || boundary.revisions.config < previous_config_revision
-                || config_audit[..config_index]
-                    .last()
-                    .is_some_and(|entry| entry.tick > boundary.tick.0)
-                || config_audit
-                    .get(config_index)
-                    .is_some_and(|entry| entry.tick < boundary.tick.0)
-                || !matches!(
-                    entry.command(),
-                    ControlCommand::AdjustAgentMutationRates { .. }
-                        | ControlCommand::SpawnAgent { .. }
-                        | ControlCommand::SpawnCrossover { .. }
-                        | ControlCommand::Intervention(_)
-                )
-            {
-                return Err(missing());
-            }
-            previous_tick = boundary.tick.0;
-            previous_config_revision = boundary.revisions.config;
-        }
-        let expected_current = source_revision.checked_add(span).and_then(|revision| {
-            u64::try_from(commands.len())
-                .ok()
-                .and_then(|count| revision.checked_add(count))
-        });
-        if expected_current != Some(current_revision) {
-            return Err(missing());
-        }
+        Self::validate_replay_inputs(
+            &retained.metadata,
+            (
+                retained.source_scientific_revision,
+                retained.source_config_revision,
+            ),
+            current.digest.tick,
+            (current.scientific_revision, current.config_revision),
+            config_audit,
+            &commands,
+        )?;
         Ok(commands)
+    }
+
+    /// Validate detached and live journals against the same revision arithmetic.
+    fn validate_replay_inputs(
+        metadata: &CheckpointMetadataDto,
+        (source_scientific_revision, source_config_revision): (
+            ScientificRevision,
+            scriptbots_runtime::ConfigRevision,
+        ),
+        endpoint_tick: Tick,
+        (endpoint_scientific_revision, endpoint_config_revision): (
+            ScientificRevision,
+            scriptbots_runtime::ConfigRevision,
+        ),
+        config_audit: &[ConfigAuditEntry],
+        commands: &[ReplayScientificInput],
+    ) -> Result<(), ControlError> {
+        replay_kernel::validate_replay_inputs(
+            metadata.tick,
+            &metadata.schema,
+            (source_scientific_revision, source_config_revision),
+            endpoint_tick,
+            (endpoint_scientific_revision, endpoint_config_revision),
+            config_audit,
+            commands,
+        )
+        .map_err(Into::into)
     }
 
     fn event_review_config_audit(
@@ -6973,44 +8202,6 @@ impl ControlHandle {
         Ok(entries.to_vec())
     }
 
-    fn apply_event_review_config(
-        world: &mut WorldState,
-        entry: &ConfigAuditEntry,
-        source_persistence_interval: u32,
-    ) -> Result<(), ControlError> {
-        // set_closed records a sparse patch and deliberately does not run the full
-        // config-update cache/food refresh. Preserve that operation's actual semantics.
-        if let Some(patch) = entry.patch.as_object()
-            && patch.len() == 1
-            && let Some(closed) = patch.get("closed").and_then(Value::as_bool)
-        {
-            world
-                .set_closed(closed)
-                .map_err(|error| ControlError::InvalidPatch(error.to_string()))?;
-            return Ok(());
-        }
-        let mut config = world.config().clone();
-        // Checkpoint restore disables persistence. Rehydrate only for patch validation;
-        // replay never enables it or opens the live database.
-        config.persistence_interval = source_persistence_interval;
-        let mut value = serde_json::to_value(config).map_err(ControlError::serialization)?;
-        merge_value(&mut value, &entry.patch, &mut SmallVec::new())?;
-        let mut config: ScriptBotsConfig =
-            serde_json::from_value(value).map_err(ControlError::serialization)?;
-        if config.persistence_interval != source_persistence_interval {
-            return Err(ControlError::BadRequest(
-                "event review does not replay persistence interval changes".into(),
-            ));
-        }
-        config
-            .validate()
-            .map_err(|error| ControlError::InvalidPatch(error.to_string()))?;
-        config.persistence_interval = 0;
-        world
-            .apply_config_update(config)
-            .map_err(|error| ControlError::InvalidPatch(error.to_string()))
-    }
-
     /// Produce a PNG snapshot of the world without a live window.
     pub fn snapshot_png(&self, width: u32, height: u32) -> Result<Vec<u8>, ControlError> {
         #[cfg(feature = "gui")]
@@ -7047,6 +8238,10 @@ impl ControlHandle {
     /// The hub carries latest-only data and independent publication wakeups.
     pub(crate) fn snapshot_hub(&self) -> scriptbots_runtime::SnapshotHub {
         self.host.snapshot_hub()
+    }
+
+    pub(crate) fn event_hub(&self) -> scriptbots_runtime::EventHub {
+        self.host.event_hub()
     }
 
     /// Retrieve the current configuration snapshot.
@@ -7198,19 +8393,16 @@ impl ControlHandle {
         )
     }
 
-    /// Enqueue step commands for the simulation driver to advance `count` ticks.
+    /// Submit one step with the owner's existing retry identity.
     ///
-    /// A single step shares the host's retry identity across transports. A batch
-    /// still contains independent commands and returns only the last receipt;
-    /// refuse a keyed batch rather than silently discard its retry guarantee.
+    /// Multi-step execution must reserve a retained batch and then advance its
+    /// exact identity. Returning only the final command receipt loses partial
+    /// admissions, so this entry point refuses larger counts before any science.
     pub fn step_count(
         &self,
         count: u64,
         idempotency_key: Option<&str>,
     ) -> Result<CommandStatusDto, ControlError> {
-        // Each step is a separately journalled command submitted in a loop, so an
-        // unbounded request count (e.g. u64::MAX) would pin a worker thread forever and
-        // grow the command journal without limit.
         if count > MAX_STEP_BATCH {
             return Err(ControlError::InvalidPatch(format!(
                 "step count {count} exceeds the per-request limit of {MAX_STEP_BATCH}"
@@ -7224,17 +8416,10 @@ impl ControlHandle {
         if count == 1 {
             return self.submit_control_command_with_key(ControlCommand::Step, idempotency_key);
         }
-        if idempotency_key.is_some() {
-            return Err(ControlError::InvalidPatch(
-                "idempotency keys require count=1; submit individually keyed steps for retryable batches"
-                    .to_owned(),
-            ));
-        }
-        let mut last_status = None;
-        for _ in 0..count {
-            last_status = Some(self.submit_control_command(ControlCommand::Step)?);
-        }
-        Ok(last_status.expect("at least one iteration"))
+        Err(ControlError::InvalidPatch(
+            "count > 1 requires a retained step batch: reserve with /api/control/step-batches, retain its batch_id, then advance that exact identity"
+                .to_owned(),
+        ))
     }
 
     /// Read current status without waiting for a busy world owner.
@@ -7254,6 +8439,12 @@ impl ControlHandle {
             command_queue_depth: snapshot.command_queue_depth,
             snapshot_revision: snapshot.revision.get(),
         })
+    }
+
+    /// Read exact owner health for browsers without driving time or admitting work.
+    pub fn remote_owner_status(&self) -> Result<RemoteOwnerStatusDto, ControlError> {
+        let snapshot = self.read_snapshot()?;
+        Ok(RemoteOwnerStatusDto::from_snapshot(&snapshot))
     }
 
     /// Retrieve a snapshot of the current hydrology state, if available.
@@ -7335,6 +8526,41 @@ impl ControlHandle {
             }
         }
         Ok(events)
+    }
+
+    /// Discover stored run identities without borrowing live-world history.
+    ///
+    /// Transports execute this metadata read on the bounded data work lane.
+    pub fn narrative_runs(
+        &self,
+        query: crate::narrative_search::NarrativeRunCatalogQuery,
+    ) -> Result<crate::narrative_search::NarrativeRunCatalogDto, ControlError> {
+        Ok(crate::narrative_search::execute_narrative_run_catalog(
+            self.database_path.as_deref(),
+            query,
+        )?)
+    }
+
+    /// Discover recorded islands in the selected stored run on the bounded data lane.
+    pub fn narrative_islands(
+        &self,
+        query: crate::narrative_search::NarrativeIslandCatalogQuery,
+    ) -> Result<crate::narrative_search::NarrativeIslandCatalogDto, ControlError> {
+        Ok(crate::narrative_search::execute_narrative_island_catalog(
+            self.database_path.as_deref(),
+            query,
+        )?)
+    }
+
+    /// Read one explicitly selected recorded population on the bounded data lane.
+    pub fn narrative_population(
+        &self,
+        query: crate::narrative_search::NarrativePopulationQuery,
+    ) -> Result<crate::narrative_search::NarrativePopulationDto, ControlError> {
+        Ok(crate::narrative_search::execute_narrative_population(
+            self.database_path.as_deref(),
+            query,
+        )?)
     }
 
     /// Search narrative events using FrankenSQLite FTS5 full-text index with in-memory fallback.
@@ -7593,8 +8819,7 @@ impl ControlHandle {
             return Err(ControlError::InvalidPatch(detail));
         }
 
-        let mut path = SmallVec::<[&str; 8]>::new();
-        merge_value(&mut config_value, &patch, &mut path)?;
+        replay_kernel::merge_config_patch(&mut config_value, &patch)?;
         let json_str = serde_json::to_string(&config_value).map_err(ControlError::serialization)?;
         let mut de = serde_json::Deserializer::from_str(&json_str);
         let new_config: ScriptBotsConfig = serde_path_to_error::deserialize::<_, ScriptBotsConfig>(
@@ -7634,6 +8859,70 @@ impl ControlHandle {
             insert_path(&mut patch_map, &update.path, update.value.clone())?;
         }
         self.apply_patch(Value::Object(patch_map))
+    }
+
+    /// Change only the selected owner's pause rules at the observed config revision.
+    ///
+    /// The original key remains queryable through `command_status_by_key` when a
+    /// reply is lost. Recovery reads that receipt; it never rebuilds a replacement
+    /// configuration from a later publication or automatically submits it again.
+    pub fn set_pause_rules(
+        &self,
+        rules: scriptbots_core::ControlSettings,
+        session_id: &str,
+        expected_config_revision: &str,
+        idempotency_key: &str,
+    ) -> Result<CommandStatusDto, ControlError> {
+        let envelope =
+            self.prepare_pause_rules(rules, session_id, expected_config_revision, idempotency_key)?;
+        let status = self.host.clone().submit(envelope)?;
+        let receipt = self.status_dto(status)?;
+        *lock_cache(&self.knobs_cache) = None;
+        Ok(receipt)
+    }
+
+    fn prepare_pause_rules(
+        &self,
+        rules: scriptbots_core::ControlSettings,
+        session_id: &str,
+        expected_config_revision: &str,
+        idempotency_key: &str,
+    ) -> Result<CommandEnvelope, ControlError> {
+        let exact = |value: &str, field: &str| {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|number| number.to_string() == value)
+                .ok_or_else(|| {
+                    ControlError::InvalidPatch(format!("{field} must be a canonical decimal u64"))
+                })
+        };
+        let session = exact(session_id, "session_id")?;
+        let expected = exact(expected_config_revision, "expected_config_revision")?;
+        if session != self.host.session_id().get() {
+            return Err(ControlError::Conflict(
+                "pause rules belong to a different owner session".into(),
+            ));
+        }
+        let snapshot = self.read_snapshot()?;
+        if snapshot.revisions.config.get() != expected {
+            return Err(ControlError::Conflict(
+                "pause rules were drafted against a different configuration revision; observe the current rules before submitting a new request".into(),
+            ));
+        }
+        let mut config = snapshot.config.as_ref().clone();
+        config.control = rules;
+        // Guard the same immutable config used for this narrow replacement. A
+        // concurrent edit or science tick after preparation must reject at the
+        // ordered boundary: SetClosedWorld can change config during a tick
+        // without advancing its config revision.
+        Ok(self
+            .prepare_control_command(
+                ControlCommand::UpdateConfig(Box::new(config)),
+                Some(idempotency_key),
+            )?
+            .expecting_config_revision(snapshot.revisions.config)
+            .expecting_scientific_revision(snapshot.revisions.scientific))
     }
 
     /// Pause simulation ticks.
@@ -7677,6 +8966,37 @@ impl ControlHandle {
     ) -> Result<Option<CommandStatusDto>, ControlError> {
         let id: CommandId = serde_json::from_value(Value::String(command_id.to_owned()))
             .map_err(|error| ControlError::InvalidPatch(error.to_string()))?;
+        self.host
+            .clone()
+            .command_status(id)?
+            .map(|status| self.status_dto(status))
+            .transpose()
+    }
+
+    /// Recover a keyed command's retained receipt without submitting an envelope.
+    ///
+    /// The exact owner session fences a reconnect from looking up a different
+    /// owner's command. Absence is missing evidence, never permission to replay
+    /// a mutation whose acknowledgement may have been lost.
+    pub fn command_status_by_key(
+        &self,
+        idempotency_key: &str,
+        session_id: &str,
+    ) -> Result<Option<CommandStatusDto>, ControlError> {
+        let session = session_id.parse::<u64>().map_err(|_| {
+            ControlError::InvalidPatch("session_id must be a canonical decimal u64".into())
+        })?;
+        if session.to_string() != session_id {
+            return Err(ControlError::InvalidPatch(
+                "session_id must be a canonical decimal u64".into(),
+            ));
+        }
+        if session != self.host.session_id().get() {
+            return Err(ControlError::Conflict(
+                "command lookup belongs to a different owner session".into(),
+            ));
+        }
+        let id = self.keyed_control_command_id(idempotency_key)?;
         self.host
             .clone()
             .command_status(id)?
@@ -7823,7 +9143,7 @@ impl ControlHandle {
     ///
     /// Keyed retries always reach the authoritative host ledger: the same
     /// envelope reuses its identity, while a changed payload is a typed conflict.
-    fn submit_control_command_with_key(
+    pub(crate) fn submit_control_command_with_key(
         &self,
         cmd: ControlCommand,
         idempotency_key: Option<&str>,
@@ -7845,17 +9165,7 @@ impl ControlHandle {
         let command = HostCommand::try_from(cmd)
             .map_err(|error| ControlError::InvalidPatch(error.to_string()))?;
         let id = if let Some(key) = idempotency_key {
-            if key.is_empty() || key.len() > 1024 {
-                return Err(ControlError::InvalidPatch(
-                    "idempotency key must contain 1..=1024 bytes".into(),
-                ));
-            }
-            let mut hasher = blake3::Hasher::new_derive_key("scriptbots.control.idempotency.v1");
-            hasher.update(&self.host.session_id().get().to_le_bytes());
-            hasher.update(key.as_bytes());
-            let mut bytes = [0_u8; 16];
-            bytes.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-            u128::from_le_bytes(bytes) | (1_u128 << 127)
+            self.keyed_control_command_id(key)?
         } else {
             let sequence = self
                 .command_counter
@@ -7867,9 +9177,24 @@ impl ControlHandle {
                 .map_err(|_| {
                     ControlError::InvalidPatch("command identity sequence exhausted".into())
                 })?;
-            (u128::from(self.command_namespace) << 64) | u128::from(sequence)
+            CommandId::new((u128::from(self.command_namespace) << 64) | u128::from(sequence))
         };
-        Ok(CommandEnvelope::new(CommandId::new(id), command))
+        Ok(CommandEnvelope::new(id, command))
+    }
+
+    /// Shared identity derivation for mutation admission and read-only recovery.
+    fn keyed_control_command_id(&self, key: &str) -> Result<CommandId, ControlError> {
+        if key.is_empty() || key.len() > 1024 {
+            return Err(ControlError::InvalidPatch(
+                "idempotency key must contain 1..=1024 bytes".into(),
+            ));
+        }
+        let mut hasher = blake3::Hasher::new_derive_key("scriptbots.control.idempotency.v1");
+        hasher.update(&self.host.session_id().get().to_le_bytes());
+        hasher.update(key.as_bytes());
+        let mut bytes = [0_u8; 16];
+        bytes.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+        Ok(CommandId::new(u128::from_le_bytes(bytes) | (1_u128 << 127)))
     }
 
     fn status_dto(
@@ -7882,6 +9207,7 @@ impl ControlHandle {
         };
         Ok(CommandStatusDto {
             command_id: status.command_id().to_string(),
+            settled: self.host.command_status_is_settled(&status)?,
             admission_sequence: status.admission_sequence().map(|sequence| sequence.get()),
             application_state: match status.application() {
                 ApplicationState::Admitted => "admitted",
@@ -7896,6 +9222,13 @@ impl ControlHandle {
                 }
                 _ => None,
             },
+            application_failure: match status.application() {
+                ApplicationState::Failed(failure) => Some(CommandFailureDto::from_diagnostic(
+                    &failure.code,
+                    &failure.message,
+                )),
+                _ => None,
+            },
             journal_state: match status.journal() {
                 JournalState::NotRequired => "not_required",
                 JournalState::Pending => "pending",
@@ -7904,8 +9237,20 @@ impl ControlHandle {
                 JournalState::Failed(_) => "failed",
             }
             .to_owned(),
+            journal_failure: match status.journal() {
+                JournalState::Failed(failure) => Some(CommandFailureDto::from_diagnostic(
+                    &failure.code,
+                    &failure.message,
+                )),
+                _ => None,
+            },
+            applied_tick: match status.application() {
+                ApplicationState::Applied(applied) => Some(applied.tick.0),
+                _ => None,
+            },
             control_revision: revisions.control.get(),
             scientific_revision: revisions.scientific.get(),
+            config_revision: revisions.config.get(),
         })
     }
 
@@ -7983,136 +9328,6 @@ fn insert_path(map: &mut Map<String, Value>, path: &str, value: Value) -> Result
 
     cur.insert(seg.to_owned(), value);
     Ok(())
-}
-
-fn path_display(path: &[&str]) -> String {
-    path.join(".")
-}
-
-fn set_f64(target: &mut Value, v: f64, path: &[&str]) -> Result<(), ControlError> {
-    if !v.is_finite() {
-        return Err(ControlError::InvalidPatch(format!(
-            "non-finite float at {}",
-            path_display(path)
-        )));
-    }
-    *target = Value::Number(serde_json::Number::from_f64(v).expect("checked finite above"));
-    Ok(())
-}
-
-fn merge_value<'a>(
-    target: &mut Value,
-    patch: &'a Value,
-    path: &mut SmallVec<[&'a str; 8]>,
-) -> Result<(), ControlError> {
-    match target {
-        Value::Object(target_map) => {
-            let Value::Object(patch_map) = patch else {
-                return Err(ControlError::InvalidPatch(format!(
-                    "type mismatch at {}",
-                    path_display(path),
-                )));
-            };
-
-            for (key, patch_value) in patch_map {
-                path.push(key);
-                let Some(target_value) = target_map.get_mut(key) else {
-                    return Err(ControlError::UnknownPath(path_display(path)));
-                };
-                merge_value(target_value, patch_value, path)?;
-                path.pop();
-            }
-            Ok(())
-        }
-        Value::Array(_) => {
-            if matches!(patch, Value::Array(_)) {
-                *target = patch.clone();
-                Ok(())
-            } else {
-                Err(ControlError::InvalidPatch(format!(
-                    "type mismatch at {}",
-                    path_display(path),
-                )))
-            }
-        }
-        Value::Number(_) => match patch {
-            Value::Number(n) => {
-                *target = Value::Number(n.clone());
-                Ok(())
-            }
-            Value::String(s) => {
-                let s = s.trim();
-                if target.as_i64().is_some() {
-                    let v: i64 = s
-                        .parse()
-                        .map_err(|_| ControlError::InvalidPatch(path_display(path)))?;
-                    *target = Value::from(v);
-                } else if target.as_u64().is_some() {
-                    let v: u64 = s
-                        .parse()
-                        .map_err(|_| ControlError::InvalidPatch(path_display(path)))?;
-                    *target = Value::from(v);
-                } else {
-                    let v: f64 = s
-                        .parse()
-                        .map_err(|_| ControlError::InvalidPatch(path_display(path)))?;
-                    set_f64(target, v, path)?;
-                }
-                Ok(())
-            }
-            Value::Null => {
-                *target = Value::Null;
-                Ok(())
-            }
-            _ => Err(ControlError::InvalidPatch(format!(
-                "type mismatch at {}",
-                path_display(path),
-            ))),
-        },
-        Value::String(_) => match patch {
-            Value::String(_) | Value::Null => {
-                *target = patch.clone();
-                Ok(())
-            }
-            _ => Err(ControlError::InvalidPatch(format!(
-                "type mismatch at {}",
-                path_display(path),
-            ))),
-        },
-        Value::Bool(_) => match patch {
-            Value::Bool(_) | Value::Null => {
-                *target = patch.clone();
-                Ok(())
-            }
-            Value::String(_) => {
-                let parsed = match patch.as_str().map(|s| s.trim().to_ascii_lowercase()) {
-                    Some(s) if matches!(s.as_str(), "true" | "1" | "yes" | "on" | "t" | "y") => {
-                        true
-                    }
-                    Some(s) if matches!(s.as_str(), "false" | "0" | "no" | "off" | "f" | "n") => {
-                        false
-                    }
-                    _ => {
-                        return Err(ControlError::InvalidPatch(format!(
-                            "cannot coerce '{:?}' to bool for {}",
-                            patch,
-                            path_display(path),
-                        )));
-                    }
-                };
-                *target = Value::from(parsed);
-                Ok(())
-            }
-            _ => Err(ControlError::InvalidPatch(format!(
-                "type mismatch at {}",
-                path_display(path),
-            ))),
-        },
-        Value::Null => {
-            *target = patch.clone();
-            Ok(())
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -8360,7 +9575,7 @@ pub(crate) mod tests {
 
     pub(crate) struct TestHost {
         pub(crate) port: ChannelHostPort,
-        worker: Option<std::thread::JoinHandle<()>>,
+        worker: Option<std::thread::JoinHandle<Option<Vec<u8>>>>,
         clock_gate: Arc<Mutex<()>>,
         clock_blocked: std::sync::mpsc::Receiver<()>,
     }
@@ -8381,20 +9596,13 @@ pub(crate) mod tests {
             )
         }
 
-        fn spawn_with_identity(
+        pub(crate) fn spawn_with_identity(
             world: WorldState,
             schedule: Option<Vec<scriptbots_runtime::ScheduledConfigPatch>>,
             session_id: scriptbots_runtime::HostSessionId,
         ) -> Self {
-            let (send, receive) = std::sync::mpsc::sync_channel(1);
-            let clock_gate = Arc::new(Mutex::new(()));
-            let owner_gate = Arc::clone(&clock_gate);
-            let (blocked, clock_blocked) = std::sync::mpsc::channel();
-            let worker = std::thread::spawn(move || {
-                use scriptbots_runtime::{
-                    FixedDeadlineHost, HostCore, HostCoreOptions, ManualInstant, PlaybackSnapshot,
-                    channel::{ChannelHostDriver, ChannelHostOptions},
-                };
+            Self::spawn_with_owner(move || {
+                use scriptbots_runtime::{HostCore, HostCoreOptions, PlaybackSnapshot};
                 let mut core = HostCore::new(
                     session_id,
                     world,
@@ -8412,14 +9620,65 @@ pub(crate) mod tests {
                     core.install_schedule(schedule, crate::resolve_scheduled_config_patch)
                         .expect("actual application schedule resolver");
                 }
-                let (mut driver, port) = ChannelHostDriver::new(
-                    FixedDeadlineHost::new(core),
-                    ChannelHostOptions::default(),
-                )
-                .expect("channel owner");
+                core
+            })
+        }
+
+        pub(crate) fn spawn_with_command_history(world: WorldState, capacity: usize) -> Self {
+            Self::spawn_with_owner_options(
+                move || {
+                    use scriptbots_runtime::{
+                        HostCore, HostCoreOptions, HostSessionId, PlaybackSnapshot,
+                    };
+                    HostCore::new(
+                        HostSessionId::new(0xc017),
+                        world,
+                        HostCoreOptions {
+                            initial_playback: PlaybackSnapshot {
+                                paused: true,
+                                speed_multiplier: 1.0,
+                            },
+                            archived_command_capacity: capacity,
+                            ..HostCoreOptions::default()
+                        },
+                    )
+                    .expect("test host with bounded command history")
+                },
+                scriptbots_runtime::channel::ChannelHostOptions {
+                    status_board_capacity: capacity,
+                    ..scriptbots_runtime::channel::ChannelHostOptions::default()
+                },
+            )
+        }
+
+        fn spawn_with_owner(
+            build_owner: impl FnOnce() -> scriptbots_runtime::HostCore + Send + 'static,
+        ) -> Self {
+            Self::spawn_with_owner_options(
+                build_owner,
+                scriptbots_runtime::channel::ChannelHostOptions::default(),
+            )
+        }
+
+        fn spawn_with_owner_options(
+            build_owner: impl FnOnce() -> scriptbots_runtime::HostCore + Send + 'static,
+            channel_options: scriptbots_runtime::channel::ChannelHostOptions,
+        ) -> Self {
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let clock_gate = Arc::new(Mutex::new(()));
+            let owner_gate = Arc::clone(&clock_gate);
+            let (blocked, clock_blocked) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                use scriptbots_runtime::{
+                    FixedDeadlineHost, ManualInstant,
+                    channel::{ChannelHostDriver, ChannelRunOutcome},
+                };
+                let (mut driver, port) =
+                    ChannelHostDriver::new(FixedDeadlineHost::new(build_owner()), channel_options)
+                        .expect("channel owner");
                 send.send(port).expect("publish test port");
                 let epoch = std::time::Instant::now();
-                driver
+                let receipt = driver
                     .run(|| {
                         if matches!(
                             owner_gate.try_lock(),
@@ -8433,6 +9692,15 @@ pub(crate) mod tests {
                         )
                     })
                     .expect("test owner run");
+                (receipt.outcome == ChannelRunOutcome::HandedOff).then(|| {
+                    driver
+                        .host()
+                        .core()
+                        .capture_volatile_host_checkpoint_v1()
+                        .expect("retired owner and actual volatile journal")
+                        .encode()
+                        .expect("encode retired owner")
+                })
             });
             Self {
                 port: receive.recv().expect("test host rendezvous"),
@@ -8444,6 +9712,28 @@ pub(crate) mod tests {
 
         pub(crate) fn handle(&self) -> ControlHandle {
             ControlHandle::new(self.port.clone())
+        }
+
+        fn handoff(mut self) -> Vec<u8> {
+            let acknowledged = self
+                .port
+                .handoff_host_checkpoint_v1()
+                .expect("actual owner handoff");
+            let bytes = self
+                .worker
+                .take()
+                .expect("running test owner")
+                .join()
+                .expect("original owner retired")
+                .expect("handoff retained its paired cut");
+            let paired = scriptbots_runtime::VolatileHostCheckpointV1::decode(&bytes)
+                .expect("reopen actual paired cut");
+            assert_eq!(
+                paired.host_checkpoint().encode().unwrap(),
+                acknowledged.encode().unwrap(),
+                "the joined owner is the acknowledged handoff, without another drive"
+            );
+            bytes
         }
 
         pub(crate) fn wait_applied(&self, status: &CommandStatusDto) -> CommandStatusDto {
@@ -8479,7 +9769,7 @@ pub(crate) mod tests {
                 HostCommand::Shutdown,
             ));
             if let Some(worker) = self.worker.take() {
-                worker.join().expect("test host joined");
+                let _ = worker.join().expect("test host joined");
             }
         }
     }
@@ -8493,6 +9783,38 @@ pub(crate) mod tests {
             .expect("world"),
         );
         (host.handle(), host)
+    }
+
+    #[test]
+    fn scoreboard_keeps_plant_specialists_out_of_predator_rankings() {
+        let mut world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(42),
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        let ids = [(0.8, 1.9), (0.5, 1.6), (0.1, 0.8)].map(|(tendency, energy)| {
+            world
+                .try_spawn_agent_with(scriptbots_core::AgentData::default(), |runtime| {
+                    runtime.herbivore_tendency = tendency;
+                    runtime.energy = energy;
+                })
+                .unwrap()
+                .data()
+                .as_ffi()
+        });
+        let host = TestHost::spawn(world);
+        let board = host.handle().compute_scoreboard(3).unwrap();
+        assert_eq!(board.top_predators.len(), 1);
+        assert_eq!(board.top_predators[0].agent_id, ids[2]);
+        assert_eq!(board.oldest.len(), 3);
+        for (agent_id, expected) in ids.into_iter().zip([
+            DietClass::Herbivore,
+            DietClass::Omnivore,
+            DietClass::Carnivore,
+        ]) {
+            let entry = board.oldest.iter().find(|entry| entry.agent_id == agent_id);
+            assert_eq!(DietClass::from(entry.unwrap().diet), expected);
+        }
     }
 
     #[test]
@@ -8940,6 +10262,22 @@ pub(crate) mod tests {
         seeds: Vec<u64>,
         metabolism_drain: f64,
     ) -> crate::experiment_runner::MatchedSeedExperimentRunner {
+        comparison_catalog_family_runner(
+            root,
+            id,
+            seeds,
+            metabolism_drain,
+            &[("baseline", 0.0), ("challenger", 10.0)],
+        )
+    }
+
+    pub(crate) fn comparison_catalog_family_runner(
+        root: &Path,
+        id: &str,
+        seeds: Vec<u64>,
+        metabolism_drain: f64,
+        food_conditions: &[(&str, f64)],
+    ) -> crate::experiment_runner::MatchedSeedExperimentRunner {
         use crate::experiment_runner::{
             MatchedSeedCohort, MatchedSeedExperimentRunner, ScenarioVariant,
         };
@@ -8979,9 +10317,9 @@ pub(crate) mod tests {
             ("spike_damage".into(), serde_json::json!(0.0)),
             ("spike_energy_cost".into(), serde_json::json!(0.0)),
         ]);
-        let variants = [("baseline", 0.0), ("challenger", 10.0)]
-            .into_iter()
-            .map(|(variant_id, initial_food)| {
+        let variants = food_conditions
+            .iter()
+            .map(|&(variant_id, initial_food)| {
                 let mut config_overrides = common.clone();
                 config_overrides.insert("initial_food".into(), serde_json::json!(initial_food));
                 ScenarioVariant {
@@ -9300,6 +10638,40 @@ pub(crate) mod tests {
         );
         assert_eq!(population.p_value, Some(1.0));
         assert_eq!(population.significant, Some(false));
+        let family = compare_saved_experiment_metrics(
+            &runner,
+            &path,
+            "baseline",
+            "challenger",
+            &["alive_agents", "total_food"],
+        )
+        .unwrap();
+        assert_eq!(
+            family.params.correction,
+            crate::lab::stats::Correction::BenjaminiHochberg
+        );
+        assert_eq!(family.params.permutation_iterations, 4_000);
+        assert_eq!(
+            family.inference,
+            Some(ExperimentComparisonInference {
+                p_value_procedure: crate::lab::stats::PValueProcedure::PairedSignFlipExact,
+                sign_assignments_evaluated: 8,
+                confidence_interval_procedure:
+                    crate::lab::stats::ConfidenceIntervalProcedure::PercentileBootstrap,
+            })
+        );
+        let [abundance, food] = family.comparisons.as_slice() else {
+            panic!("expected both endpoints");
+        };
+        assert_eq!(abundance, &population);
+        assert_eq!(food.metric, "total_food");
+        assert_eq!(food.mean_difference, forward.mean_difference);
+        assert_eq!(food.matched_seeds, forward.matched_seeds);
+        // With three increasing food contrasts, two of eight sign assignments
+        // are as extreme as observed. The other endpoint has p=1.
+        assert_eq!(food.p_value, Some(0.25));
+        assert_eq!(forward.adjusted_p_value, Some(0.25));
+        assert_eq!(food.adjusted_p_value, Some(0.5));
         assert!(population.underpowered_reason.is_some());
         assert_eq!(
             serde_json::from_value::<ExperimentComparisonDto>(
@@ -9313,6 +10685,301 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn experiment_comparison_family_corrects_all_arms_and_endpoints_together() {
+        let root = tempfile::tempdir().unwrap();
+        let (handle, host) = handle();
+        let handle = handle
+            .with_artifacts_dir(root.path().to_path_buf())
+            .unwrap();
+        let runner = comparison_catalog_family_runner(
+            root.path(),
+            "family",
+            vec![29, 7, 11],
+            0.0,
+            &[("baseline", 0.0), ("food", 10.0), ("null", 0.0)],
+        );
+        let path = runner.output_dir.join("status.json");
+        assert!(matches!(
+            handle.compare_experiment_family(
+                "family",
+                "baseline",
+                &["food", "null"],
+                &["total_food", "alive_agents"]
+            ),
+            Err(ControlError::Conflict(_))
+        ));
+        let completed = runner.execute_batch(&path).unwrap();
+        assert_eq!(completed.completed_runs, 9, "{completed:?}");
+        let status_before = fs::read(&path).unwrap();
+        let live_before = host.port.scientific_digest_v1().unwrap();
+        let family = handle
+            .compare_experiment_family(
+                "family",
+                "baseline",
+                &["food", "null"],
+                &["total_food", "alive_agents"],
+            )
+            .unwrap();
+        assert_eq!(family.schema_version, 1);
+        assert_eq!(family.experiment_id, "family");
+        assert_eq!(family.baseline_variant, "baseline");
+        assert_eq!(family.challenger_variants, ["food", "null"]);
+        assert_eq!(family.metrics, ["total_food", "alive_agents"]);
+        assert_eq!(family.matched_seeds, [7, 11, 29]);
+        assert_eq!(family.endpoint_tick, runner.max_ticks);
+        assert_eq!(family.status_generation, completed.generation);
+        assert_eq!(family.plan_digest, completed.plan_digest);
+        assert_eq!(
+            family.params.correction,
+            crate::lab::stats::Correction::BenjaminiHochberg
+        );
+        assert_eq!(family.inference.unwrap().sign_assignments_evaluated, 8);
+        let observed = family
+            .comparisons
+            .iter()
+            .map(|cell| (cell.challenger_variant.as_str(), cell.metric.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            observed,
+            [
+                ("food", "total_food"),
+                ("food", "alive_agents"),
+                ("null", "total_food"),
+                ("null", "alive_agents")
+            ]
+        );
+        // Three positive paired food contrasts give exact p=2/8. The three
+        // other cells are true nulls with p=1. Joint BH yields min(4*0.25,1)=1;
+        // independently correcting either arm or endpoint would give 0.5 or 0.25.
+        assert!(family.comparisons[0].mean_difference > 0.0);
+        assert_eq!(family.comparisons[0].p_value, Some(0.25));
+        assert_eq!(family.comparisons[0].adjusted_p_value, Some(1.0));
+        for cell in &family.comparisons[1..] {
+            assert_eq!(cell.mean_difference, 0.0);
+            assert_eq!(cell.p_value, Some(1.0));
+        }
+        for cell in &family.comparisons {
+            assert_eq!(cell.matched_seeds, family.matched_seeds);
+            assert_eq!(cell.status_generation, family.status_generation);
+            assert_eq!(cell.plan_digest, family.plan_digest);
+            assert_eq!(cell.endpoint_tick, family.endpoint_tick);
+        }
+        let pair = handle
+            .compare_experiment_variants("family", "baseline", "food", "total_food")
+            .unwrap();
+        assert_eq!(pair.mean_difference, family.comparisons[0].mean_difference);
+        assert_eq!(pair.adjusted_p_value, Some(0.25));
+        let reordered = handle
+            .compare_experiment_family(
+                "family",
+                "baseline",
+                &["null", "food"],
+                &["alive_agents", "total_food"],
+            )
+            .unwrap();
+        for (cell, expected) in reordered
+            .comparisons
+            .iter()
+            .zip(family.comparisons.iter().rev())
+        {
+            assert_eq!(cell, expected);
+        }
+        assert_eq!(fs::read(&path).unwrap(), status_before);
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), live_before);
+    }
+
+    #[test]
+    fn experiment_comparison_family_preserves_all_cells_and_exact_single_seed() {
+        let root = tempfile::tempdir().unwrap();
+        let (handle, _host) = handle();
+        let handle = handle
+            .with_artifacts_dir(root.path().to_path_buf())
+            .unwrap();
+        let runner = comparison_catalog_family_runner(
+            root.path(),
+            "single-family",
+            vec![u64::MAX],
+            0.0,
+            &[
+                ("baseline", 0.0),
+                ("a", 1.0),
+                ("b", 2.0),
+                ("c", 3.0),
+                ("d", 4.0),
+                ("e", 5.0),
+                ("f", 6.0),
+                ("g", 7.0),
+            ],
+        );
+        let path = runner.output_dir.join("status.json");
+        let completed = runner.execute_batch(&path).unwrap();
+        assert_eq!(completed.completed_runs, 8, "{completed:?}");
+        let metrics = crate::experiment_runner::EXPERIMENT_ENDPOINT_METRICS;
+        let family = handle
+            .compare_experiment_family(
+                "single-family",
+                "baseline",
+                &["g", "f", "e", "d", "c", "b", "a"],
+                &metrics,
+            )
+            .unwrap();
+        assert_eq!(family.comparisons.len(), 7 * metrics.len());
+        assert_eq!(family.matched_seeds, [u64::MAX]);
+        assert!(family.inference.is_none());
+        for (index, cell) in family.comparisons.iter().enumerate() {
+            assert_eq!(
+                cell.challenger_variant,
+                family.challenger_variants[index / metrics.len()]
+            );
+            assert_eq!(cell.metric, metrics[index % metrics.len()]);
+            assert_eq!(cell.matched_seeds, [u64::MAX]);
+            assert!(cell.descriptive_only);
+            assert!(cell.ci_95.is_none());
+            assert!(cell.standardized_effect.is_none());
+            assert!(cell.p_value.is_none());
+            assert!(cell.adjusted_p_value.is_none());
+            assert!(cell.significant.is_none());
+            assert!(cell.underpowered_reason.is_some());
+            assert!(cell.undefined_effect_reason.is_some());
+        }
+        let encoded = serde_json::to_vec_pretty(&family).unwrap();
+        assert!(encoded.len() <= MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES);
+        assert_eq!(
+            serde_json::from_slice::<ExperimentComparisonFamilyDto>(&encoded).unwrap(),
+            family
+        );
+        assert_eq!(
+            serde_json::to_value(&family).unwrap()["inference"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn experiment_comparison_family_refuses_missing_members_and_rechecks_selected_artifacts() {
+        let root = tempfile::tempdir().unwrap();
+        let (handle, host) = handle();
+        let handle = handle
+            .with_artifacts_dir(root.path().to_path_buf())
+            .unwrap();
+        let runner = comparison_catalog_family_runner(
+            root.path(),
+            "guarded-family",
+            vec![7],
+            0.0,
+            &[("baseline", 0.0), ("food", 10.0), ("late", 5.0)],
+        );
+        let path = runner.output_dir.join("status.json");
+        let completed = runner.execute_batch(&path).unwrap();
+        assert_eq!(completed.completed_runs, 3, "{completed:?}");
+        let compare = || {
+            handle.compare_experiment_family(
+                "guarded-family",
+                "baseline",
+                &["food", "late"],
+                &["total_food", "alive_agents"],
+            )
+        };
+        let expected = compare().unwrap();
+        let before = fs::read(&path).unwrap();
+        let live = host.port.scientific_digest_v1().unwrap();
+        let late = completed
+            .runs
+            .iter()
+            .find(|run| run.variant_id == "late")
+            .unwrap();
+        let summary_path =
+            Path::new(late.bundle_path.as_ref().unwrap()).join("exports/summary.csv");
+        let summary = fs::read(&summary_path).unwrap();
+        fs::write(&summary_path, b"corrupt later selected arm\n").unwrap();
+        // A bad unselected companion does not veto a valid subset. Selecting it
+        // must refuse the entire report, even after its good result was cached.
+        assert!(
+            handle
+                .compare_experiment_family("guarded-family", "baseline", &["food"], &["total_food"])
+                .is_ok()
+        );
+        assert!(compare().is_err());
+        assert_eq!(
+            fs::read(&summary_path).unwrap(),
+            b"corrupt later selected arm\n"
+        );
+        fs::write(&summary_path, summary).unwrap();
+        assert_eq!(compare().unwrap(), expected);
+
+        for (challengers, metrics) in [
+            (vec![], vec!["total_food"]),
+            (
+                vec!["food"; MAX_EXPERIMENT_COMPARISON_CHALLENGERS + 1],
+                vec!["total_food"],
+            ),
+            (vec!["baseline"], vec!["total_food"]),
+            (vec!["food", "food"], vec!["total_food"]),
+            (vec!["food"], vec![]),
+            (vec!["food"], vec!["total_food", "total_food"]),
+            (vec!["food"], vec!["not_an_endpoint"]),
+            (vec!["../outside"], vec!["total_food"]),
+        ] {
+            assert!(matches!(
+                handle.compare_experiment_family(
+                    "guarded-family",
+                    "baseline",
+                    &challengers,
+                    &metrics
+                ),
+                Err(ControlError::BadRequest(_))
+            ));
+        }
+        assert!(matches!(
+            handle.compare_experiment_family(
+                "guarded-family",
+                "baseline",
+                &["food", "missing"],
+                &["total_food"]
+            ),
+            Err(ControlError::NotFound(_))
+        ));
+        let held = handle.data_services.experiment_comparison.lock().unwrap();
+        assert!(matches!(
+            compare(),
+            Err(ControlError::ExperimentComparisonBusy)
+        ));
+        drop(held);
+        assert_eq!(compare().unwrap(), expected);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), live);
+
+        let extinct = comparison_catalog_family_runner(
+            root.path(),
+            "extinct-family",
+            vec![7],
+            1.0,
+            &[("baseline", 0.0), ("food", 10.0), ("late", 5.0)],
+        );
+        let extinct_path = extinct.output_dir.join("status.json");
+        let completed = extinct.execute_batch(&extinct_path).unwrap();
+        assert_eq!(completed.completed_runs, 3, "{completed:?}");
+        assert!(matches!(
+            handle.compare_experiment_family(
+                "extinct-family",
+                "baseline",
+                &["food", "late"],
+                &["total_food", "average_energy"]
+            ),
+            Err(ControlError::Conflict(_))
+        ));
+        assert!(
+            handle
+                .compare_experiment_family(
+                    "extinct-family",
+                    "baseline",
+                    &["food", "late"],
+                    &["total_food", "total_energy"]
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn experiment_comparison_preserves_descriptive_and_extinct_endpoint_boundaries() {
         let root = tempfile::tempdir().unwrap();
         let (handle, _host) = handle();
@@ -9323,6 +10990,15 @@ pub(crate) mod tests {
         single
             .execute_batch(&single.output_dir.join("status.json"))
             .unwrap();
+        let family = compare_saved_experiment_metrics(
+            &single,
+            &single.output_dir.join("status.json"),
+            "baseline",
+            "challenger",
+            &["alive_agents", "total_food"],
+        )
+        .unwrap();
+        assert!(family.inference.is_none());
         let descriptive = handle
             .compare_experiment_variants("single-pair", "baseline", "challenger", "total_food")
             .unwrap();
@@ -9355,6 +11031,19 @@ pub(crate) mod tests {
                 "extinction fixture did not become extinct"
             );
         }
+        let unavailable = compare_saved_experiment_metrics(
+            &extinct,
+            &extinct.output_dir.join("status.json"),
+            "baseline",
+            "challenger",
+            &["total_energy", "average_energy"],
+        )
+        .unwrap_err();
+        assert!(
+            unavailable
+                .to_string()
+                .contains("endpoint 'average_energy' is unavailable")
+        );
         let error = handle
             .compare_experiment_variants("extinct-pair", "baseline", "challenger", "average_energy")
             .unwrap_err();
@@ -9491,6 +11180,245 @@ pub(crate) mod tests {
         fs::write(&summary_path, original_summary).unwrap();
         fs::write(&manifest_path, original_manifest).unwrap();
         assert_eq!(compare().unwrap(), expected);
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real owner teardown, cold recovery and uninterrupted comparison journey"
+    )]
+    fn final_control_handle_drop_joins_real_experiments_and_preserves_their_results() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let oracle_root = tempfile::tempdir().unwrap();
+        let (control, host) = handle();
+        let control = control
+            .with_artifacts_dir(root.path().to_path_buf())
+            .unwrap();
+        let mut request = experiment_creation_request();
+        request.experiment_id = Some("drop-active".into());
+        request.idempotency_key = Some("drop-active-key".into());
+        request.seeds = vec![7, 9];
+        request.max_concurrency = Some(2);
+        request.ticks_per_run = Some(64);
+        control.create_experiment(request.clone()).unwrap();
+
+        let owner = Arc::downgrade(control.data_services());
+        let capacity = Arc::clone(&control.data_services.execution_capacity);
+        let (cancel, running) = {
+            let jobs = control.data_services.experiments.lock().unwrap();
+            let job = &jobs["drop-active"];
+            (Arc::clone(&job.cancel), Arc::clone(&job.running))
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let status = control.get_experiment("drop-active").unwrap();
+            assert!(
+                matches!(status.status.as_str(), "pending" | "running" | "completed"),
+                "{status:?}"
+            );
+            if status.runs.iter().any(|run| {
+                run.checkpoint_progress
+                    .observed_tick()
+                    .is_some_and(|tick| tick > 0)
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "a real owner must advance");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!cancel.load(Ordering::Acquire));
+
+        drop(control);
+        // Clean up the old implementation before failing its regression: a worker
+        // retaining DataServices otherwise keeps running after the assertion unwinds.
+        let retained_by_worker = if let Some(leaked) = owner.upgrade() {
+            leaked.shutdown_experiments().unwrap();
+            true
+        } else {
+            false
+        };
+        assert!(
+            !retained_by_worker,
+            "dropping the final external owner left the real experiment retaining its service"
+        );
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(!running.load(Ordering::Acquire));
+        let released = *capacity.lock().unwrap();
+        assert_eq!(released.reserved_batches, 0);
+        assert_eq!(released.reserved_run_slots, 0);
+        assert_eq!(released.reserved_grid_cells, 0);
+
+        // A new service must acquire the same source root and discover the exact
+        // retained cuts. Reading their identities cannot restart scientific work.
+        let reopened = host
+            .handle()
+            .with_artifacts_dir(root.path().to_path_buf())
+            .unwrap();
+        let stopped = reopened.get_experiment("drop-active").unwrap();
+        assert!(matches!(stopped.status.as_str(), "stopped" | "completed"));
+        assert!(
+            stopped
+                .runs
+                .iter()
+                .all(|run| matches!(run.state.as_str(), "running" | "completed"))
+        );
+        let directory = root.path().join("experiments/drop-active");
+        let state_before_read = fs::read(directory.join("status.json")).unwrap();
+        let cuts = stopped
+            .runs
+            .iter()
+            .map(|run| {
+                let path = directory.join(format!("{}.checkpoint", run.run_id));
+                (path.clone(), fs::read(path).unwrap())
+            })
+            .collect::<Vec<_>>();
+        for _ in &stopped.runs {
+            reopened.get_experiment("drop-active").unwrap();
+        }
+        let observed = reopened.get_experiment("drop-active").unwrap();
+        assert!(observed.runs.iter().any(|run| {
+            run.checkpoint_progress
+                .observed_tick()
+                .is_some_and(|tick| tick > 0)
+        }));
+        for run in &observed.runs {
+            assert!(
+                run.checkpoint_progress
+                    .observed_tick()
+                    .is_some_and(|tick| tick <= run.target_ticks)
+            );
+        }
+        assert_eq!(
+            fs::read(directory.join("status.json")).unwrap(),
+            state_before_read
+        );
+        for (path, bytes) in cuts {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+
+        let wait_completed = |control: &ControlHandle| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let status = control.get_experiment("drop-active").unwrap();
+                if status.status == "completed" {
+                    break status;
+                }
+                assert!(
+                    matches!(status.status.as_str(), "pending" | "running"),
+                    "unexpected experiment result: {status:?}"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "real experiment did not complete"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        if stopped.status == "stopped" {
+            reopened.resume_experiment("drop-active").unwrap();
+        }
+        let resumed = wait_completed(&reopened);
+        let oracle = host
+            .handle()
+            .with_artifacts_dir(oracle_root.path().to_path_buf())
+            .unwrap();
+        oracle.create_experiment(request).unwrap();
+        let uninterrupted = wait_completed(&oracle);
+        assert_eq!(resumed.completed_runs, 2);
+        assert_eq!(resumed.failed_runs, 0);
+        for (actual, expected) in resumed.runs.iter().zip(&uninterrupted.runs) {
+            assert_eq!(actual.run_id, expected.run_id);
+            assert_eq!(actual.seed, expected.seed);
+            assert_eq!(actual.total_ticks, 64);
+            assert_eq!(actual.final_digest, expected.final_digest);
+            assert!(actual.final_digest.is_some());
+            crate::experiment_runner::verify_portable_run_bundle(Path::new(
+                actual.bundle_path.as_ref().unwrap(),
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn final_service_drop_cancels_all_workers_before_joining_despite_poison_or_panic() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let root = tempfile::tempdir().unwrap();
+        let services = DataServices::new(root.path().to_path_buf());
+        for id in ["a-panic", "z-sibling"] {
+            pending_catalog_definition(root.path(), id);
+            services.recover_experiment(id).unwrap();
+        }
+        let capacity = Arc::clone(&services.execution_capacity);
+        let sibling_finished = Arc::new(AtomicBool::new(false));
+        let observed_all_cancellations = Arc::new(AtomicUsize::new(0));
+        let cancellations = {
+            let mut jobs = services.experiments.lock().unwrap();
+            let cancellations = jobs
+                .values()
+                .map(|job| Arc::clone(&job.cancel))
+                .collect::<Vec<_>>();
+            for (index, job) in jobs.values_mut().enumerate() {
+                let flags = cancellations.clone();
+                let finished = Arc::clone(&sibling_finished);
+                let observed = Arc::clone(&observed_all_cancellations);
+                let mut reservation = services
+                    .reserve_experiment_execution(&job.runner.experiment_id, 1, 1)
+                    .unwrap();
+                job.running.store(true, Ordering::Release);
+                reservation.running = Some(Arc::clone(&job.running));
+                job.worker = Some(std::thread::spawn(move || {
+                    let _reservation = reservation;
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while !flags.iter().all(|flag| flag.load(Ordering::Acquire)) {
+                        assert!(Instant::now() < deadline, "all siblings must be cancelled");
+                        std::thread::yield_now();
+                    }
+                    observed.fetch_add(1, Ordering::AcqRel);
+                    assert_ne!(
+                        index, 0,
+                        "injected experiment worker panic during owner drop"
+                    );
+                    finished.store(true, Ordering::Release);
+                }));
+            }
+            cancellations
+        };
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _jobs = services.experiments.lock().unwrap();
+                panic!("injected registry poison before owner drop");
+            }))
+            .is_err()
+        );
+        drop(services);
+        let joined_all = sibling_finished.load(Ordering::Acquire)
+            && observed_all_cancellations.load(Ordering::Acquire) == 2
+            && capacity.lock().unwrap().reserved_batches == 0;
+        if !joined_all {
+            // The old owner drops its JoinHandles. Stop those regression workers
+            // before reporting the missing teardown, rather than leaking them.
+            for flag in cancellations {
+                flag.store(true, Ordering::Release);
+            }
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while capacity.lock().unwrap().reserved_batches != 0 {
+                assert!(Instant::now() < deadline, "regression workers did not stop");
+                std::thread::yield_now();
+            }
+        }
+        assert!(
+            joined_all,
+            "owner drop did not cancel and join every sibling"
+        );
+        let released = *capacity.lock().unwrap();
+        assert_eq!(released.reserved_batches, 0);
+        assert_eq!(released.reserved_run_slots, 0);
+        assert_eq!(released.reserved_grid_cells, 0);
     }
 
     #[test]
@@ -9753,9 +11681,9 @@ pub(crate) mod tests {
                 variant_id: "mlp".into(),
                 brain_family: "mlp".into(),
                 config_overrides: BTreeMap::from([
-                    ("world_width".into(), json!(100)),
-                    ("world_height".into(), json!(100)),
-                    ("food_cell_size".into(), json!(50)),
+                    ("world_width".into(), serde_json::json!(100)),
+                    ("world_height".into(), serde_json::json!(100)),
+                    ("food_cell_size".into(), serde_json::json!(50)),
                 ]),
                 interventions: Vec::new(),
             }],
@@ -11357,6 +13285,18 @@ pub(crate) mod tests {
         (handle, host)
     }
 
+    fn lab_checkpoint_descriptor(
+        metadata: &CheckpointMetadataDto,
+    ) -> scriptbots_runtime::lab_workflows::LabCheckpoint {
+        scriptbots_runtime::lab_workflows::LabCheckpoint {
+            checkpoint_id: metadata.checkpoint_id.clone(),
+            tick: metadata.tick,
+            agent_count: metadata.agent_count,
+            byte_size: metadata.byte_size,
+            world_digest: metadata.world_digest_v1.clone(),
+        }
+    }
+
     struct AgentCanvasJourney {
         handle: ControlHandle,
         host: TestHost,
@@ -11559,6 +13499,91 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn portable_replay_reconstructs_mixed_command_and_configuration_boundaries_after_shutdown() {
+        let AgentCanvasJourney {
+            handle,
+            host,
+            directory,
+            checkpoint_id,
+            oracles,
+        } = mixed_canvas_journey();
+        let session = handle.session_id();
+        let endpoint = host.port.scientific_digest_v1().unwrap();
+        let saved = handle.get_checkpoint(&checkpoint_id).unwrap();
+        let saved_snapshot = handle.checkpoint_canvas(&checkpoint_id).unwrap();
+        let bytes = handle
+            .export_portable_replay(session, &checkpoint_id)
+            .unwrap();
+        let expected = oracles
+            .iter()
+            .map(|(publication, _)| {
+                let tick = publication.world.tick;
+                let (_, review) = handle
+                    .replay_canvas_from_checkpoint_bounded(session, &checkpoint_id, tick)
+                    .unwrap();
+                (tick, serde_json::to_value(&review.snapshot.world).unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), endpoint);
+        drop(handle);
+        drop(host);
+        fs::remove_dir_all(&directory).unwrap();
+
+        let base = seek_portable_replay(&bytes, saved.tick).unwrap();
+        assert_eq!(base.session_id, session);
+        assert_eq!(base.checkpoint, saved);
+        assert_eq!(
+            serde_json::to_value(&base.snapshot.world).unwrap(),
+            serde_json::to_value(&saved_snapshot.world).unwrap()
+        );
+        for (tick, observed) in expected {
+            let replay = seek_portable_replay(&bytes, tick).unwrap();
+            assert_eq!(replay.verified_through_tick, endpoint.tick.0);
+            assert_eq!(replay.captured_current_digest, endpoint.overall);
+            assert_eq!(
+                serde_json::to_value(&replay.snapshot.world).unwrap(),
+                observed
+            );
+        }
+        assert!(seek_portable_replay(&bytes, endpoint.tick.0 + 1).is_err());
+
+        // Reseal forged files to prove a valid envelope checksum cannot bypass
+        // completeness, source bytes, or independent endpoint verification.
+        for fault in [
+            "missing_command",
+            "missing_config",
+            "endpoint",
+            "source_bytes",
+        ] {
+            let mut outer: Value = serde_json::from_slice(&bytes).unwrap();
+            let payload = &mut outer["payload"];
+            match fault {
+                "missing_command" => {
+                    payload["scientific_commands"]
+                        .as_array_mut()
+                        .unwrap()
+                        .remove(0);
+                }
+                "missing_config" => {
+                    payload["config_audit"].as_array_mut().unwrap().remove(0);
+                }
+                "endpoint" => {
+                    payload["endpoint"]["overall"] = Value::String("0000000000000000".into())
+                }
+                "source_bytes" => payload["checkpoint_base64"] = Value::String("AAAA".into()),
+                _ => unreachable!(),
+            }
+            let hash = compute_blake3(&serde_json::to_vec(payload).unwrap());
+            outer["checksum_blake3"] = Value::String(hash);
+            let forged = serde_json::to_vec(&outer).unwrap();
+            assert!(
+                seek_portable_replay(&forged, saved.tick).is_err(),
+                "{fault}"
+            );
+        }
+    }
+
+    #[test]
     fn event_canvas_replays_actual_agent_commands_with_full_target_oracles() {
         let AgentCanvasJourney {
             handle,
@@ -11597,6 +13622,7 @@ pub(crate) mod tests {
                 oracle.world.tick,
                 0,
                 source.source_config_revision,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -11610,6 +13636,20 @@ pub(crate) mod tests {
             assert_eq!(
                 review.snapshot.world.agents.len(),
                 oracle.world.agents.len()
+            );
+            let (metadata, remote) = handle
+                .replay_canvas_from_checkpoint_bounded(
+                    handle.session_id(),
+                    &checkpoint_id,
+                    oracle.world.tick,
+                )
+                .unwrap();
+            assert_eq!(metadata, source.metadata);
+            assert_eq!(remote.checkpoint_id, checkpoint_id);
+            assert_eq!(remote.verification, review.verification);
+            assert_eq!(
+                serde_json::to_value(&remote.snapshot.world).unwrap(),
+                serde_json::to_value(&review.snapshot.world).unwrap(),
             );
             assert_eq!(host.port.scientific_digest_v1().unwrap(), current.digest);
             assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &publication));
@@ -11693,10 +13733,15 @@ pub(crate) mod tests {
                 &saved,
                 &changed_digest,
                 &[],
-                &current.scientific_commands,
+                &current
+                    .scientific_commands
+                    .iter()
+                    .map(ReplayScientificInput::from)
+                    .collect::<Vec<_>>(),
                 2,
                 0,
-                source.source_config_revision
+                source.source_config_revision,
+                None,
             )
             .is_err()
         );
@@ -11706,10 +13751,11 @@ pub(crate) mod tests {
                     &saved,
                     &current.digest,
                     &[],
-                    &current.scientific_commands,
+                    &current.scientific_commands.iter().map(ReplayScientificInput::from).collect::<Vec<_>>(),
                     2,
                     0,
-                    source.source_config_revision.checked_next().unwrap()
+                    source.source_config_revision.checked_next().unwrap(),
+                    None,
                 ),
                 Err(ControlError::InvalidPatch(message)) if message.contains("command configuration")
             ),
@@ -11801,6 +13847,17 @@ pub(crate) mod tests {
                 host.port.scientific_digest_v1().is_err(),
                 "queued input is not a settled cut"
             );
+            assert!(
+                handle
+                    .replay_canvas_from_checkpoint(
+                        handle.session_id(),
+                        &lab_checkpoint_descriptor(&source.metadata),
+                        pending.world.tick,
+                    )
+                    .is_err(),
+                "a queued current input cannot provide the required settled endpoint"
+            );
+            assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &pending));
             host.wait_applied(&handle.step().unwrap());
             let applied = handle.read_snapshot().unwrap();
             assert!(
@@ -11840,6 +13897,7 @@ pub(crate) mod tests {
                 pending.world.tick,
                 source.source_persistence_interval,
                 source.source_config_revision,
+                None,
             )
             .unwrap();
             assert!(matches!(
@@ -11848,7 +13906,24 @@ pub(crate) mod tests {
                     field: "pending_interventions"
                 })
             ));
-            let review = handle.event_canvas(pending.world.tick).unwrap();
+            let review = handle
+                .replay_canvas_from_checkpoint(
+                    handle.session_id(),
+                    &lab_checkpoint_descriptor(&source.metadata),
+                    pending.world.tick,
+                )
+                .unwrap();
+            assert_eq!(review.checkpoint_id, checkpoint_id);
+            assert_eq!(
+                review.verification,
+                scriptbots_runtime::lab_workflows::LabReplayVerification::CapturedInterval {
+                    verified_through_tick: current.digest.tick.0,
+                    captured_current_digest: current.digest.overall.clone(),
+                }
+            );
+            let narrative = handle.event_canvas(pending.world.tick).unwrap();
+            assert_eq!(narrative.verification, review.verification);
+            assert_eq!(narrative.snapshot.world.tick, pending.world.tick);
             assert_eq!(review.snapshot.world.tick, pending.world.tick);
             assert_eq!(
                 review.snapshot.world.agents.len(),
@@ -11872,6 +13947,7 @@ pub(crate) mod tests {
                 applied.world.tick,
                 source.source_persistence_interval,
                 source.source_config_revision,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -11909,58 +13985,206 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &published));
     }
 
+    fn event_canvas_archive_world() -> WorldState {
+        let mut world = WorldState::new(ScriptBotsConfig {
+            world_width: 120,
+            world_height: 120,
+            food_cell_size: 20,
+            rng_seed: Some(42),
+            persistence_interval: 0,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            closed: true,
+            reproduction_energy_threshold: f32::MAX,
+            metabolism_drain: 0.0,
+            metabolism_ramp_rate: 0.0,
+            movement_drain: 0.0,
+            spike_damage: 0.0,
+            archive_enabled: true,
+            archive_interval: 1,
+            archive_min_lifetime_ticks: 1,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        let brains = crate::install_brains(&mut world, crate::BrainPreset::Mlp).unwrap();
+        for diet in [0.2, 0.8] {
+            let agent = world
+                .try_spawn_agent_with(scriptbots_core::AgentData::default(), |runtime| {
+                    runtime.herbivore_tendency = diet;
+                })
+                .unwrap();
+            assert!(
+                world
+                    .bind_agent_brain(agent, brains.population()[0])
+                    .unwrap()
+            );
+        }
+        world.step().unwrap();
+        world.step().unwrap();
+        assert!(world.archive().unwrap().coverage_count() >= 2);
+        // No replayed tick may rebuild a discarded archive from the live agents.
+        // The resurrection below must actually depend on the saved source history.
+        let mut config = world.config().clone();
+        config.archive_interval = 1_000;
+        world.apply_config_update(config).unwrap();
+        world
+    }
+
+    fn event_canvas_archive_command(
+        selector: scriptbots_core::CellSelector,
+        headroom: u32,
+    ) -> ControlCommand {
+        ControlCommand::Intervention(Box::new(scriptbots_core::InterventionCommand::new(
+            scriptbots_core::Intervention::SpawnFromArchive {
+                selector,
+                placement: scriptbots_core::Placement::Seeded {
+                    region: scriptbots_core::Region::All,
+                    seed: 0x51a7,
+                },
+                headroom: Some(headroom),
+                herbivore_tendency: Some(0.7),
+            },
+            scriptbots_core::InterventionSurface::Script,
+            "archive-replay",
+        )))
+    }
+
     #[test]
-    fn event_canvas_refuses_archive_inputs_without_source_archive_authority() {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real archived-genome resurrection proves complete-source replay, exact target oracles and source-loss refusals"
+    )]
+    fn event_canvas_replays_archive_resurrection_from_complete_sources() {
         let directory = tempfile::Builder::new()
             .prefix("event-archive-authority-")
             .tempdir()
             .unwrap()
             .keep();
-        let host = TestHost::spawn(
-            WorldState::new(ScriptBotsConfig {
-                world_width: 40,
-                world_height: 40,
-                food_cell_size: 10,
-                rng_seed: Some(42),
-                persistence_interval: 0,
-                population_minimum: 0,
-                population_spawn_interval: 0,
-                closed: true,
-                archive_enabled: true,
-                ..ScriptBotsConfig::default()
-            })
-            .unwrap(),
-        );
+        let host = TestHost::spawn(event_canvas_archive_world());
         let handle = host.handle().with_artifacts_dir(directory).unwrap();
         let checkpoint = handle
             .create_checkpoint(CheckpointCreateRequest::default())
             .unwrap();
+        assert_eq!(
+            checkpoint.schema,
+            scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA
+        );
+        let saved = handle
+            .verified_canvas_source(&checkpoint.checkpoint_id)
+            .unwrap();
+        assert!(saved.standalone_science().is_err());
+        let source = handle
+            .data_services
+            .checkpoint_retention
+            .lock()
+            .unwrap()
+            .requests
+            .values()
+            .next()
+            .unwrap()
+            .clone();
         host.wait_applied(&handle.step().unwrap());
-        let target = handle.read_snapshot().unwrap().world.tick;
+        let before = host.port.scientific_digest_v1().unwrap();
+        host.wait_applied(&handle.step().unwrap());
         let command = handle
-            .submit_control_command(ControlCommand::Intervention(Box::new(
-                scriptbots_core::InterventionCommand::new(
-                    scriptbots_core::Intervention::SpawnFromArchive {
-                        selector: scriptbots_core::CellSelector::All,
-                        placement: scriptbots_core::Placement::Seeded {
-                            region: scriptbots_core::Region::All,
-                            seed: 1,
-                        },
-                        headroom: None,
-                        herbivore_tendency: None,
-                    },
-                    scriptbots_core::InterventionSurface::Script,
-                    "archive-authority-guard",
-                ),
-            )))
+            .submit_control_command(event_canvas_archive_command(
+                scriptbots_core::CellSelector::TopKByQuality(1),
+                1,
+            ))
             .unwrap();
         host.wait_applied(&command);
+        let pending_tick = handle.read_snapshot().unwrap().world.tick;
+        assert!(host.port.scientific_digest_v1().is_err());
+        host.wait_applied(&handle.step().unwrap());
+        let after = host.port.scientific_digest_v1().unwrap();
+        assert_eq!(handle.read_snapshot().unwrap().world.agents.len(), 3);
         host.wait_applied(&handle.step().unwrap());
         let current = host.port.scientific_digest_cut().unwrap();
+        let published = handle.read_snapshot().unwrap();
         assert_eq!(current.scientific_commands.len(), 1);
+        let commands =
+            ControlHandle::event_review_scientific_commands(&source, &current, before.tick.0, &[])
+                .unwrap();
+        let replay = |world, tick, limits| {
+            ControlHandle::replay_event_canvas_world_restored(
+                world,
+                saved.science(),
+                &current.digest,
+                &[],
+                &commands,
+                tick,
+                source.source_persistence_interval,
+                source.source_config_revision,
+                limits,
+            )
+        };
+        for (expected, population) in [(&before, 2), (&after, 3)] {
+            let target = replay(
+                ControlHandle::restore_catalog_world(&saved).unwrap(),
+                expected.tick.0,
+                Some(CanvasReplayLimits::REMOTE),
+            )
+            .unwrap();
+            assert_eq!(&target.world_digest_v1().unwrap(), expected);
+            assert_eq!(target.agent_count(), population);
+            let native = handle.event_canvas(expected.tick.0).unwrap();
+            let (metadata, remote) = handle
+                .replay_canvas_from_checkpoint_bounded(
+                    handle.session_id(),
+                    &checkpoint.checkpoint_id,
+                    expected.tick.0,
+                )
+                .unwrap();
+            assert_eq!(metadata, checkpoint);
+            assert_eq!(native.snapshot.world.tick, expected.tick.0);
+            assert_eq!(native.snapshot.world.agents.len(), population);
+            assert_eq!(remote.verification, native.verification);
+            assert_eq!(
+                serde_json::to_value(&remote.snapshot.world).unwrap(),
+                serde_json::to_value(&native.snapshot.world).unwrap()
+            );
+        }
+
+        let mut pending = replay(
+            ControlHandle::restore_catalog_world(&saved).unwrap(),
+            pending_tick,
+            Some(CanvasReplayLimits::REMOTE),
+        )
+        .unwrap();
+        assert!(pending.world_digest_v1().is_err());
+        pending.step().unwrap();
+        assert_eq!(pending.agent_count(), 3);
+        assert_eq!(pending.world_digest_v1().unwrap(), after);
+
+        let mut raw_source = source.clone();
+        raw_source.metadata.schema = scriptbots_core::WORLD_CHECKPOINT_V1_SCHEMA.to_owned();
         assert!(matches!(
-            handle.event_canvas(target),
-            Err(ControlError::BadRequest(message)) if message.contains("source-bound behavioral archive")
+            ControlHandle::event_review_scientific_commands(
+                &raw_source,
+                &current,
+                before.tick.0,
+                &[],
+            ),
+            Err(ControlError::BadRequest(message)) if message.contains("complete source checkpoint")
+        ));
+        let mut missing_archive = ControlHandle::restore_catalog_world(&saved).unwrap();
+        let config = missing_archive.config();
+        let empty_archive = scriptbots_core::MapElitesArchive::new(
+            config.archive_space.clone(),
+            config.archive_quality_metric,
+            config.archive_min_lifetime_ticks,
+            config.archive_max_bytes,
+        )
+        .unwrap();
+        *missing_archive.archive_mut().unwrap() = empty_archive;
+        assert_eq!(
+            &missing_archive.world_digest_v1().unwrap(),
+            saved.science().source_digest(),
+            "the source science digest alone does not prove retained archive history"
+        );
+        assert!(matches!(
+            replay(missing_archive, before.tick.0, Some(CanvasReplayLimits::REMOTE)),
+            Err(ControlError::InvalidPatch(message)) if message.contains("captured current scientific digest")
         ));
         assert_eq!(
             handle
@@ -11973,6 +14197,137 @@ pub(crate) mod tests {
             "the independently verified source cut remains directly inspectable"
         );
         assert_eq!(host.port.scientific_digest_v1().unwrap(), current.digest);
+        assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &published));
+    }
+
+    #[test]
+    fn bounded_event_replay_checks_archive_cohorts_before_enqueue_and_at_due_boundary() {
+        let mut world = event_canvas_archive_world();
+        let limits = CanvasReplayLimits {
+            max_agents: world.agent_count() + 1,
+        };
+        let mut pending = CanvasReplayPendingInputs::default();
+        let before = world.world_digest_v1().unwrap();
+        let oversized = event_canvas_archive_command(scriptbots_core::CellSelector::All, 1);
+        assert!(matches!(
+            limits.admit_command(&world, &oversized, &mut pending),
+            Err(ControlError::PayloadTooLarge(message)) if message.contains("resurrection headroom")
+        ));
+        assert!(pending.archive_spawns.is_empty());
+        assert_eq!(world.world_digest_v1().unwrap(), before);
+
+        let command =
+            event_canvas_archive_command(scriptbots_core::CellSelector::TopKByQuality(1), 1);
+        limits
+            .admit_command(&world, &command, &mut pending)
+            .unwrap();
+        scriptbots_core::apply_control_command(&mut world, command.clone()).unwrap();
+        assert!(matches!(
+            limits.admit_command(&world, &command, &mut pending),
+            Err(ControlError::PayloadTooLarge(message)) if message.contains("agent admission bound")
+        ));
+        assert_eq!(pending.archive_spawns.len(), 1);
+        limits.validate_step(&world, &pending).unwrap();
+        world.step().unwrap();
+        assert_eq!(world.agent_count(), limits.max_agents);
+
+        let mut world = event_canvas_archive_world();
+        let mut pending = CanvasReplayPendingInputs::default();
+        limits
+            .admit_command(&world, &command, &mut pending)
+            .unwrap();
+        scriptbots_core::apply_control_command(&mut world, command).unwrap();
+        let before_tick = world.tick();
+        let before_count = world.agent_count();
+        let mut config = world.config().clone();
+        config.archive_enabled = false;
+        world.apply_config_update(config).unwrap();
+        assert!(matches!(
+            limits.validate_step(&world, &pending),
+            Err(ControlError::BadRequest(message)) if message.contains("retained behavioral archive")
+        ));
+        assert_eq!(world.tick(), before_tick);
+        assert_eq!(world.agent_count(), before_count);
+
+        let closed =
+            ControlCommand::Intervention(Box::new(scriptbots_core::InterventionCommand::new(
+                scriptbots_core::Intervention::SetClosedWorld { closed: false },
+                scriptbots_core::InterventionSurface::Script,
+                "archive-replay",
+            )));
+        limits.admit_command(&world, &closed, &mut pending).unwrap();
+        scriptbots_core::apply_control_command(&mut world, closed).unwrap();
+        let mut config = world.config().clone();
+        config.archive_enabled = true;
+        world.apply_config_update(config).unwrap();
+        assert_eq!(world.archive().unwrap().coverage_count(), 0);
+        limits.validate_step(&world, &pending).unwrap();
+        world.step().unwrap();
+        assert_eq!(world.agent_count(), before_count);
+        assert!(!world.config().closed);
+    }
+
+    #[test]
+    fn bounded_event_replay_rechecks_growing_and_shrinking_archive_at_due_boundary() {
+        let mut world = event_canvas_archive_world();
+        let populated = world.archive().unwrap().clone();
+        let (&first_cell, first_entry) = populated.cells.first_key_value().unwrap();
+        let mut single = scriptbots_core::MapElitesArchive::new(
+            populated.space.clone(),
+            populated.quality_metric,
+            populated.min_lifetime_ticks,
+            populated.max_archive_bytes,
+        )
+        .unwrap();
+        single.insert(first_entry.clone()).unwrap();
+        *world.archive_mut().unwrap() = single.clone();
+        let limits = CanvasReplayLimits {
+            max_agents: world.agent_count() + 1,
+        };
+        let mut pending = CanvasReplayPendingInputs::default();
+
+        let repeated = event_canvas_archive_command(
+            scriptbots_core::CellSelector::Explicit(vec![first_cell, first_cell]),
+            2,
+        );
+        assert!(matches!(
+            limits.admit_command(&world, &repeated, &mut pending),
+            Err(ControlError::PayloadTooLarge(message)) if message.contains("agent admission bound")
+        ));
+        assert!(pending.archive_spawns.is_empty());
+        let diet = first_entry.descriptor.0[0];
+        assert_eq!(
+            CanvasReplayLimits::archive_spawn_count(
+                &world,
+                &scriptbots_core::CellSelector::AxisRange(vec![(0, diet, diet)]),
+                Some(1),
+            )
+            .unwrap(),
+            1
+        );
+
+        let command = event_canvas_archive_command(
+            scriptbots_core::CellSelector::All,
+            u32::try_from(populated.coverage_count()).unwrap(),
+        );
+        limits
+            .admit_command(&world, &command, &mut pending)
+            .unwrap();
+        scriptbots_core::apply_control_command(&mut world, command).unwrap();
+        let before_tick = world.tick();
+        let before_count = world.agent_count();
+        *world.archive_mut().unwrap() = populated;
+        assert!(matches!(
+            limits.validate_step(&world, &pending),
+            Err(ControlError::PayloadTooLarge(message)) if message.contains("agent admission bound")
+        ));
+        assert_eq!(world.tick(), before_tick);
+        assert_eq!(world.agent_count(), before_count);
+
+        *world.archive_mut().unwrap() = single;
+        limits.validate_step(&world, &pending).unwrap();
+        world.step().unwrap();
+        assert_eq!(world.agent_count(), before_count + 1);
     }
 
     #[test]
@@ -12025,6 +14380,7 @@ pub(crate) mod tests {
                 oracle.world.tick,
                 source.source_persistence_interval,
                 source.source_config_revision,
+                None,
             )
             .unwrap();
             assert_eq!(&target.world_digest_v1().unwrap(), digest);
@@ -12058,6 +14414,157 @@ pub(crate) mod tests {
             current.digest.overall,
             directory.display()
         );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real owner journey checks historical review across handoff and a later omitted input"
+    )]
+    fn event_canvas_preserves_mixed_input_review_after_owner_continuation() {
+        use scriptbots_runtime::{HostCore, ManualInstant, VolatileHostCheckpointV1};
+
+        let AgentCanvasJourney {
+            handle,
+            host,
+            directory,
+            checkpoint_id,
+            oracles,
+        } = mixed_canvas_journey();
+        let retention = &handle.data_services.checkpoint_retention;
+        let source = retention.lock().unwrap().requests[&checkpoint_id].clone();
+        let saved = handle.verified_canvas_checkpoint(&checkpoint_id).unwrap();
+        let before = host.port.scientific_digest_cut().unwrap();
+        let reviews = oracles
+            .iter()
+            .map(|(oracle, _)| handle.event_canvas(oracle.world.tick).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(before.scientific_commands.len(), 9);
+
+        let bytes = host.handoff();
+        fs::write(directory.join("mixed-review-owner.checkpoint"), &bytes).unwrap();
+        let continued = TestHost::spawn_with_owner(move || {
+            let paired = VolatileHostCheckpointV1::decode(&bytes).unwrap();
+            let checkpoint = paired.host_checkpoint();
+            let registry =
+                crate::brains::create_brain_registry_for_checkpoint(checkpoint.world_checkpoint())
+                    .unwrap();
+            let world = checkpoint.restore_world(registry).unwrap();
+            let persistence = world
+                .bind_persistence(Box::new(scriptbots_core::NullPersistence))
+                .unwrap();
+            HostCore::restore_volatile_host_checkpoint_v1(
+                &paired,
+                world,
+                persistence,
+                None,
+                ManualInstant::from_nanos(0),
+            )
+            .unwrap()
+        });
+        let mut restored_handle = continued.handle();
+        // Source checkpoints remain the same retained application artifacts. Only
+        // the actual owner and its journal were handed off and reconstructed.
+        restored_handle.data_services = Arc::clone(&handle.data_services);
+        let current = continued.port.scientific_digest_cut().unwrap();
+        let published = restored_handle.read_snapshot().unwrap();
+        assert_eq!(current.digest, before.digest);
+        assert_eq!(current.session_id, before.session_id);
+        assert_eq!(current.scientific_revision, before.scientific_revision);
+        assert_eq!(current.config_revision, before.config_revision);
+        assert_eq!(
+            current.scientific_commands.len(),
+            before.scientific_commands.len()
+        );
+        for (actual, expected) in current
+            .scientific_commands
+            .iter()
+            .zip(&before.scientific_commands)
+        {
+            assert_eq!(actual.boundary(), expected.boundary());
+            assert_eq!(actual.command(), expected.command());
+        }
+        let audit =
+            ControlHandle::event_review_config_audit(&source, &current, &published).unwrap();
+        for ((oracle, digest), before_review) in oracles.iter().zip(reviews) {
+            let commands = ControlHandle::event_review_scientific_commands(
+                &source,
+                &current,
+                oracle.world.tick,
+                &audit,
+            )
+            .unwrap();
+            let target = ControlHandle::replay_event_canvas_world(
+                &saved,
+                &current.digest,
+                &audit,
+                &commands,
+                oracle.world.tick,
+                source.source_persistence_interval,
+                source.source_config_revision,
+                None,
+            )
+            .unwrap();
+            assert_eq!(&target.world_digest_v1().unwrap(), digest);
+            let review = restored_handle.event_canvas(oracle.world.tick).unwrap();
+            assert_eq!(review.checkpoint_id, checkpoint_id);
+            assert_eq!(review.base_tick, saved.tick().0);
+            assert_eq!(
+                serde_json::to_value(&review.snapshot.world).unwrap(),
+                serde_json::to_value(&before_review.snapshot.world).unwrap(),
+                "the historical canvas is identical across real owner continuation"
+            );
+            assert_eq!(
+                continued.port.scientific_digest_v1().unwrap(),
+                current.digest,
+                "historical review cannot mutate the continued owner"
+            );
+            assert!(Arc::ptr_eq(
+                &restored_handle.read_snapshot().unwrap(),
+                &published
+            ));
+        }
+
+        // A real accepted input larger than the history budget leaves a revision
+        // gap. Restoring earlier history must not turn that gap into a replay proof.
+        let omitted = restored_handle
+            .submit_command(
+                ControlCommand::Intervention(Box::new(scriptbots_core::InterventionCommand::new(
+                    scriptbots_core::Intervention::Embargo {
+                        region: scriptbots_core::Region::All,
+                        ticks: 2,
+                    },
+                    scriptbots_core::InterventionSurface::Script,
+                    "x".repeat(scriptbots_runtime::MAX_SCIENTIFIC_COMMAND_HISTORY_BYTES + 1),
+                ))),
+                None,
+            )
+            .unwrap();
+        continued.wait_applied(&omitted);
+        continued.wait_applied(&restored_handle.step().unwrap());
+        let incomplete = continued.port.scientific_digest_cut().unwrap();
+        let publication = restored_handle.read_snapshot().unwrap();
+        assert_eq!(
+            incomplete.scientific_commands.len(),
+            current.scientific_commands.len()
+        );
+        assert_eq!(
+            incomplete.scientific_revision.get(),
+            current.scientific_revision.get() + 2
+        );
+        assert!(matches!(
+            restored_handle.event_canvas(oracles[0].0.world.tick),
+            Err(ControlError::BadRequest(message))
+                if message.contains("complete recorded scientific inputs")
+        ));
+        assert_eq!(
+            continued.port.scientific_digest_v1().unwrap(),
+            incomplete.digest
+        );
+        assert!(Arc::ptr_eq(
+            &restored_handle.read_snapshot().unwrap(),
+            &publication
+        ));
     }
 
     #[test]
@@ -12191,6 +14698,7 @@ pub(crate) mod tests {
                         target_tick,
                         source.source_persistence_interval,
                         source.source_config_revision,
+                        None,
                     ),
                     Err(ControlError::InvalidPatch(message))
                         if message.contains("current scientific digest")
@@ -12293,6 +14801,7 @@ pub(crate) mod tests {
                 oracle.world.tick,
                 0,
                 retained.source_config_revision,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -12579,6 +15088,7 @@ pub(crate) mod tests {
                 oracle.world.tick,
                 source.source_persistence_interval,
                 source.source_config_revision,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -12625,6 +15135,7 @@ pub(crate) mod tests {
                         oracle.world.tick,
                         source.source_persistence_interval,
                         source.source_config_revision,
+                        None,
                     )
                     .is_err(),
                     "{fault}"
@@ -12695,6 +15206,15 @@ pub(crate) mod tests {
             assert!(
                 matches!(handle.event_canvas(oracle.world.tick), Err(ControlError::BadRequest(message)) if message.contains("complete ordered configuration audit"))
             );
+            assert!(matches!(
+                handle.replay_canvas_from_checkpoint(
+                    handle.session_id(),
+                    &lab_checkpoint_descriptor(&checkpoint),
+                    oracle.world.tick,
+                ),
+                Err(ControlError::BadRequest(message))
+                    if message.contains("complete ordered configuration audit")
+            ));
         }
         assert_eq!(
             distinct.len(),
@@ -12765,6 +15285,24 @@ pub(crate) mod tests {
             let current = host.port.snapshot_hub().latest();
             let current_digest = host.port.scientific_digest_v1().unwrap();
             let review = handle.event_canvas(target_tick).unwrap();
+            let selected = handle
+                .replay_canvas_from_checkpoint(
+                    handle.session_id(),
+                    &lab_checkpoint_descriptor(&checkpoint),
+                    target_tick,
+                )
+                .unwrap();
+            assert_eq!(selected.checkpoint_id, checkpoint.checkpoint_id);
+            assert_eq!(selected.base_tick, checkpoint.tick);
+            assert_eq!(selected.snapshot.world.tick, target_tick);
+            assert_eq!(
+                selected.verification,
+                scriptbots_runtime::lab_workflows::LabReplayVerification::CapturedInterval {
+                    verified_through_tick: current_digest.tick.0,
+                    captured_current_digest: current_digest.overall.clone(),
+                }
+            );
+            assert_eq!(review.verification, selected.verification);
             assert_eq!(review.checkpoint_id, checkpoint.checkpoint_id);
             assert_eq!(review.base_tick, checkpoint.tick);
             assert_eq!(review.snapshot.world.tick, target_tick);
@@ -12782,6 +15320,10 @@ pub(crate) mod tests {
             };
             assert_eq!(
                 logical(serde_json::to_value(&review.snapshot.world).unwrap()),
+                logical(serde_json::to_value(&oracle.world).unwrap())
+            );
+            assert_eq!(
+                logical(serde_json::to_value(&selected.snapshot.world).unwrap()),
                 logical(serde_json::to_value(&oracle.world).unwrap())
             );
             assert!(
@@ -12843,6 +15385,15 @@ pub(crate) mod tests {
                     .unwrap()
                     .requests
                     .insert(key.clone(), changed);
+                if fault == "session" {
+                    assert!(
+                        matches!(
+                            handle.event_replay_source(checkpoint.tick),
+                            Err(ControlError::NotFound(_))
+                        ),
+                        "even a same-tick saved cut from a different owner must be excluded"
+                    );
+                }
                 let error = match handle.event_canvas(target_tick) {
                     Ok(_) => panic!("source cut fault {fault} was admitted"),
                     Err(error) => error,
@@ -12855,6 +15406,16 @@ pub(crate) mod tests {
                     _ => unreachable!(),
                 };
                 assert!(error.to_string().contains(expected), "{fault}: {error}");
+                assert!(
+                    handle
+                        .replay_canvas_from_checkpoint(
+                            handle.session_id(),
+                            &lab_checkpoint_descriptor(&checkpoint),
+                            target_tick,
+                        )
+                        .is_err(),
+                    "the selected source must also refuse {fault}"
+                );
                 assert_eq!(host.port.scientific_digest_v1().unwrap(), current_digest);
                 assert!(Arc::ptr_eq(&host.port.snapshot_hub().latest(), &current));
                 handle
@@ -12885,7 +15446,7 @@ pub(crate) mod tests {
                     .with_artifacts_dir(directory.join("wrong-world"))
                     .unwrap();
                 other.wait_applied(&wrong.step().unwrap());
-                wrong
+                let wrong_checkpoint = wrong
                     .create_checkpoint(CheckpointCreateRequest::default())
                     .unwrap();
                 wrong.host = host.port.clone();
@@ -12893,6 +15454,15 @@ pub(crate) mod tests {
                     matches!(wrong.event_canvas(target_tick), Err(ControlError::InvalidPatch(message))
                     if message.contains("current scientific digest"))
                 );
+                assert!(matches!(
+                    wrong.replay_canvas_from_checkpoint(
+                        wrong.session_id(),
+                        &lab_checkpoint_descriptor(&wrong_checkpoint),
+                        target_tick,
+                    ),
+                    Err(ControlError::InvalidPatch(message))
+                        if message.contains("current scientific digest")
+                ));
                 host.wait_applied(
                     &handle
                         .submit_control_command(ControlCommand::SpawnAgent {
@@ -12989,6 +15559,15 @@ pub(crate) mod tests {
                         if message.contains("scientific revisions")),
                     "{refusal}"
                 );
+                assert!(matches!(
+                    handle.replay_canvas_from_checkpoint(
+                        handle.session_id(),
+                        &lab_checkpoint_descriptor(&fresh),
+                        fresh_target,
+                    ),
+                    Err(ControlError::BadRequest(message))
+                        if message.contains("scientific revisions")
+                ));
                 assert_eq!(host.port.scientific_digest_v1().unwrap(), after_omitted);
                 assert!(Arc::ptr_eq(
                     &handle.read_snapshot().unwrap(),
@@ -13017,6 +15596,14 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(matches!(
                 handle.event_canvas(target_tick),
+                Err(ControlError::InvalidPatch(_))
+            ));
+            assert!(matches!(
+                handle.replay_canvas_from_checkpoint(
+                    handle.session_id(),
+                    &lab_checkpoint_descriptor(&checkpoint),
+                    target_tick,
+                ),
                 Err(ControlError::InvalidPatch(_))
             ));
             eprintln!(
@@ -13056,16 +15643,41 @@ pub(crate) mod tests {
                 }),
             );
             let handle = host.handle().with_artifacts_dir(directory.clone()).unwrap();
-            handle
+            let checkpoint = handle
                 .create_checkpoint(CheckpointCreateRequest::default())
                 .unwrap();
+            let selected = lab_checkpoint_descriptor(&checkpoint);
             let ticks = if scheduled {
                 2
             } else {
                 MAX_EVENT_REVIEW_TICKS + 1
             };
-            for _ in 0..ticks {
+            for completed in 1..=ticks {
                 host.wait_applied(&handle.step().unwrap());
+                if !scheduled && completed == MAX_EVENT_REVIEW_TICKS {
+                    let endpoint = host.port.scientific_digest_v1().unwrap();
+                    let boundary = handle
+                        .replay_canvas_from_checkpoint(handle.session_id(), &selected, 1)
+                        .expect("the full supported captured interval remains reviewable");
+                    assert_eq!(boundary.snapshot.world.tick, 1);
+                    assert_eq!(
+                        boundary.verification,
+                        scriptbots_runtime::lab_workflows::LabReplayVerification::CapturedInterval {
+                            verified_through_tick: completed,
+                            captured_current_digest: endpoint.overall.clone(),
+                        }
+                    );
+                    assert_eq!(host.port.scientific_digest_v1().unwrap(), endpoint);
+                    let (_, remote) = handle
+                        .replay_canvas_from_checkpoint_bounded(
+                            handle.session_id(),
+                            &checkpoint.checkpoint_id,
+                            1,
+                        )
+                        .expect("remote review accepts the unchanged complete interval bound");
+                    assert_eq!(remote.verification, boundary.verification);
+                    assert_eq!(remote.snapshot.world.tick, 1);
+                }
             }
             let before = host.port.scientific_digest_v1().unwrap();
             assert_eq!(before.tick.0, ticks, "observe the completed owner interval");
@@ -13078,6 +15690,44 @@ pub(crate) mod tests {
             } else {
                 "at most"
             }));
+            let selected_error = handle
+                .replay_canvas_from_checkpoint(handle.session_id(), &selected, 1)
+                .err()
+                .expect("selected review must enforce the same interval and schedule bounds");
+            assert!(selected_error.to_string().contains(if scheduled {
+                "owner schedule"
+            } else {
+                "at most"
+            }));
+            let remote_error = handle
+                .replay_canvas_from_checkpoint_bounded(
+                    handle.session_id(),
+                    &checkpoint.checkpoint_id,
+                    1,
+                )
+                .err()
+                .expect("remote target does not shorten the full captured verification interval");
+            assert!(remote_error.to_string().contains(if scheduled {
+                "owner schedule"
+            } else {
+                "at most"
+            }));
+            let saved = handle
+                .replay_canvas_from_checkpoint(handle.session_id(), &selected, checkpoint.tick)
+                .expect("a verified exact saved cut does not require interval replay");
+            assert_eq!(saved.snapshot.world.tick, checkpoint.tick);
+            assert_eq!(
+                saved.verification,
+                scriptbots_runtime::lab_workflows::LabReplayVerification::SavedCut
+            );
+            let (_, remote_saved) = handle
+                .replay_canvas_from_checkpoint_bounded(
+                    handle.session_id(),
+                    &checkpoint.checkpoint_id,
+                    checkpoint.tick,
+                )
+                .unwrap();
+            assert_eq!(remote_saved.verification, saved.verification);
             assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
             if scheduled {
                 let mut retention = handle.data_services.checkpoint_retention.lock().unwrap();
@@ -13629,6 +16279,26 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(snapshot.world.tick, expected.tick);
             assert_eq!(snapshot.world.agents.len(), expected.agent_count);
+            let selected = lab_checkpoint_descriptor(expected);
+            let review = restarted
+                .replay_canvas_from_checkpoint(restarted.session_id(), &selected, expected.tick)
+                .unwrap();
+            assert_eq!(review.checkpoint_id, expected.checkpoint_id);
+            assert_eq!(review.snapshot.world.tick, expected.tick);
+            assert_eq!(review.snapshot.world.agents.len(), expected.agent_count);
+            assert_eq!(
+                review.verification,
+                scriptbots_runtime::lab_workflows::LabReplayVerification::SavedCut
+            );
+            assert!(matches!(
+                restarted.replay_canvas_from_checkpoint(
+                    restarted.session_id(),
+                    &selected,
+                    expected.tick + 1,
+                ),
+                Err(ControlError::BadRequest(message))
+                    if message.contains("no acknowledged current-owner replay history")
+            ));
         }
         assert_eq!(restarted.list_artifacts(None, None).unwrap().total, 2);
         let usage = restarted.checkpoint_retention_usage().unwrap();
@@ -13745,13 +16415,130 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one retained save proves warm-cache refusal, exact repair and cold retry without recapture"
+    )]
+    fn checkpoint_cached_receipts_require_the_original_completed_catalog() {
+        for corruption in [
+            "missing_ready",
+            "nonempty_ready",
+            "missing_descriptor",
+            "corrupt_descriptor",
+            "changed_descriptor",
+        ] {
+            let directory = tempfile::tempdir().unwrap().keep();
+            let (handle, host) = checkpoint_test_handle(&directory, 4, 8 * 1024 * 1024);
+            let request = CheckpointCreateRequest {
+                description: Some("original saved science".into()),
+                idempotency_key: Some("lost-response-exact-retry".into()),
+            };
+            let saved = handle.create_checkpoint(request.clone()).unwrap();
+            let (artifact, payload) = handle.read_artifact_bytes(&saved.checkpoint_id).unwrap();
+            assert_eq!(handle.get_checkpoint(&saved.checkpoint_id).unwrap(), saved);
+            assert_eq!(handle.get_artifact(&saved.checkpoint_id).unwrap(), artifact);
+            assert_eq!(handle.create_checkpoint(request.clone()).unwrap(), saved);
+
+            // A retry after a lost response must never substitute a fresh cut.
+            host.wait_applied(&handle.step().unwrap());
+            let live = host.port.scientific_digest_v1().unwrap();
+            assert!(handle.status().unwrap().tick > saved.tick);
+            let suffix = if corruption.ends_with("ready") {
+                CHECKPOINT_CATALOG_READY_SUFFIX
+            } else {
+                CHECKPOINT_CATALOG_SUFFIX
+            };
+            let path = directory.join(format!("{}{suffix}", saved.checkpoint_id));
+            let original = fs::read(&path).unwrap();
+            fs::write(directory.join("original-completion-record"), &original).unwrap();
+            match corruption {
+                "missing_ready" | "missing_descriptor" => {
+                    fs::rename(&path, directory.join("missing-completion-record")).unwrap();
+                }
+                "nonempty_ready" | "corrupt_descriptor" => {
+                    fs::write(&path, b"incomplete completion record").unwrap();
+                }
+                "changed_descriptor" => {
+                    let mut record: CheckpointCatalogRecord =
+                        serde_json::from_slice(&original).unwrap();
+                    record.metadata.description = Some("different retained request".into());
+                    record.checksum_blake3 =
+                        compute_blake3(&serde_json::to_vec(&record.metadata).unwrap());
+                    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let entries = fs::read_dir(&directory).unwrap().count();
+            for _ in 0..2 {
+                assert!(
+                    handle.create_checkpoint(request.clone()).is_err(),
+                    "{corruption}: a cached acknowledgement is not a recoverable saved cut"
+                );
+                assert!(
+                    handle.get_checkpoint(&saved.checkpoint_id).is_err(),
+                    "{corruption}"
+                );
+                assert!(
+                    handle.get_artifact(&saved.checkpoint_id).is_err(),
+                    "{corruption}"
+                );
+                assert!(
+                    handle.read_artifact_bytes(&saved.checkpoint_id).is_err(),
+                    "{corruption}"
+                );
+                assert!(handle.list_checkpoints(None, None).is_err(), "{corruption}");
+                assert!(handle.list_artifacts(None, None).is_err(), "{corruption}");
+            }
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), entries);
+            assert_eq!(host.port.scientific_digest_v1().unwrap(), live);
+            assert_eq!(
+                fs::read(directory.join(&artifact.relative_path)).unwrap(),
+                payload
+            );
+            let usage = handle.checkpoint_retention_usage().unwrap();
+            assert_eq!(usage.file_count, 1);
+            assert_eq!(usage.request_entries, 1);
+            assert_eq!(usage.pending_entries, 0);
+
+            // Preserve the failed record and repair only the exact original
+            // catalog bytes. The request and immutable payload remain unchanged.
+            if path.exists() {
+                fs::rename(&path, directory.join("refused-completion-record")).unwrap();
+            }
+            fs::write(&path, &original).unwrap();
+            assert_eq!(handle.create_checkpoint(request.clone()).unwrap(), saved);
+            assert_eq!(handle.get_checkpoint(&saved.checkpoint_id).unwrap(), saved);
+            assert_eq!(handle.get_artifact(&saved.checkpoint_id).unwrap(), artifact);
+            assert_eq!(handle.list_checkpoints(None, None).unwrap().total, 1);
+            assert_eq!(handle.list_artifacts(None, None).unwrap().total, 1);
+            assert_eq!(host.port.scientific_digest_v1().unwrap(), live);
+            drop(handle);
+            drop(host);
+
+            let (restarted, owner) = checkpoint_test_handle(&directory, 4, 8 * 1024 * 1024);
+            let before = owner.port.scientific_digest_v1().unwrap();
+            assert_eq!(restarted.create_checkpoint(request).unwrap(), saved);
+            assert_eq!(
+                restarted
+                    .read_artifact_bytes(&saved.checkpoint_id)
+                    .unwrap()
+                    .1,
+                payload
+            );
+            assert_eq!(owner.port.scientific_digest_v1().unwrap(), before);
+        }
+    }
+
+    #[test]
     fn checkpoint_catalog_rejects_ambiguous_directories_even_after_a_cached_read() {
         let first = tempfile::tempdir().unwrap().keep();
         let second = tempfile::tempdir().unwrap().keep();
         let (handle, host) = checkpoint_test_handle(&first, 4, 8 * 1024 * 1024);
-        let metadata = handle
-            .create_checkpoint(CheckpointCreateRequest::default())
-            .unwrap();
+        let request = CheckpointCreateRequest {
+            description: None,
+            idempotency_key: Some("one-admission-two-completed-catalogs".into()),
+        };
+        let metadata = handle.create_checkpoint(request.clone()).unwrap();
         let expected = handle
             .read_artifact_bytes(&metadata.checkpoint_id)
             .unwrap()
@@ -13767,6 +16554,10 @@ pub(crate) mod tests {
         let handle = handle.with_artifacts_dir(second.clone()).unwrap();
         let before = host.port.scientific_digest_v1().unwrap();
         assert!(matches!(
+            handle.create_checkpoint(request.clone()),
+            Err(ControlError::Conflict(_))
+        ));
+        assert!(matches!(
             handle.get_checkpoint(&metadata.checkpoint_id),
             Err(ControlError::Conflict(_))
         ));
@@ -13779,6 +16570,10 @@ pub(crate) mod tests {
             Err(ControlError::Conflict(_))
         ));
         for _ in 0..2 {
+            assert!(matches!(
+                handle.create_checkpoint(request.clone()),
+                Err(ControlError::Conflict(_))
+            ));
             assert!(matches!(
                 handle.get_checkpoint(&metadata.checkpoint_id),
                 Err(ControlError::Conflict(_))
@@ -13901,12 +16696,459 @@ pub(crate) mod tests {
         (handle, host, checkpoint, directory)
     }
 
+    fn native_export_test_artifact(
+        metadata: &ArtifactMetadataDto,
+    ) -> scriptbots_runtime::lab_workflows::LabArtifact {
+        serde_json::from_value(serde_json::to_value(metadata).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn native_artifact_export_preserves_real_nonempty_checkpoint_and_paused_owner() {
+        let (handle, host, checkpoint, directory) =
+            checkpoint_branch_fixture(Some(crate::BrainPreset::Mlp), 2);
+        assert!(checkpoint.agent_count > 0);
+        let before = handle.status().unwrap();
+        assert!(before.paused);
+        let digest = host.port.scientific_digest_v1().unwrap();
+        let (metadata, original) = handle
+            .read_artifact_bytes(&checkpoint.checkpoint_id)
+            .unwrap();
+        let selected = native_export_test_artifact(&metadata);
+        let root = directory
+            .canonicalize()
+            .unwrap()
+            .join("exports")
+            .join("nested");
+        assert!(!root.exists());
+
+        let receipt = handle
+            .export_lab_artifact(
+                "native-checkpoint-copy",
+                handle.session_id(),
+                &selected,
+                root.to_str().unwrap(),
+            )
+            .unwrap();
+        let capsule = root.join("native-checkpoint-copy");
+        assert_eq!(receipt.request_id, "native-checkpoint-copy");
+        assert_eq!(receipt.session_id, handle.session_id());
+        assert_eq!(receipt.artifact, selected);
+        assert_eq!(receipt.export_directory, root.to_str().unwrap());
+        assert_eq!(
+            Path::new(&receipt.output_path),
+            capsule.join(&selected.filename)
+        );
+        assert_eq!(
+            Path::new(&receipt.manifest_path),
+            capsule.join("export-manifest.json")
+        );
+        let copied = fs::read(&receipt.output_path).unwrap();
+        assert_eq!(copied, original);
+        assert_eq!(compute_blake3(&copied), metadata.checksum_blake3);
+        assert_eq!(compute_sha256(&copied), metadata.checksum_sha256);
+        let manifest: NativeArtifactExportManifestV1 =
+            serde_json::from_slice(&fs::read(&receipt.manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest.schema, "scriptbots.native-artifact-export.v1");
+        assert_eq!(manifest.request_id, receipt.request_id);
+        assert_eq!(
+            manifest.source_session_id,
+            handle.session_id().get().to_string()
+        );
+        assert_eq!(manifest.artifact, selected);
+        assert_eq!(manifest.export_directory, receipt.export_directory);
+        assert_eq!(manifest.output_path, receipt.output_path);
+        assert_eq!(manifest.manifest_path, receipt.manifest_path);
+        assert_eq!(fs::read_dir(&capsule).unwrap().count(), 2);
+        assert_eq!(
+            handle
+                .read_artifact_bytes(&checkpoint.checkpoint_id)
+                .unwrap(),
+            (metadata, original)
+        );
+        assert_eq!(handle.status().unwrap(), before);
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), digest);
+    }
+
+    #[test]
+    fn native_artifact_export_rejects_every_stale_descriptor_before_creating_destination() {
+        let (handle, host, checkpoint, directory) = checkpoint_branch_fixture(None, 0);
+        let (metadata, original) = handle
+            .read_artifact_bytes(&checkpoint.checkpoint_id)
+            .unwrap();
+        let selected = native_export_test_artifact(&metadata);
+        let root = directory.canonicalize().unwrap().join("refused-exports");
+        let digest = host.port.scientific_digest_v1().unwrap();
+        for field in [
+            "artifact_id",
+            "filename",
+            "content_type",
+            "byte_size",
+            "checksum_blake3",
+            "checksum_sha256",
+            "created_at_utc",
+            "relative_path",
+        ] {
+            let mut stale = selected.clone();
+            match field {
+                "artifact_id" => stale.artifact_id = "missing-native-artifact".to_owned(),
+                "filename" => stale.filename = "different.bin".to_owned(),
+                "content_type" => stale.content_type = "application/x-different".to_owned(),
+                "byte_size" => stale.byte_size += 1,
+                "checksum_blake3" => stale.checksum_blake3 = compute_blake3(b"different"),
+                "checksum_sha256" => stale.checksum_sha256 = compute_sha256(b"different"),
+                "created_at_utc" => stale.created_at_utc = "2000-01-01T00:00:00Z".to_owned(),
+                "relative_path" => stale.relative_path = "different-source.bin".to_owned(),
+                _ => unreachable!(),
+            }
+            stale.validate().unwrap();
+            assert!(
+                handle
+                    .export_lab_artifact(
+                        field,
+                        handle.session_id(),
+                        &stale,
+                        root.to_str().unwrap(),
+                    )
+                    .is_err(),
+                "{field}"
+            );
+            assert!(!root.exists(), "{field} created an export directory");
+        }
+        assert_eq!(
+            handle
+                .read_artifact_bytes(&checkpoint.checkpoint_id)
+                .unwrap()
+                .1,
+            original
+        );
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), digest);
+    }
+
+    #[test]
+    fn native_artifact_export_rejects_wrong_session_unsafe_identity_and_size_before_output() {
+        let (handle, _host, checkpoint, directory) = checkpoint_branch_fixture(None, 0);
+        let selected = native_export_test_artifact(&checkpoint_artifact_metadata(&checkpoint));
+        let root = directory.canonicalize().unwrap().join("refused-exports");
+        let wrong_session = scriptbots_runtime::HostSessionId::new(handle.session_id().get() + 1);
+        assert!(matches!(
+            handle.export_lab_artifact(
+                "wrong-session",
+                wrong_session,
+                &selected,
+                root.to_str().unwrap(),
+            ),
+            Err(ControlError::Conflict(_))
+        ));
+        for request in ["", "../escape", "/absolute", "nested/request", "has space"] {
+            assert!(matches!(
+                handle.export_lab_artifact(
+                    request,
+                    handle.session_id(),
+                    &selected,
+                    root.to_str().unwrap(),
+                ),
+                Err(ControlError::BadRequest(_))
+            ));
+        }
+        let mut oversized = selected.clone();
+        oversized.byte_size = MAX_ARTIFACT_DOWNLOAD_BYTES as u64 + 1;
+        assert!(matches!(
+            handle.export_lab_artifact(
+                "oversized",
+                handle.session_id(),
+                &oversized,
+                root.to_str().unwrap(),
+            ),
+            Err(ControlError::PayloadTooLarge(_))
+        ));
+        let mut reserved = selected.clone();
+        reserved.filename = "export-manifest.json".to_owned();
+        assert!(matches!(
+            handle.export_lab_artifact(
+                "reserved-filename",
+                handle.session_id(),
+                &reserved,
+                root.to_str().unwrap(),
+            ),
+            Err(ControlError::BadRequest(_))
+        ));
+        for destination in [
+            "relative-export".to_owned(),
+            format!("{}/../escaped-export", root.display()),
+            format!("{}\ninvalid", root.display()),
+        ] {
+            assert!(matches!(
+                handle.export_lab_artifact(
+                    "invalid-directory",
+                    handle.session_id(),
+                    &selected,
+                    &destination,
+                ),
+                Err(ControlError::BadRequest(_))
+            ));
+        }
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn native_artifact_export_refuses_corrupt_source_without_creating_destination() {
+        let (handle, host, checkpoint, directory) = checkpoint_branch_fixture(None, 0);
+        let metadata = checkpoint_artifact_metadata(&checkpoint);
+        let selected = native_export_test_artifact(&metadata);
+        let directory = directory.canonicalize().unwrap();
+        let source = directory.join(&metadata.relative_path);
+        let saved_original = directory.join("original-checkpoint-before-corruption.bin");
+        fs::rename(&source, &saved_original).unwrap();
+        fs::write(&source, b"corrupt source bytes").unwrap();
+        let root = directory.join("refused-export");
+        let digest = host.port.scientific_digest_v1().unwrap();
+        assert!(
+            handle
+                .export_lab_artifact(
+                    "corrupt-source",
+                    handle.session_id(),
+                    &selected,
+                    root.to_str().unwrap(),
+                )
+                .is_err()
+        );
+        assert!(!root.exists());
+        assert!(saved_original.is_file());
+        assert_eq!(fs::read(&source).unwrap(), b"corrupt source bytes");
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), digest);
+    }
+
+    #[test]
+    fn native_artifact_export_never_reuses_existing_request_directory() {
+        let (handle, _host, checkpoint, directory) = checkpoint_branch_fixture(None, 0);
+        let selected = native_export_test_artifact(&checkpoint_artifact_metadata(&checkpoint));
+        let root = directory.canonicalize().unwrap().join("exports");
+        let capsule = root.join("already-present");
+        fs::create_dir_all(&capsule).unwrap();
+        let sentinel = capsule.join("keep-this.txt");
+        fs::write(&sentinel, b"original user content").unwrap();
+        let error = handle
+            .export_lab_artifact(
+                "already-present",
+                handle.session_id(),
+                &selected,
+                root.to_str().unwrap(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not confirmed"));
+        assert!(error.contains("preserved"));
+        assert!(error.contains(capsule.to_str().unwrap()));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"original user content");
+        assert_eq!(fs::read_dir(&capsule).unwrap().count(), 1);
+        assert!(!capsule.join(&selected.filename).exists());
+        assert!(!capsule.join("export-manifest.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_artifact_export_refuses_source_root_and_request_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let (handle, _host, checkpoint, directory) = checkpoint_branch_fixture(None, 0);
+        let metadata = checkpoint_artifact_metadata(&checkpoint);
+        let selected = native_export_test_artifact(&metadata);
+        let directory = directory.canonicalize().unwrap();
+        let outside = directory.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let sentinel = outside.join("sentinel");
+        fs::write(&sentinel, b"untouched").unwrap();
+        let alias = directory.join("aliased-export-root");
+        symlink(&outside, &alias).unwrap();
+        let aliased_root = alias.join("new-root");
+        assert!(
+            handle
+                .export_lab_artifact(
+                    "root-alias",
+                    handle.session_id(),
+                    &selected,
+                    aliased_root.to_str().unwrap(),
+                )
+                .is_err()
+        );
+        assert!(!outside.join("new-root").exists());
+
+        let root = directory.join("exports");
+        fs::create_dir(&root).unwrap();
+        symlink(&outside, root.join("request-alias")).unwrap();
+        assert!(
+            handle
+                .export_lab_artifact(
+                    "request-alias",
+                    handle.session_id(),
+                    &selected,
+                    root.to_str().unwrap(),
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+
+        let source = directory.join(&metadata.relative_path);
+        let original = directory.join("original-before-source-symlink.bin");
+        fs::rename(&source, &original).unwrap();
+        symlink(&original, &source).unwrap();
+        let refused = directory.join("refused-source-alias");
+        assert!(
+            handle
+                .export_lab_artifact(
+                    "source-alias",
+                    handle.session_id(),
+                    &selected,
+                    refused.to_str().unwrap(),
+                )
+                .is_err()
+        );
+        assert!(!refused.exists());
+        assert!(original.is_file());
+    }
+
+    #[test]
+    fn native_artifact_export_accepts_an_exact_empty_retained_file() {
+        let directory = tempfile::Builder::new()
+            .prefix("native-empty-artifact-")
+            .tempdir()
+            .unwrap()
+            .keep()
+            .canonicalize()
+            .unwrap();
+        let (handle, host) = checkpoint_test_handle(&directory, 2, 8 * 1024 * 1024);
+        let metadata = ArtifactMetadataDto {
+            artifact_id: "ordinary-empty".to_owned(),
+            filename: "empty.jsonl".to_owned(),
+            content_type: "application/x-ndjson".to_owned(),
+            byte_size: 0,
+            checksum_blake3: compute_blake3(&[]),
+            checksum_sha256: compute_sha256(&[]),
+            created_at_utc: "2026-01-01T00:00:00Z".to_owned(),
+            relative_path: "empty.jsonl".to_owned(),
+        };
+        fs::write(directory.join(&metadata.relative_path), b"").unwrap();
+        handle.data_services.artifacts.lock().unwrap().insert(
+            metadata.artifact_id.clone(),
+            RetainedArtifact {
+                metadata: metadata.clone(),
+                directory: directory.clone(),
+            },
+        );
+        let selected = native_export_test_artifact(&metadata);
+        let digest = host.port.scientific_digest_v1().unwrap();
+        let root = directory.join("exports");
+        let receipt = handle
+            .export_lab_artifact(
+                "empty-copy",
+                handle.session_id(),
+                &selected,
+                root.to_str().unwrap(),
+            )
+            .unwrap();
+        assert!(fs::read(&receipt.output_path).unwrap().is_empty());
+        let manifest: NativeArtifactExportManifestV1 =
+            serde_json::from_slice(&fs::read(&receipt.manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest.artifact, selected);
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), digest);
+    }
+
+    #[test]
+    fn native_artifact_export_retains_partial_write_and_refuses_overwrite() {
+        let directory = tempfile::Builder::new()
+            .prefix("native-partial-export-")
+            .tempdir()
+            .unwrap()
+            .keep();
+        let path = directory.join("payload.bin");
+        let bytes = b"the exact retained source bytes";
+        let error = write_native_artifact_export_file(&path, bytes, |file, bytes| {
+            file.write_all(&bytes[..4])?;
+            Err(std::io::Error::other(
+                "injected write failure after four bytes",
+            ))
+        })
+        .map_err(|error| preserve_native_artifact_export_failure(&directory, error))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("injected write failure"));
+        assert!(error.contains("preserved"));
+        assert!(error.contains(directory.to_str().unwrap()));
+        assert_eq!(fs::read(&path).unwrap(), &bytes[..4]);
+        assert!(
+            write_native_artifact_export_file(&path, bytes, |file, bytes| {
+                file.write_all(bytes)
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), &bytes[..4]);
+    }
+
+    #[test]
+    fn native_artifact_export_readback_rejects_corruption_and_same_bytes_replacement() {
+        let directory = tempfile::Builder::new()
+            .prefix("native-export-readback-")
+            .tempdir()
+            .unwrap()
+            .keep();
+        let path = directory.join("payload.bin");
+        let bytes = b"verified retained bytes";
+        let original =
+            write_native_artifact_export_file(&path, bytes, |file, bytes| file.write_all(bytes))
+                .unwrap();
+        fs::write(&path, b"corrupt copied bytes").unwrap();
+        assert!(
+            verify_native_artifact_export_file(
+                &path,
+                &original,
+                MAX_ARTIFACT_DOWNLOAD_BYTES,
+                bytes.len() as u64,
+                &compute_blake3(bytes),
+                &compute_sha256(bytes),
+            )
+            .is_err()
+        );
+        fs::rename(&path, directory.join("preserved-corrupt-copy.bin")).unwrap();
+        fs::write(&path, bytes).unwrap();
+        assert!(
+            verify_native_artifact_export_file(
+                &path,
+                &original,
+                MAX_ARTIFACT_DOWNLOAD_BYTES,
+                bytes.len() as u64,
+                &compute_blake3(bytes),
+                &compute_sha256(bytes),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_artifact_export_accepts_only_equivalent_windows_canonical_prefixes() {
+        assert!(native_artifact_export_path_is_canonical(
+            Path::new(r"C:\exports"),
+            Path::new(r"\\?\C:\exports"),
+        ));
+        assert!(native_artifact_export_path_is_canonical(
+            Path::new(r"\\server\share\exports"),
+            Path::new(r"\\?\UNC\server\share\exports"),
+        ));
+        assert!(!native_artifact_export_path_is_canonical(
+            Path::new(r"C:\aliased"),
+            Path::new(r"\\?\C:\different"),
+        ));
+    }
+
     fn checkpoint_branch_request(checkpoint_id: &str, key: &str) -> CheckpointBranchRequest {
         CheckpointBranchRequest {
             checkpoint_id: checkpoint_id.to_owned(),
             branch_name: "saved-future".to_owned(),
             ticks: 3,
             intervention: None,
+            intervention_delay_ticks: 0,
             idempotency_key: key.to_owned(),
         }
     }
@@ -14118,6 +17360,179 @@ pub(crate) mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn checkpoint_branch_delay_preserves_zero_delay_identity_and_rejects_invalid_timing() {
+        let original = br#"{"checkpoint_id":"source","branch_name":"future","ticks":3,"idempotency_key":"legacy"}"#;
+        let request: CheckpointBranchRequest = serde_json::from_slice(original).unwrap();
+        assert_eq!(request.intervention_delay_ticks, 0);
+        assert_eq!(request.bounded_payload().unwrap().as_slice(), original);
+        let mut explicit_zero = serde_json::to_value(&request).unwrap();
+        explicit_zero["intervention_delay_ticks"] = serde_json::json!(0);
+        let explicit_zero: CheckpointBranchRequest = serde_json::from_value(explicit_zero).unwrap();
+        assert_eq!(
+            explicit_zero.bounded_payload().unwrap().as_slice(),
+            original
+        );
+
+        let mut delayed = request.clone();
+        delayed.intervention =
+            Some(crate::branch_study::StudyIntervention::ClosedWorld { closed: true });
+        for delay in 0..delayed.ticks {
+            delayed.intervention_delay_ticks = delay;
+            delayed.validate_shape().unwrap();
+            let branches = checkpoint_branch_specs(&delayed, 17).unwrap();
+            assert_eq!(branches[0].scheduled_tick, None);
+            assert_eq!(branches[1].scheduled_tick, Some(17 + delay));
+        }
+        for delay in [delayed.ticks, delayed.ticks + 1, u64::MAX] {
+            delayed.intervention_delay_ticks = delay;
+            assert!(matches!(
+                delayed.validate_shape(),
+                Err(ControlError::BadRequest(_))
+            ));
+        }
+        delayed.intervention_delay_ticks = 1;
+        assert!(matches!(
+            checkpoint_branch_specs(&delayed, u64::MAX),
+            Err(ControlError::BadRequest(_))
+        ));
+        delayed.intervention = None;
+        assert!(matches!(
+            delayed.validate_shape(),
+            Err(ControlError::BadRequest(_))
+        ));
+        for invalid in [
+            serde_json::json!(-1),
+            serde_json::json!(0.5),
+            serde_json::json!("1"),
+            serde_json::Value::Null,
+        ] {
+            let mut malformed = serde_json::to_value(&request).unwrap();
+            malformed["intervention_delay_ticks"] = invalid;
+            assert!(serde_json::from_value::<CheckpointBranchRequest>(malformed).is_err());
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real saved-source study proves delayed effects, exact retry, offline reproduction and cold recovery"
+    )]
+    fn managed_delayed_treatment_preserves_pre_command_science_and_recovered_timing() {
+        let (handle, host, checkpoint, directory) =
+            checkpoint_branch_fixture(Some(crate::BrainPreset::Mlp), 2);
+        let before = host.port.scientific_digest_v1().unwrap();
+        let mut request = checkpoint_branch_request(&checkpoint.checkpoint_id, "delayed-treatment");
+        request.intervention = Some(crate::branch_study::StudyIntervention::Drought {
+            region: None,
+            duration_ticks: 2,
+            growth_scale: 0.0,
+        });
+        request.intervention_delay_ticks = request.ticks - 1;
+        let due = checkpoint.tick + request.intervention_delay_ticks;
+        let admitted = handle.create_checkpoint_branch(request.clone()).unwrap();
+        assert_eq!(
+            handle
+                .checkpoint_branch_intervention_tick(&admitted.branch_id)
+                .unwrap(),
+            Some(due)
+        );
+        let completed = wait_for_checkpoint_branch(&handle, &admitted.branch_id);
+        assert_eq!(completed.status, "completed", "{completed:?}");
+        assert_eq!(
+            handle.create_checkpoint_branch(request.clone()).unwrap(),
+            completed
+        );
+        let (_, bytes) = handle
+            .read_artifact_bytes(completed.artifact_id.as_deref().unwrap())
+            .unwrap();
+        let report: crate::branch_study::BranchStudyReport =
+            serde_json::from_slice(&bytes).unwrap();
+        let treatment = report
+            .branch_reports
+            .iter()
+            .find(|branch| branch.branch_id == "treatment")
+            .unwrap();
+        assert_eq!(treatment.command_applied_tick, Some(due));
+        assert_eq!(treatment.first_divergence.as_ref().unwrap().tick, due + 1);
+        assert_eq!(treatment.terminal_sample.tick, completed.target_tick);
+        let rows = |id: &str| {
+            let branch = report
+                .branch_reports
+                .iter()
+                .find(|branch| branch.branch_id == id)
+                .unwrap();
+            assert!(branch.bundle_verified);
+            fs::read_to_string(
+                Path::new(branch.bundle_path.as_deref().unwrap()).join("exports/summary.csv"),
+            )
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        };
+        let control_rows = rows("control");
+        let treatment_rows = rows("treatment");
+        let before_command = usize::try_from(request.intervention_delay_ticks).unwrap() + 1;
+        assert_eq!(
+            control_rows.len(),
+            usize::try_from(request.ticks).unwrap() + 1
+        );
+        assert_eq!(
+            control_rows[..before_command],
+            treatment_rows[..before_command]
+        );
+        assert_ne!(control_rows.last(), treatment_rows.last());
+
+        let plan: crate::branch_study::BranchStudyPlan = serde_json::from_slice(
+            &fs::read(
+                directory
+                    .join("branches")
+                    .join(&completed.branch_id)
+                    .join("study/study_plan.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan.branches[1].scheduled_tick, Some(due));
+        let reproduced = crate::branch_study::BranchStudyOrchestrator::new(
+            plan,
+            directory.join("delayed-offline-reproduction"),
+        )
+        .execute_study(None)
+        .unwrap();
+        assert_eq!(reproduced.source, report.source);
+        for (original, replayed) in report.branch_reports.iter().zip(&reproduced.branch_reports) {
+            assert_eq!(original.terminal_sample, replayed.terminal_sample);
+            assert_eq!(original.command_applied_tick, replayed.command_applied_tick);
+            assert_eq!(original.first_divergence, replayed.first_divergence);
+        }
+        let mut changed = request.clone();
+        changed.intervention_delay_ticks -= 1;
+        assert!(matches!(
+            handle.create_checkpoint_branch(changed.clone()),
+            Err(ControlError::Conflict(_))
+        ));
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
+        handle.data_services.shutdown_experiments().unwrap();
+        drop(handle);
+
+        let cold = host.handle().with_artifacts_dir(directory).unwrap();
+        assert_eq!(cold.create_checkpoint_branch(request).unwrap(), completed);
+        assert_eq!(
+            cold.checkpoint_branch_intervention_tick(&completed.branch_id)
+                .unwrap(),
+            Some(due)
+        );
+        assert!(matches!(
+            cold.create_checkpoint_branch(changed),
+            Err(ControlError::Conflict(_))
+        ));
+        assert_eq!(cold.list_checkpoint_branches(None, None).unwrap().total, 1);
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
     }
 
     #[test]
@@ -14718,6 +18133,164 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn managed_checkpoint_branch_rejects_self_consistent_bundle_relabelling_and_omissions() {
+        let (handle, host, checkpoint, directory) =
+            checkpoint_branch_fixture(Some(crate::BrainPreset::Mlp), 0);
+        let before = host.port.scientific_digest_v1().unwrap();
+        let admitted = handle
+            .create_checkpoint_branch(checkpoint_branch_request(
+                &checkpoint.checkpoint_id,
+                "bundle-semantic-identity",
+            ))
+            .unwrap();
+        let completed = wait_for_checkpoint_branch(&handle, &admitted.branch_id);
+        assert_eq!(completed.status, "completed", "{completed:?}");
+        let artifact_id = completed.artifact_id.as_ref().unwrap().clone();
+        let definition = handle.data_services.checkpoint_branches.lock().unwrap()
+            [&admitted.branch_id]
+            .definition
+            .clone();
+        handle.data_services.shutdown_experiments().unwrap();
+        let branch = directory.join("branches").join(&admitted.branch_id);
+        let output = branch.join("study");
+        let bundle = output.join("bundle_control");
+        let manifest_path = bundle.join("bundle_manifest.json");
+        let receipt_path = branch.join("receipt.json");
+        let manifest_bytes = fs::read(&manifest_path).unwrap();
+        let receipt_bytes = fs::read(&receipt_path).unwrap();
+        let report_bytes = fs::read(output.join("study_report.json")).unwrap();
+        let report = serde_json::from_slice(&report_bytes).unwrap();
+        let original: scriptbots_storage::RunBundleV1 =
+            serde_json::from_slice(&manifest_bytes).unwrap();
+        assert!(
+            stage_checkpoint_branch_artifacts(&directory, &output, &report, &definition).is_ok()
+        );
+        drop(handle);
+
+        for case in [
+            "run",
+            "study",
+            "arm",
+            "scenario",
+            "target",
+            "source_revision",
+            "root_seed",
+            "missing_trajectory",
+            "missing_evidence",
+            "wrong_artifact_role",
+        ] {
+            let mut changed = original.clone();
+            match case {
+                "run" => {
+                    let run_id =
+                        scriptbots_runtime::RunId::new(if changed.manifest.run_id.get() == 1 {
+                            2
+                        } else {
+                            1
+                        });
+                    changed.manifest.run_id = run_id;
+                    changed.digests.run_id = run_id.to_string();
+                    let mut manifest: Value =
+                        serde_json::from_str(&changed.manifest.manifest_json).unwrap();
+                    manifest["run_id"] = serde_json::json!(run_id);
+                    changed.manifest.manifest_json = serde_json::to_string(&manifest).unwrap();
+                }
+                "study" => changed.manifest.experiment_id = Some("another-study".to_owned()),
+                "arm" => changed.manifest.variant_id = Some("another-arm".to_owned()),
+                "scenario" => changed.manifest.scenario_id = "another-scenario".to_owned(),
+                "target" => changed.digests.max_tick += 1,
+                "source_revision" => {
+                    changed.manifest.source_revision = Some("another-source".to_owned());
+                    changed.digests.source_revision = changed.manifest.source_revision.clone();
+                }
+                "root_seed" => {
+                    changed.manifest.root_seed = changed.manifest.root_seed.wrapping_add(1)
+                }
+                "missing_trajectory" => changed
+                    .artifacts
+                    .retain(|artifact| artifact.relative_path != "exports/summary.csv"),
+                "missing_evidence" => changed
+                    .artifacts
+                    .retain(|artifact| artifact.relative_path != "evidence/branch_evidence.json"),
+                "wrong_artifact_role" => changed.artifacts[0].artifact_type = "evidence".to_owned(),
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec_pretty(&changed).unwrap();
+            fs::write(&manifest_path, &bytes).unwrap();
+            // Each mutation remains a valid, internally consistent artifact-only
+            // bundle. The missing proof is its join to this admitted scientific arm.
+            scriptbots_storage::bundle::verify_run_bundle_bounded(
+                &bundle,
+                crate::branch_study::STUDY_BUNDLE_VERIFICATION_LIMITS,
+            )
+            .unwrap_or_else(|error| panic!("{case} failed generic integrity: {error}"));
+            assert!(
+                matches!(
+                    stage_checkpoint_branch_artifacts(&directory, &output, &report, &definition),
+                    Err(ControlError::InvalidPatch(reason))
+                        if reason.contains("bundle identity or artifact roster")
+                ),
+                "{case} escaped publication identity validation"
+            );
+
+            // Re-seal the exact changed manifest and roster to get beyond outer
+            // receipt checksums on cold recovery. No artifact bytes are changed.
+            let mut receipt: CheckpointBranchReceiptRecord =
+                serde_json::from_slice(&receipt_bytes).unwrap();
+            let prefix = format!("branches/{}/study/bundle_control/", admitted.branch_id);
+            receipt.receipt.artifacts.retain(|artifact| {
+                artifact
+                    .relative_path
+                    .strip_prefix(&prefix)
+                    .is_none_or(|relative| {
+                        relative == "bundle_manifest.json"
+                            || changed
+                                .artifacts
+                                .iter()
+                                .any(|entry| entry.relative_path == relative)
+                    })
+            });
+            let metadata = receipt
+                .receipt
+                .artifacts
+                .iter_mut()
+                .find(|artifact| artifact.relative_path == format!("{prefix}bundle_manifest.json"))
+                .unwrap();
+            metadata.byte_size = bytes.len() as u64;
+            metadata.checksum_blake3 = compute_blake3(&bytes);
+            metadata.checksum_sha256 = compute_sha256(&bytes);
+            receipt.receipt.validate(&definition).unwrap();
+            receipt.checksum = compute_blake3(&serde_json::to_vec(&receipt.receipt).unwrap());
+            fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+            let cold = host.handle().with_artifacts_dir(directory.clone()).unwrap();
+            assert_eq!(
+                cold.get_checkpoint_branch(&admitted.branch_id)
+                    .unwrap()
+                    .status,
+                "completed",
+                "{case}: history remains a terminal observation"
+            );
+            assert!(cold.read_artifact_bytes(&artifact_id).is_err(), "{case}");
+            assert!(
+                cold.data_services.artifacts.lock().unwrap().is_empty(),
+                "{case}"
+            );
+            assert_eq!(fs::read(&manifest_path).unwrap(), bytes, "{case}");
+        }
+        fs::write(&manifest_path, manifest_bytes).unwrap();
+        fs::write(&receipt_path, receipt_bytes).unwrap();
+        let cold = host.handle().with_artifacts_dir(directory.clone()).unwrap();
+        assert_eq!(
+            cold.read_artifact_bytes(&artifact_id).unwrap().1,
+            report_bytes
+        );
+        assert!(
+            stage_checkpoint_branch_artifacts(&directory, &output, &report, &definition).is_ok()
+        );
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
+    }
+
+    #[test]
     fn managed_checkpoint_branch_catalog_refuses_ambiguous_roots_and_global_capacity_overflow() {
         let (handle, host, checkpoint, directory) =
             checkpoint_branch_fixture(Some(crate::BrainPreset::Mlp), 0);
@@ -14890,6 +18463,727 @@ pub(crate) mod tests {
             assert_eq!(capacity.lock().unwrap().reserved_grid_cells, 0);
             assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
         }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one actual auxiliary-science owner proves full capture, exact replay, immutable retries and different-owner cold recovery"
+    )]
+    fn full_checkpoint_catalog_preserves_auxiliary_science_and_cold_recovery() {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let mut world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(42),
+            world_width: 120,
+            world_height: 120,
+            food_cell_size: 20,
+            persistence_interval: 0,
+            closed: true,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            reproduction_energy_threshold: f32::MAX,
+            spike_damage: 0.0,
+            archive_enabled: true,
+            archive_interval: 1,
+            archive_min_lifetime_ticks: 1,
+            selection_mode: scriptbots_core::EvolutionSelectionMode::Novelty,
+            communication_scramble: true,
+            communication_scramble_seed: Some(0x6361_7461),
+            communication_mi_interval: 1,
+            communication_mi_window: 4,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        let width = world.terrain().width();
+        let height = world.terrain().height();
+        let map = scriptbots_core::MapArtifact::new(
+            world.terrain().clone(),
+            Some(
+                scriptbots_core::ScalarField::new(
+                    width,
+                    height,
+                    vec![0.25; world.terrain().tiles().len()],
+                )
+                .unwrap(),
+            ),
+            Some(
+                scriptbots_core::ScalarField::new(
+                    width,
+                    height,
+                    vec![0.75; world.terrain().tiles().len()],
+                )
+                .unwrap(),
+            ),
+            None,
+            None,
+            scriptbots_core::MapArtifactMetadata {
+                generator: scriptbots_core::MapGeneratorKind::RuleBased,
+                tileset_id: "full-catalog-auxiliary-science".to_owned(),
+                tileset_hash: 1,
+                seed: 42,
+                width,
+                height,
+                attempt_count: 1,
+                succeeded_on: 1,
+                generated_at_epoch_ms: 0,
+            },
+        )
+        .unwrap();
+        world.apply_map_artifact(&map).unwrap();
+        let brains = crate::install_brains(&mut world, crate::BrainPreset::Mlp).unwrap();
+        for _ in 0..2 {
+            let agent = world
+                .try_spawn_agent(scriptbots_core::AgentData {
+                    position: scriptbots_core::Position::new(40.0, 40.0),
+                    ..scriptbots_core::AgentData::default()
+                })
+                .unwrap();
+            assert!(
+                world
+                    .bind_agent_brain(agent, brains.population()[0])
+                    .unwrap()
+            );
+        }
+        let host = TestHost::spawn_with_schedule(
+            world,
+            Some(vec![
+                scriptbots_runtime::ScheduledConfigPatch::new(
+                    1,
+                    Tick(4),
+                    serde_json::json!({"food_growth_rate": 0.017}),
+                )
+                .unwrap(),
+            ]),
+        );
+        let handle = host.handle().with_artifacts_dir(directory.clone()).unwrap();
+        for _ in 0..2 {
+            host.wait_applied(&handle.step().unwrap());
+        }
+        let saved_snapshot = host.port.snapshot_hub().latest();
+        let saved_digest = host.port.scientific_digest_v1().unwrap();
+        let request = CheckpointCreateRequest {
+            description: Some("full auxiliary-science cut".to_owned()),
+            idempotency_key: Some("full-catalog-cut".to_owned()),
+        };
+        let saved = handle.create_checkpoint(request.clone()).unwrap();
+        assert_eq!(saved.schema, scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA);
+        assert_eq!(saved.tick, 2);
+        assert_eq!(saved.agent_count, 2);
+        assert_eq!(saved.world_digest_v1, saved_digest.overall);
+        let (artifact, bytes) = handle.read_artifact_bytes(&saved.checkpoint_id).unwrap();
+        let owner = scriptbots_runtime::HostCheckpointV1::decode(&bytes).unwrap();
+        assert_eq!(owner.session_id(), handle.session_id());
+        assert_eq!(owner.remaining_schedule().unwrap().len(), 1);
+        assert!(owner.validate_standalone_projection().is_err());
+        let source = CatalogCheckpoint::decode(&saved.schema, &bytes).unwrap();
+        let mut detached = ControlHandle::restore_catalog_world(&source).unwrap();
+        assert_eq!(detached.world_digest_v1().unwrap(), saved_digest);
+        assert!(detached.temperature().is_some());
+
+        host.wait_applied(&handle.step().unwrap());
+        let target_snapshot = host.port.snapshot_hub().latest();
+        let target_digest = host.port.scientific_digest_v1().unwrap();
+        detached.step().unwrap();
+        assert_eq!(detached.world_digest_v1().unwrap(), target_digest);
+        for _ in 0..2 {
+            host.wait_applied(&handle.step().unwrap());
+        }
+        let live = host.port.scientific_digest_cut().unwrap();
+        let publication = host.port.snapshot_hub().latest();
+        assert_eq!(live.digest.tick.0, 5);
+        assert_eq!(publication.scheduled_patches.len(), 1);
+        let retained = handle
+            .data_services
+            .checkpoint_retention
+            .lock()
+            .unwrap()
+            .requests
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let audit =
+            ControlHandle::event_review_config_audit(&retained, &live, &publication).unwrap();
+        let target = ControlHandle::replay_event_canvas_world_restored(
+            ControlHandle::restore_catalog_world(&source).unwrap(),
+            source.science(),
+            &live.digest,
+            &audit,
+            &[],
+            3,
+            retained.source_persistence_interval,
+            retained.source_config_revision,
+            None,
+        )
+        .unwrap();
+        assert_eq!(target.world_digest_v1().unwrap(), target_digest);
+
+        // Slot handles and the prior-tick death counter are not scientific identity.
+        // Compare every remaining projected field against the real owner observations.
+        let logical = |mut value: Value| {
+            for agent in value["agents"].as_array_mut().unwrap() {
+                agent.as_object_mut().unwrap().remove("id").unwrap();
+            }
+            value["summary"]
+                .as_object_mut()
+                .unwrap()
+                .remove("deaths")
+                .unwrap();
+            value
+        };
+        let saved_view = handle.checkpoint_canvas(&saved.checkpoint_id).unwrap();
+        assert_eq!(
+            logical(serde_json::to_value(&saved_view.world).unwrap()),
+            logical(serde_json::to_value(&saved_snapshot.world).unwrap())
+        );
+        let selected = lab_checkpoint_descriptor(&saved);
+        let native = handle
+            .replay_canvas_from_checkpoint(handle.session_id(), &selected, 3)
+            .unwrap();
+        let (_, remote) = handle
+            .replay_canvas_from_checkpoint_bounded(handle.session_id(), &saved.checkpoint_id, 3)
+            .unwrap();
+        let event = handle.event_canvas(3).unwrap();
+        for review in [&native, &remote, &event] {
+            assert_eq!(
+                logical(serde_json::to_value(&review.snapshot.world).unwrap()),
+                logical(serde_json::to_value(&target_snapshot.world).unwrap())
+            );
+            assert_eq!(
+                review.verification,
+                scriptbots_runtime::lab_workflows::LabReplayVerification::CapturedInterval {
+                    verified_through_tick: 5,
+                    captured_current_digest: live.digest.overall.clone(),
+                }
+            );
+        }
+        assert_eq!(handle.create_checkpoint(request.clone()).unwrap(), saved);
+        let mut changed = request.clone();
+        changed.description = Some("different request".to_owned());
+        assert!(matches!(
+            handle.create_checkpoint(changed),
+            Err(ControlError::Conflict(_))
+        ));
+        let mut false_schema = saved.clone();
+        false_schema.schema = scriptbots_core::WORLD_CHECKPOINT_V1_SCHEMA.to_owned();
+        assert!(ControlHandle::decode_canvas_checkpoint(&false_schema, &artifact, &bytes).is_err());
+        let branch_request =
+            checkpoint_branch_request(&saved.checkpoint_id, "full-source-independent-branch");
+        let admitted = handle
+            .create_checkpoint_branch(branch_request.clone())
+            .unwrap();
+        let completed = wait_for_checkpoint_branch(&handle, &admitted.branch_id);
+        assert_eq!(completed.status, "completed", "{completed:?}");
+        assert_eq!(completed.source_tick, saved.tick);
+        assert_eq!(completed.target_tick, saved.tick + branch_request.ticks);
+        let (_, report_bytes) = handle
+            .read_artifact_bytes(completed.artifact_id.as_deref().unwrap())
+            .unwrap();
+        let report: crate::branch_study::BranchStudyReport =
+            serde_json::from_slice(&report_bytes).unwrap();
+        assert_eq!(report.pre_intervention_digest, saved.world_digest_v1);
+        assert!(report.pre_intervention_digest_verified_for_all_branches);
+        assert_eq!(report.branch_reports.len(), 1);
+        let mut future = ControlHandle::restore_catalog_world(&source).unwrap();
+        for _ in 0..branch_request.ticks {
+            future.step().unwrap();
+        }
+        assert_eq!(
+            report.branch_reports[0].final_digest,
+            future.world_digest_v1().unwrap().overall
+        );
+        assert_ne!(
+            report.branch_reports[0].final_digest, live.digest.overall,
+            "the original owner's pending schedule must not become a fork treatment"
+        );
+        let study_output = directory
+            .join("branches")
+            .join(&admitted.branch_id)
+            .join("study");
+        let retained_source = study_output.join("source_checkpoint.bin");
+        assert_eq!(fs::read(&retained_source).unwrap(), bytes);
+        assert_eq!(
+            report.source,
+            crate::branch_study::BranchStudySource::SavedCheckpoint {
+                artifact_path: "source_checkpoint.bin".to_owned(),
+                byte_size: bytes.len() as u64,
+                checksum_blake3: compute_blake3(&bytes),
+            }
+        );
+        let retained_plan: crate::branch_study::BranchStudyPlan =
+            serde_json::from_slice(&fs::read(study_output.join("study_plan.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            retained_plan.source_checkpoint.as_ref(),
+            Some(&retained_source)
+        );
+        let offline_output = directory.join("full-source-offline-reproduced");
+        let runner = crate::branch_study::BranchStudyOrchestrator::new(
+            retained_plan,
+            offline_output.clone(),
+        );
+        let reproduced = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || runner.execute_study(None))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reproduced.source, report.source);
+        assert_eq!(
+            reproduced.branch_reports[0].terminal_sample,
+            report.branch_reports[0].terminal_sample
+        );
+        assert_eq!(
+            fs::read(offline_output.join("source_checkpoint.bin")).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            handle
+                .create_checkpoint_branch(branch_request.clone())
+                .unwrap(),
+            completed
+        );
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), live.digest);
+        assert!(Arc::ptr_eq(
+            &host.port.snapshot_hub().latest(),
+            &publication
+        ));
+        assert_eq!(
+            handle.read_artifact_bytes(&saved.checkpoint_id).unwrap().1,
+            bytes
+        );
+        drop(handle);
+        drop(host);
+
+        let cold_owner = TestHost::spawn_with_identity(
+            WorldState::new(ScriptBotsConfig {
+                rng_seed: Some(59),
+                world_width: 120,
+                world_height: 120,
+                food_cell_size: 20,
+                persistence_interval: 0,
+                closed: true,
+                population_minimum: 0,
+                population_spawn_interval: 0,
+                ..ScriptBotsConfig::default()
+            })
+            .unwrap(),
+            None,
+            scriptbots_runtime::HostSessionId::new(0xc018),
+        );
+        let cold = cold_owner.handle().with_artifacts_dir(directory).unwrap();
+        let cold_digest = cold_owner.port.scientific_digest_v1().unwrap();
+        let cold_publication = cold_owner.port.snapshot_hub().latest();
+        assert_eq!(cold.create_checkpoint(request).unwrap(), saved);
+        assert_eq!(
+            cold.read_artifact_bytes(&saved.checkpoint_id).unwrap().1,
+            bytes
+        );
+        assert_eq!(
+            cold.get_checkpoint_branch(&admitted.branch_id).unwrap(),
+            completed
+        );
+        assert_eq!(
+            cold.create_checkpoint_branch(branch_request).unwrap(),
+            completed
+        );
+        assert_eq!(
+            cold.read_artifact_bytes(completed.artifact_id.as_deref().unwrap())
+                .unwrap()
+                .1,
+            report_bytes
+        );
+        assert_eq!(
+            cold.data_services
+                .execution_capacity
+                .lock()
+                .unwrap()
+                .reserved_run_slots,
+            0,
+            "cold receipt recovery must never launch scientific work"
+        );
+        assert!(
+            cold.data_services
+                .checkpoint_branches
+                .lock()
+                .unwrap()
+                .get(&admitted.branch_id)
+                .unwrap()
+                .worker
+                .is_none()
+        );
+        let (reopened, view) = cold
+            .checkpoint_canvas_bounded(&saved.checkpoint_id)
+            .unwrap();
+        assert_eq!(reopened, saved);
+        assert_eq!(
+            logical(serde_json::to_value(&view.world).unwrap()),
+            logical(serde_json::to_value(&saved_snapshot.world).unwrap())
+        );
+        assert!(matches!(
+            cold.replay_canvas_from_checkpoint_bounded(cold.session_id(), &saved.checkpoint_id, 3),
+            Err(ControlError::BadRequest(reason))
+                if reason.contains("no acknowledged current-owner replay history")
+        ));
+        assert!(
+            cold.data_services
+                .checkpoint_retention
+                .lock()
+                .unwrap()
+                .requests
+                .is_empty()
+        );
+        assert_eq!(cold_owner.port.scientific_digest_v1().unwrap(), cold_digest);
+        assert!(Arc::ptr_eq(
+            &cold_owner.port.snapshot_hub().latest(),
+            &cold_publication
+        ));
+        let branch_source_artifact = cold
+            .list_artifacts(Some(100), None)
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|artifact| artifact.filename == "source_checkpoint.bin")
+            .unwrap();
+        assert_eq!(
+            cold.read_artifact_bytes(&branch_source_artifact.artifact_id)
+                .unwrap()
+                .1,
+            bytes
+        );
+        let mut corrupted_source = bytes.clone();
+        *corrupted_source.last_mut().unwrap() ^= 1;
+        fs::write(&retained_source, &corrupted_source).unwrap();
+        assert!(
+            cold.read_artifact_bytes(&branch_source_artifact.artifact_id)
+                .is_err()
+        );
+        assert_eq!(
+            cold.read_artifact_bytes(&saved.checkpoint_id).unwrap().1,
+            bytes
+        );
+        assert_eq!(cold_owner.port.scientific_digest_v1().unwrap(), cold_digest);
+    }
+
+    #[test]
+    fn checkpoint_catalog_keeps_fitness_archive_and_disabled_feature_history() {
+        let directory = tempfile::tempdir().unwrap().keep();
+        let mut world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(42),
+            world_width: 120,
+            world_height: 120,
+            food_cell_size: 20,
+            persistence_interval: 0,
+            closed: true,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            reproduction_energy_threshold: f32::MAX,
+            archive_enabled: true,
+            archive_interval: 1,
+            archive_min_lifetime_ticks: 1,
+            selection_mode: scriptbots_core::EvolutionSelectionMode::Fitness,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        let brains = crate::install_brains(&mut world, crate::BrainPreset::Mlp).unwrap();
+        let agent = world
+            .try_spawn_agent(scriptbots_core::AgentData::default())
+            .unwrap();
+        assert!(
+            world
+                .bind_agent_brain(agent, brains.population()[0])
+                .unwrap()
+        );
+        world.step().unwrap();
+        world.step().unwrap();
+        assert!(world.archive().unwrap().coverage_count() > 0);
+        let statistics = world.agent_stats().clone();
+        assert_eq!(statistics.len(), 1);
+        assert_eq!(statistics.values().next().unwrap().ticks_observed, 2);
+        let host = TestHost::spawn(world);
+        let handle = host.handle().with_artifacts_dir(directory).unwrap();
+        for enabled in [true, false] {
+            if !enabled {
+                host.wait_applied(
+                    &handle
+                        .apply_patch(serde_json::json!({"archive_enabled": false}))
+                        .unwrap(),
+                );
+            }
+            let saved = handle
+                .create_checkpoint(CheckpointCreateRequest {
+                    description: Some(format!("archive enabled: {enabled}")),
+                    idempotency_key: Some(format!("archive-history-{enabled}")),
+                })
+                .unwrap();
+            assert_eq!(saved.schema, scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA);
+            let (_, bytes) = handle.read_artifact_bytes(&saved.checkpoint_id).unwrap();
+            let owner = scriptbots_runtime::HostCheckpointV1::decode(&bytes).unwrap();
+            assert_eq!(owner.config().archive_enabled, enabled);
+            assert!(matches!(
+                owner.validate_standalone_projection(),
+                Err(
+                    scriptbots_core::WorldCheckpointError::RequiresHostContinuity {
+                        feature: "quality-diversity history"
+                    }
+                )
+            ));
+            if !enabled {
+                owner
+                    .world_checkpoint()
+                    .validate_standalone_restore()
+                    .unwrap();
+            }
+            let source = CatalogCheckpoint::decode(&saved.schema, &bytes).unwrap();
+            let restored = ControlHandle::restore_catalog_world(&source).unwrap();
+            assert_eq!(restored.agent_stats(), &statistics);
+            assert_eq!(restored.archive().is_some(), enabled);
+            if enabled {
+                assert!(restored.archive().unwrap().coverage_count() > 0);
+            }
+            let current = host.port.scientific_digest_v1().unwrap();
+            assert_eq!(restored.world_digest_v1().unwrap(), current);
+            assert_eq!(
+                handle
+                    .checkpoint_canvas_bounded(&saved.checkpoint_id)
+                    .unwrap()
+                    .1
+                    .world
+                    .tick,
+                saved.tick
+            );
+            assert_eq!(host.port.scientific_digest_v1().unwrap(), current);
+        }
+    }
+
+    #[test]
+    fn full_checkpoint_capture_refusal_publishes_no_catalog_or_request() {
+        struct ExternalSenseProvider;
+
+        impl scriptbots_core::SenseProvider for ExternalSenseProvider {
+            fn compute_accumulators(
+                &mut self,
+                _world: &WorldState,
+                handles: &[scriptbots_core::AgentId],
+            ) -> Result<
+                Vec<scriptbots_core::sense_fixed::SenseAccum>,
+                scriptbots_core::SenseProviderError,
+            > {
+                Ok(handles.iter().map(|_| Default::default()).collect())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap().keep();
+        let mut world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(42),
+            world_width: 40,
+            world_height: 40,
+            food_cell_size: 10,
+            persistence_interval: 0,
+            closed: true,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            archive_enabled: true,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        world.set_sense_provider(Box::new(ExternalSenseProvider));
+        let host = TestHost::spawn(world);
+        let handle = host.handle().with_artifacts_dir(directory.clone()).unwrap();
+        let publication = host.port.snapshot_hub().latest();
+        let request = CheckpointCreateRequest {
+            description: None,
+            idempotency_key: Some("full-capture-refusal".into()),
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                handle.create_checkpoint(request.clone()),
+                Err(ControlError::Host(error)) if error.to_string().contains("host.sense_provider")
+            ));
+            let usage = handle.checkpoint_retention_usage().unwrap();
+            assert_eq!(usage.file_count, 0);
+            assert_eq!(usage.file_bytes, 0);
+            assert_eq!(usage.request_entries, 0);
+            assert_eq!(usage.pending_entries, 0);
+            assert_eq!(handle.list_checkpoints(None, None).unwrap().total, 0);
+            assert!(fs::read_dir(&directory).unwrap().next().is_none());
+            assert!(Arc::ptr_eq(
+                &host.port.snapshot_hub().latest(),
+                &publication
+            ));
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one file-backed owner proves full catalog dispatch, durable storage identity, and exact retry after the owner advances"
+    )]
+    fn full_checkpoint_catalog_uses_the_matching_file_backed_owner() -> anyhow::Result<()> {
+        use crate::host_thread::{HostBootstrap, HostThread};
+        use scriptbots_runtime::{
+            ApplicationState, CommandEnvelope, CommandId, HostCommand, HostCoreOptions, HostPort,
+            HostSessionId, JournalState, PlaybackSnapshot, ScheduledConfigPatch,
+            channel::ChannelHostOptions,
+        };
+        use scriptbots_storage::{StoragePipeline, StorageReader};
+        use std::time::Duration;
+
+        fn submit_durable(
+            port: &mut impl HostPort,
+            id: u128,
+            command: HostCommand,
+        ) -> anyhow::Result<()> {
+            let id = CommandId::new(id);
+            port.submit(CommandEnvelope::new(id, command))?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let status = port.command_status(id)?.expect("submitted fixture command");
+                if status.journal() == &JournalState::Durable {
+                    anyhow::ensure!(
+                        matches!(status.application(), ApplicationState::Applied(_)),
+                        "fixture command did not apply: {status:?}"
+                    );
+                    return Ok(());
+                }
+                anyhow::ensure!(
+                    std::time::Instant::now() < deadline,
+                    "fixture command did not settle: {status:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let root = tempfile::tempdir()?.keep();
+        let database = root.join("full-catalog.sqlite");
+        let path = database.to_str().expect("fixture path");
+        let mut pipeline = StoragePipeline::create_unattributed_file(path)?;
+        let run_id = pipeline.run_id();
+        let config = ScriptBotsConfig {
+            world_width: 120,
+            world_height: 120,
+            food_cell_size: 20,
+            rng_seed: Some(42_104),
+            closed: true,
+            persistence_interval: 3,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            reproduction_energy_threshold: f32::MAX,
+            spike_damage: 0.0,
+            archive_enabled: true,
+            archive_interval: 1,
+            archive_min_lifetime_ticks: 1,
+            selection_mode: scriptbots_core::EvolutionSelectionMode::Novelty,
+            ..ScriptBotsConfig::default()
+        };
+        let (mut world, persistence) =
+            WorldState::with_persistence(config, Box::new(pipeline.sink()))?;
+        let brains = crate::install_brains(&mut world, crate::BrainPreset::Mlp)?;
+        let agent = world.try_spawn_agent(scriptbots_core::AgentData {
+            position: scriptbots_core::Position::new(40.0, 40.0),
+            ..scriptbots_core::AgentData::default()
+        })?;
+        assert!(world.bind_agent_brain(agent, brains.population()[0])?);
+        let session = HostSessionId::new(0xc018_f11e);
+        let journal = pipeline.journal_port(session, Default::default())?;
+        let host = HostThread::spawn_with_bootstrap(
+            session,
+            world,
+            persistence,
+            Box::new(journal),
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                ..HostCoreOptions::default()
+            },
+            ChannelHostOptions::default(),
+            HostBootstrap {
+                schedule: vec![
+                    ScheduledConfigPatch::new(
+                        1,
+                        Tick(3),
+                        serde_json::json!({"food_growth_rate": 0.017}),
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                ],
+                ..HostBootstrap::default()
+            },
+        )?;
+        let mut port = host.port();
+        let handle = ControlHandle::new(port.clone())
+            .with_artifacts_dir(root.join("artifacts"))?
+            .with_checkpoint_writer(Some(pipeline.checkpoint_writer()));
+        submit_durable(&mut port, 1, HostCommand::Step)?;
+        let request = CheckpointCreateRequest {
+            idempotency_key: Some("full-file-owner".to_owned()),
+            description: Some("same durable owner and storage cut".to_owned()),
+        };
+        // Save uses the existing owner capture boundary to settle this cadence tail.
+        let saved = handle.create_checkpoint(request.clone())?;
+        let observed = port.scientific_digest_v1()?;
+        assert_eq!(saved.schema, scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA);
+        assert_eq!(saved.tick, 1);
+        assert_eq!(saved.agent_count, 1);
+        assert_eq!(saved.world_digest_v1, observed.overall);
+        let bytes = handle.read_artifact_bytes(&saved.checkpoint_id)?.1;
+        let captured = scriptbots_runtime::HostCheckpointV1::decode(&bytes)?;
+        assert_eq!(captured.session_id(), session);
+        assert_eq!(captured.config().persistence_interval, 3);
+        assert_eq!(captured.world_checkpoint().source_digest(), &observed);
+        assert!(captured.validate_standalone_projection().is_err());
+        assert_eq!(captured.remaining_schedule().unwrap().len(), 1);
+        assert_eq!(captured.persistence_last_admitted_tick(), Some(Tick(1)));
+        assert!(captured.journal_cut().last_journal_sequence > 0);
+
+        submit_durable(&mut port, 2, HostCommand::Step)?;
+        submit_durable(&mut port, 3, HostCommand::FlushPersistence)?;
+        let live = port.scientific_digest_v1()?;
+        assert_eq!(live.tick.0, 2);
+        assert_eq!(handle.create_checkpoint(request)?, saved);
+        assert_eq!(handle.read_artifact_bytes(&saved.checkpoint_id)?.1, bytes);
+        assert_eq!(port.scientific_digest_v1()?, live);
+        let usage = handle.checkpoint_retention_usage()?;
+        assert_eq!(usage.file_count, 1);
+        assert_eq!(usage.sql_count, Some(1));
+        assert_eq!(usage.pending_entries, 0);
+        drop(handle);
+        port.submit(CommandEnvelope::new(
+            CommandId::new(4),
+            HostCommand::Shutdown,
+        ))?;
+        drop(port);
+        let receipt = host.join()?;
+        assert_eq!(receipt.final_digest?, live);
+        pipeline.shutdown()?;
+
+        let reader = StorageReader::open_finished(path)?;
+        assert_eq!(reader.host_journal_sessions()?, vec![session]);
+        assert_eq!(reader.summary_ticks()?, vec![1, 2]);
+        let row = reader
+            .load_checkpoint(&saved.checkpoint_id)?
+            .expect("catalog SQL row");
+        assert_eq!(row.checkpoint_ordinal, 0);
+        assert_eq!(row.tick, saved.tick);
+        assert_eq!(row.format, format!("{}+postcard_hex", saved.schema));
+        assert_eq!(
+            row.payload_digest,
+            format!("blake3:{}", saved.checksum_blake3)
+        );
+        assert_eq!(row.host_checkpoint()?.encode()?, bytes);
+        let metadata: serde_json::Value = serde_json::from_str(&row.metadata_json)?;
+        assert_eq!(metadata["source"], "control_api");
+        let cut = &metadata["host_storage_cut"];
+        assert_eq!(cut["schema_version"], 1);
+        assert_eq!(cut["run_id"], run_id.to_string());
+        assert_eq!(cut["last_admitted_tick"], 1);
+        assert!(!cut["admitted"].is_null());
+        assert_eq!(cut["admitted"], cut["applied"]);
+        assert_eq!(cut["applied"], cut["durable"]);
+        reader.close()?;
+        Ok(())
     }
 
     #[test]
@@ -15110,6 +19404,277 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bounded_checkpoint_replay_keeps_selected_source_across_cold_catalogs() {
+        let AgentCanvasJourney {
+            handle,
+            host,
+            checkpoint_id,
+            oracles,
+            ..
+        } = mixed_canvas_journey();
+        let selected = handle.get_checkpoint(&checkpoint_id).unwrap();
+        let target_tick = oracles[0].0.world.tick;
+        let newer = handle
+            .create_checkpoint(CheckpointCreateRequest::default())
+            .unwrap();
+        assert!(newer.tick > target_tick);
+        assert_ne!(newer.checkpoint_id, checkpoint_id);
+        host.wait_applied(&handle.step().unwrap());
+        let live = handle.read_snapshot().unwrap();
+        let digest = host.port.scientific_digest_v1().unwrap();
+        let native = handle
+            .replay_canvas_from_checkpoint(
+                handle.session_id(),
+                &lab_checkpoint_descriptor(&selected),
+                target_tick,
+            )
+            .unwrap();
+        for cold in [false, true] {
+            if cold {
+                handle.data_services.checkpoints.lock().unwrap().clear();
+                handle.data_services.artifacts.lock().unwrap().clear();
+            }
+            let (metadata, review) = handle
+                .replay_canvas_from_checkpoint_bounded(
+                    handle.session_id(),
+                    &checkpoint_id,
+                    target_tick,
+                )
+                .unwrap();
+            assert_eq!(metadata, selected);
+            assert_eq!(review.checkpoint_id, checkpoint_id);
+            assert_eq!(review.base_tick, selected.tick);
+            assert_eq!(review.snapshot.world.tick, target_tick);
+            assert_eq!(review.verification, native.verification);
+            assert_eq!(
+                serde_json::to_value(&review.snapshot.world).unwrap(),
+                serde_json::to_value(&native.snapshot.world).unwrap(),
+            );
+            assert_eq!(host.port.scientific_digest_v1().unwrap(), digest);
+            assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &live));
+        }
+        assert!(matches!(
+            handle.replay_canvas_from_checkpoint_bounded(
+                scriptbots_runtime::HostSessionId::new(handle.session_id().get() + 1),
+                "missing-checkpoint",
+                target_tick,
+            ),
+            Err(ControlError::Conflict(_))
+        ));
+        assert!(matches!(
+            handle.replay_canvas_from_checkpoint_bounded(
+                handle.session_id(),
+                &newer.checkpoint_id,
+                target_tick,
+            ),
+            Err(ControlError::BadRequest(reason)) if reason.contains("precedes")
+        ));
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), digest);
+        assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &live));
+    }
+
+    #[test]
+    fn bounded_checkpoint_replay_refuses_recorded_allocation_growth_without_narrowing_native() {
+        for patch in [
+            serde_json::json!({"history_capacity": MAX_CHECKPOINT_PREVIEW_HISTORY + 1}),
+            serde_json::json!({"narrative_capacity": MAX_CHECKPOINT_PREVIEW_HISTORY + 1}),
+            serde_json::json!({
+                "closed": false,
+                "population_minimum": scriptbots_runtime::remote::REMOTE_MAX_AGENTS + 1,
+            }),
+            serde_json::json!({
+                "closed": false,
+                "population_spawn_interval": 1,
+                "population_spawn_count": scriptbots_runtime::remote::REMOTE_MAX_AGENTS + 1,
+            }),
+        ] {
+            let directory = tempfile::tempdir().unwrap().keep();
+            let (handle, host) = checkpoint_test_handle(&directory, 8, 64 * 1024 * 1024);
+            let saved = handle
+                .create_checkpoint(CheckpointCreateRequest::default())
+                .unwrap();
+            host.wait_applied(&handle.step().unwrap());
+            host.wait_applied(&handle.apply_patch(patch.clone()).unwrap());
+            let publication = handle.read_snapshot().unwrap();
+            let current = host.port.scientific_digest_v1().unwrap();
+            assert!(current.tick.0 > saved.tick);
+            assert!(publication.world.agents.is_empty());
+            let native = handle
+                .replay_canvas_from_checkpoint(
+                    handle.session_id(),
+                    &lab_checkpoint_descriptor(&saved),
+                    current.tick.0,
+                )
+                .expect("native replay retains its original resource policy");
+            assert_eq!(native.snapshot.world.tick, current.tick.0);
+            assert!(
+                matches!(
+                    handle.replay_canvas_from_checkpoint_bounded(
+                        handle.session_id(),
+                        &saved.checkpoint_id,
+                        current.tick.0,
+                    ),
+                    Err(ControlError::PayloadTooLarge(_))
+                ),
+                "recorded patch {patch}"
+            );
+            assert_eq!(host.port.scientific_digest_v1().unwrap(), current);
+            assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &publication));
+        }
+    }
+
+    #[test]
+    fn replay_population_admission_observes_real_agent_and_crossover_spawns() {
+        let AgentCanvasJourney {
+            handle,
+            host,
+            checkpoint_id,
+            ..
+        } = agent_canvas_journey();
+        let source = handle
+            .data_services
+            .checkpoint_retention
+            .lock()
+            .unwrap()
+            .requests[&checkpoint_id]
+            .clone();
+        let checkpoint = handle.verified_canvas_checkpoint(&checkpoint_id).unwrap();
+        let current = host.port.scientific_digest_cut().unwrap();
+        let publication = handle.read_snapshot().unwrap();
+        assert_eq!(
+            publication.world.agents.len(),
+            checkpoint.agent_count() + 2,
+            "the real owner applied both the injected agent and the crossover"
+        );
+        // A small explicit policy exercises the same admission checks without creating
+        // 65,537 agents. The production ceiling is covered by the exact-boundary test.
+        let limits = CanvasReplayLimits {
+            max_agents: checkpoint.agent_count() + 1,
+        };
+        let commands = ControlHandle::event_review_scientific_commands(
+            &source,
+            &current,
+            current.digest.tick.0,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            commands.len(),
+            3,
+            "only the three actual post-source inputs"
+        );
+        assert!(matches!(
+            ControlHandle::replay_event_canvas_world(
+                &checkpoint,
+                &current.digest,
+                &[],
+                &commands,
+                current.digest.tick.0,
+                source.source_persistence_interval,
+                source.source_config_revision,
+                Some(limits),
+            ),
+            Err(ControlError::PayloadTooLarge(_))
+        ));
+        let native = handle
+            .replay_canvas_from_checkpoint(
+                handle.session_id(),
+                &lab_checkpoint_descriptor(&source.metadata),
+                current.digest.tick.0,
+            )
+            .unwrap();
+        assert_eq!(
+            native.snapshot.world.agents.len(),
+            publication.world.agents.len()
+        );
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), current.digest);
+        assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &publication));
+    }
+
+    #[test]
+    fn replay_population_admission_counts_cohorts_queued_at_the_same_boundary() {
+        use scriptbots_core::{
+            CohortSource, Intervention, InterventionCommand, InterventionSurface, Placement, Region,
+        };
+        let AgentCanvasJourney { handle, host, .. } = agent_canvas_journey();
+        let saved = handle
+            .create_checkpoint(CheckpointCreateRequest::default())
+            .unwrap();
+        let checkpoint = handle
+            .verified_canvas_checkpoint(&saved.checkpoint_id)
+            .unwrap();
+        let source = handle
+            .data_services
+            .checkpoint_retention
+            .lock()
+            .unwrap()
+            .requests[&saved.checkpoint_id]
+            .clone();
+        let brain = checkpoint.required_brain_registry().entries[0].key;
+        host.wait_applied(&handle.step().unwrap());
+        for seed in [700, 701] {
+            let command = InterventionCommand::new(
+                Intervention::InjectCohort {
+                    count: 2,
+                    genome: CohortSource::RegisteredBrain { key: brain },
+                    placement: Placement::Seeded {
+                        region: Region::All,
+                        seed,
+                    },
+                    herbivore_tendency: 0.75,
+                },
+                InterventionSurface::Script,
+                "bounded replay cohort",
+            );
+            host.wait_applied(
+                &handle
+                    .submit_control_command(ControlCommand::Intervention(Box::new(command)))
+                    .unwrap(),
+            );
+        }
+        host.wait_applied(&handle.step().unwrap());
+        let current = host.port.scientific_digest_cut().unwrap();
+        let publication = handle.read_snapshot().unwrap();
+        assert_eq!(publication.world.agents.len(), checkpoint.agent_count() + 4);
+        let commands = ControlHandle::event_review_scientific_commands(
+            &source,
+            &current,
+            current.digest.tick.0,
+            &[],
+        )
+        .unwrap();
+        let limits = CanvasReplayLimits {
+            max_agents: checkpoint.agent_count() + 3,
+        };
+        assert!(matches!(
+            ControlHandle::replay_event_canvas_world(
+                &checkpoint,
+                &current.digest,
+                &[],
+                &commands,
+                current.digest.tick.0,
+                source.source_persistence_interval,
+                source.source_config_revision,
+                Some(limits),
+            ),
+            Err(ControlError::PayloadTooLarge(_))
+        ));
+        let native = handle
+            .replay_canvas_from_checkpoint(
+                handle.session_id(),
+                &lab_checkpoint_descriptor(&saved),
+                current.digest.tick.0,
+            )
+            .unwrap();
+        assert_eq!(
+            native.snapshot.world.agents.len(),
+            publication.world.agents.len()
+        );
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), current.digest);
+        assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &publication));
+    }
+
+    #[test]
     fn bounded_checkpoint_canvas_refuses_large_descriptors_before_payload_access() {
         let directory = tempfile::tempdir().unwrap().keep();
         let (handle, host) = checkpoint_test_handle(&directory, 8, 64 * 1024 * 1024);
@@ -15135,6 +19700,14 @@ pub(crate) mod tests {
                 handle.checkpoint_canvas_bounded(&metadata.checkpoint_id),
                 Err(ControlError::PayloadTooLarge(_))
             ));
+            assert!(matches!(
+                handle.replay_canvas_from_checkpoint_bounded(
+                    handle.session_id(),
+                    &metadata.checkpoint_id,
+                    metadata.tick.saturating_add(1),
+                ),
+                Err(ControlError::PayloadTooLarge(_))
+            ));
         }
         // A false small declaration cannot make an oversized physical file admissible.
         let mut metadata = saved.clone();
@@ -15147,6 +19720,14 @@ pub(crate) mod tests {
             .unwrap();
         assert!(matches!(
             handle.checkpoint_canvas_bounded(&metadata.checkpoint_id),
+            Err(ControlError::PayloadTooLarge(_))
+        ));
+        assert!(matches!(
+            handle.replay_canvas_from_checkpoint_bounded(
+                handle.session_id(),
+                &metadata.checkpoint_id,
+                metadata.tick,
+            ),
             Err(ControlError::PayloadTooLarge(_))
         ));
         assert_eq!(
@@ -16269,6 +20850,301 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn remote_owner_status_is_exact_read_only_and_reports_real_lifecycle() {
+        let world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(77),
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        let mut host = TestHost::spawn_with_identity(
+            world,
+            None,
+            scriptbots_runtime::HostSessionId::new(u64::MAX),
+        );
+        let handle = host.handle();
+        let publication = handle.read_snapshot().unwrap();
+        let observed = serde_json::to_value(handle.remote_owner_status().unwrap()).unwrap();
+        assert_eq!(observed["schema"], "scriptbots.remote-owner-status.v1");
+        assert_eq!(observed["identity"]["sessionId"], u64::MAX.to_string());
+        assert_eq!(
+            observed["identity"]["publicationRevision"],
+            publication.revision.get().to_string()
+        );
+        assert_eq!(observed["identity"]["tick"], "0");
+        assert_eq!(observed["health"], "healthy");
+        assert!(observed["fault"].is_null());
+        assert_eq!(
+            observed["pauseRules"],
+            serde_json::to_value(&publication.config.control).unwrap()
+        );
+        assert!(observed["autoPauseReason"].is_null());
+        assert_eq!(
+            observed["playback"],
+            serde_json::json!({"paused": true, "speedMultiplier": 1.0})
+        );
+        assert!(Arc::ptr_eq(&publication, &handle.read_snapshot().unwrap()));
+        host.port
+            .submit(CommandEnvelope::new(
+                CommandId::new(u128::MAX - 9),
+                HostCommand::Shutdown,
+            ))
+            .unwrap();
+        assert!(host.worker.take().unwrap().join().unwrap().is_none());
+        let stopped = serde_json::to_value(handle.remote_owner_status().unwrap()).unwrap();
+        assert_eq!(stopped["identity"]["sessionId"], u64::MAX.to_string());
+        assert_eq!(stopped["lifecycle"], "stopped");
+        assert_eq!(stopped["identity"]["tick"], "0");
+    }
+
+    #[test]
+    fn remote_owner_status_projects_the_latched_pause_from_one_immutable_publication() {
+        use scriptbots_runtime::{HostCore, HostCoreOptions, ManualHostDriver, ManualInstant};
+
+        let world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(77),
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            persistence_interval: 0,
+            control: scriptbots_core::ControlSettings {
+                auto_pause_population_below: Some(0),
+                ..scriptbots_core::ControlSettings::default()
+            },
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        let mut owner = HostCore::new(
+            scriptbots_runtime::HostSessionId::new(u64::MAX),
+            world,
+            HostCoreOptions::default(),
+        )
+        .unwrap();
+        owner.drive(ManualInstant::from_nanos(0)).unwrap();
+        owner.drive(ManualInstant::from_nanos(100_000_000)).unwrap();
+        let stopped = owner.latest_snapshot();
+        let reason = "Tick 1: population 0 at or below 0";
+        assert_eq!(stopped.world.tick, 1);
+        let observed = serde_json::to_value(RemoteOwnerStatusDto::from_snapshot(&stopped)).unwrap();
+        assert_eq!(observed["autoPauseReason"], reason);
+        assert_eq!(observed["identity"]["tick"], "1");
+        assert_eq!(observed["identity"]["sessionId"], u64::MAX.to_string());
+        assert_eq!(observed["playback"]["paused"], true);
+        assert_eq!(observed["pauseRules"]["auto_pause_population_below"], 0);
+
+        owner
+            .local_port()
+            .submit(CommandEnvelope::new(
+                CommandId::new(77),
+                HostCommand::Resume,
+            ))
+            .unwrap();
+        owner.drive(ManualInstant::from_nanos(100_000_000)).unwrap();
+        let running = owner.latest_snapshot();
+        let current = serde_json::to_value(RemoteOwnerStatusDto::from_snapshot(&running)).unwrap();
+        assert_eq!(current["playback"]["paused"], false);
+        assert!(current["autoPauseReason"].is_null());
+        assert_eq!(
+            current["pauseRules"], observed["pauseRules"],
+            "Run overrides the latch without silently disabling configured rules"
+        );
+        assert_eq!(
+            serde_json::to_value(RemoteOwnerStatusDto::from_snapshot(&stopped)).unwrap(),
+            observed,
+            "retained publications never borrow a later owner's reason or rules"
+        );
+    }
+
+    #[test]
+    fn remote_owner_status_preserves_completed_fault_and_bounds_unicode_diagnostics() {
+        use scriptbots_runtime::{
+            HostCore, HostCoreOptions, HostFault, HostHealth, ManualHostDriver, ManualInstant,
+        };
+
+        let mut world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(77),
+            population_minimum: 0,
+            population_spawn_interval: 2,
+            population_spawn_count: 1,
+            closed: false,
+            persistence_interval: 0,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        world
+            .brain_registry_mut()
+            .unwrap()
+            .register("test.remote-owner-fault", |_rng| {
+                Err(scriptbots_core::BrainSpawnError::new(
+                    "test.remote-owner-fault",
+                    std::io::Error::other("deliberate remote owner fault"),
+                ))
+            });
+        let session = scriptbots_runtime::HostSessionId::new(u64::MAX);
+        let mut owner = HostCore::new(session, world, HostCoreOptions::default()).unwrap();
+        owner.drive(ManualInstant::from_nanos(0)).unwrap();
+        assert_eq!(
+            owner
+                .drive(ManualInstant::from_nanos(100_000_000))
+                .unwrap()
+                .scientific_steps,
+            2
+        );
+        let publication = owner.latest_snapshot();
+        let actual =
+            serde_json::to_value(RemoteOwnerStatusDto::from_snapshot(&publication)).unwrap();
+        assert_eq!(actual["health"], "faulted");
+        assert_eq!(
+            actual["lifecycle"], "running",
+            "a fault does not prove completed shutdown"
+        );
+        assert_eq!(actual["identity"]["tick"], "2");
+        assert_eq!(actual["fault"]["tick"], "2");
+        assert_eq!(actual["fault"]["code"], "brain_spawn");
+        assert_eq!(actual["fault"]["diagnostic_truncated"], false);
+        assert!(Arc::ptr_eq(&publication, &owner.latest_snapshot()));
+
+        // Declared wire fixtures test impossible-to-run full-width counters and
+        // hostile diagnostic strings, independently of the real fault above.
+        let mut wide = (*publication).clone();
+        wide.revision = scriptbots_runtime::SnapshotRevision::new(u64::MAX);
+        wide.revisions.scientific = ScientificRevision::new((1_u64 << 53) + 1);
+        wide.revisions.control = scriptbots_runtime::ControlRevision::new(1_u64 << 53);
+        wide.health = HostHealth::Faulted(HostFault::Journal {
+            batch_id: scriptbots_runtime::JournalBatchId::new(session, u64::MAX),
+            failure: scriptbots_runtime::JournalFailure {
+                code: "\0".repeat(200),
+                message: "\0".repeat(3000),
+            },
+        });
+        let bytes = serde_json::to_vec(&RemoteOwnerStatusDto::from_snapshot(&wide)).unwrap();
+        assert!(bytes.len() < 16 * 1024);
+        let journal: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            journal["identity"]["publicationRevision"],
+            u64::MAX.to_string()
+        );
+        assert_eq!(
+            journal["identity"]["scientificRevision"],
+            "9007199254740993"
+        );
+        assert_eq!(journal["identity"]["controlRevision"], "9007199254740992");
+        assert_eq!(journal["fault"]["session_id"], u64::MAX.to_string());
+        assert_eq!(journal["fault"]["batch_sequence"], u64::MAX.to_string());
+        assert_eq!(journal["fault"]["diagnostic_truncated"], true);
+        wide.health = HostHealth::Faulted(HostFault::Protocol {
+            code: "unicode".to_owned(),
+            message: format!("x{}", "🦋".repeat(1000)),
+        });
+        let protocol = serde_json::to_value(RemoteOwnerStatusDto::from_snapshot(&wide)).unwrap();
+        assert_eq!(
+            protocol["fault"]["message"],
+            format!("x{}", "🦋".repeat(511))
+        );
+        assert_eq!(protocol["fault"]["diagnostic_truncated"], true);
+    }
+
+    #[test]
+    fn remote_owner_status_retains_a_scientific_fault_after_its_displayed_tick() {
+        use scriptbots_runtime::{HostCore, HostCoreOptions, ManualHostDriver, ManualInstant};
+
+        struct FailSecondSense {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl scriptbots_core::SenseProvider for FailSecondSense {
+            fn compute_accumulators(
+                &mut self,
+                _world: &WorldState,
+                handles: &[scriptbots_core::AgentId],
+            ) -> Result<
+                Vec<scriptbots_core::sense_fixed::SenseAccum>,
+                scriptbots_core::SenseProviderError,
+            > {
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    Ok(vec![
+                        scriptbots_core::sense_fixed::SenseAccum::default();
+                        handles.len()
+                    ])
+                } else {
+                    Err(scriptbots_core::SenseProviderError::Execution(
+                        "remote sparse-publication sensing failure".to_owned(),
+                    ))
+                }
+            }
+        }
+
+        let mut world = WorldState::new(ScriptBotsConfig {
+            world_width: 40,
+            world_height: 40,
+            food_cell_size: 10,
+            rng_seed: Some(77),
+            persistence_interval: 0,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            reproduction_energy_threshold: f32::MAX,
+            ..ScriptBotsConfig::default()
+        })
+        .unwrap();
+        world
+            .try_spawn_agent(scriptbots_core::AgentData::default())
+            .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        world.set_sense_provider(Box::new(FailSecondSense {
+            calls: Arc::clone(&calls),
+        }));
+        let mut owner = HostCore::new(
+            scriptbots_runtime::HostSessionId::new(77),
+            world,
+            HostCoreOptions {
+                tick_period_nanos: 10,
+                snapshot_interval_ticks: 4,
+                ..HostCoreOptions::default()
+            },
+        )
+        .unwrap();
+        owner.drive(ManualInstant::from_nanos(0)).unwrap();
+        assert_eq!(
+            owner
+                .drive(ManualInstant::from_nanos(10))
+                .unwrap()
+                .scientific_steps,
+            1
+        );
+        let displayed = owner.latest_snapshot();
+        assert_eq!(
+            displayed.world.tick, 0,
+            "exercise a genuinely older publication"
+        );
+        assert_eq!(
+            owner
+                .drive(ManualInstant::from_nanos(20))
+                .unwrap()
+                .scientific_steps,
+            0
+        );
+        let faulted = owner.latest_snapshot();
+        let observed = serde_json::to_value(RemoteOwnerStatusDto::from_snapshot(&faulted)).unwrap();
+        assert_eq!(observed["identity"]["tick"], "0");
+        assert_eq!(observed["fault"]["tick"], "1");
+        assert_eq!(observed["fault"]["code"], "world_step");
+        assert_eq!(observed["health"], "faulted");
+        assert_eq!(observed["playback"]["paused"], true);
+        assert!(
+            observed["fault"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("remote sparse-publication sensing failure")
+        );
+        assert!(faulted.revision > displayed.revision);
+        assert_eq!(faulted.world, displayed.world);
+        assert_eq!(faulted.revisions.scientific, displayed.revisions.scientific);
+        assert_eq!(faulted.revisions.config, displayed.revisions.config);
+        assert!(Arc::ptr_eq(&faulted, &owner.latest_snapshot()));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn status_reports_observed_playback_and_shutdown() {
         let (handle, mut host) = handle();
         let status = serde_json::to_value(handle.status().expect("paused status")).unwrap();
@@ -16295,7 +21171,8 @@ pub(crate) mod tests {
                 HostCommand::Shutdown,
             ))
             .expect("shutdown admitted");
-        host.worker
+        let _ = host
+            .worker
             .take()
             .unwrap()
             .join()
@@ -16443,6 +21320,227 @@ pub(crate) mod tests {
                 < f64::from(f32::EPSILON),
             "the owner-applied receipt must agree with a later config read"
         );
+    }
+
+    #[test]
+    fn pause_rules_update_only_control_and_recover_the_original_receipt() {
+        let (handle, host) = handle();
+        let before = handle.read_snapshot().unwrap();
+        let session = before.session_id.get().to_string();
+        let revision = before.revisions.config.get().to_string();
+        let rules = scriptbots_core::ControlSettings {
+            auto_pause_on_spike_hit: true,
+            auto_pause_age_above: Some(u32::MAX),
+            auto_pause_population_below: Some(0),
+        };
+        let key = "native-pause-rules-original";
+        let admitted = handle
+            .set_pause_rules(rules.clone(), &session, &revision, key)
+            .unwrap();
+        let applied = host.wait_applied(&admitted);
+        let after = handle.read_snapshot().unwrap();
+        let mut expected = before.config.as_ref().clone();
+        expected.control = rules;
+        assert_eq!(after.config.as_ref(), &expected);
+        assert_eq!(after.world, before.world);
+        assert_eq!(after.playback, before.playback);
+        assert_eq!(
+            after.revisions.config.get(),
+            before.revisions.config.get() + 1
+        );
+        assert_eq!(
+            after.revisions.control.get(),
+            before.revisions.control.get() + 1
+        );
+        assert_eq!(after.revisions.scientific, before.revisions.scientific);
+
+        let recovered = handle
+            .command_status_by_key(key, &session)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.command_id, applied.command_id);
+        assert_eq!(recovered.application_state, "applied");
+        assert_eq!(recovered.config_revision, after.revisions.config.get());
+        assert!(Arc::ptr_eq(&after, &handle.read_snapshot().unwrap()));
+        let observed = handle.remote_owner_status().unwrap();
+        assert_eq!(observed.pause_rules, expected.control);
+        assert!(observed.auto_pause_reason.is_none());
+
+        for (wrong_session, wrong_revision) in [
+            ("1", revision.as_str()),
+            (session.as_str(), revision.as_str()),
+            (session.as_str(), "18446744073709551615"),
+        ] {
+            assert!(matches!(
+                handle.set_pause_rules(
+                    scriptbots_core::ControlSettings::default(),
+                    wrong_session,
+                    wrong_revision,
+                    "refused-stale-pause-draft"
+                ),
+                Err(ControlError::Conflict(_))
+            ));
+        }
+        for invalid in ["", "01", "+1", " 1", "1.0", "18446744073709551616"] {
+            assert!(matches!(
+                handle.set_pause_rules(
+                    scriptbots_core::ControlSettings::default(),
+                    invalid,
+                    &after.revisions.config.get().to_string(),
+                    "invalid-pause-source"
+                ),
+                Err(ControlError::InvalidPatch(_))
+            ));
+            assert!(matches!(
+                handle.set_pause_rules(
+                    scriptbots_core::ControlSettings::default(),
+                    &session,
+                    invalid,
+                    "invalid-pause-source"
+                ),
+                Err(ControlError::InvalidPatch(_))
+            ));
+        }
+        assert!(
+            handle
+                .command_status_by_key("refused-stale-pause-draft", &session)
+                .unwrap()
+                .is_none()
+        );
+        assert!(Arc::ptr_eq(&after, &handle.read_snapshot().unwrap()));
+    }
+
+    #[test]
+    fn pause_rules_reject_a_config_race_at_the_owner_boundary() {
+        let (handle, host) = handle();
+        let before = handle.read_snapshot().unwrap();
+        let rules = scriptbots_core::ControlSettings {
+            auto_pause_age_above: Some(120),
+            ..scriptbots_core::ControlSettings::default()
+        };
+        let key = "native-pause-rules-racing-edit";
+        let envelope = handle
+            .prepare_pause_rules(
+                rules.clone(),
+                &before.session_id.get().to_string(),
+                &before.revisions.config.get().to_string(),
+                key,
+            )
+            .unwrap();
+        let peer = handle
+            .apply_patch(serde_json::json!({"food_max": 0.75}))
+            .unwrap();
+        host.wait_applied(&peer);
+        let peer_snapshot = handle.read_snapshot().unwrap();
+        let submission = handle.host.clone().submit(envelope).unwrap();
+        let refused = host.wait_finished(&submission.command_id().to_string());
+        assert_eq!(refused.application_state, "rejected");
+        assert_eq!(
+            refused.rejection_reason,
+            Some(serde_json::json!({
+                "kind": "config_revision_conflict",
+                "expected": before.revisions.config.get(),
+                "actual": peer_snapshot.revisions.config.get(),
+            }))
+        );
+        let after = handle.read_snapshot().unwrap();
+        assert_eq!(after.config, peer_snapshot.config);
+        assert_eq!(after.world, peer_snapshot.world);
+        assert_eq!(after.revisions, peer_snapshot.revisions);
+        assert_eq!(
+            handle
+                .command_status_by_key(key, &before.session_id.get().to_string())
+                .unwrap()
+                .unwrap()
+                .command_id,
+            refused.command_id
+        );
+
+        let fresh = handle
+            .set_pause_rules(
+                rules,
+                &after.session_id.get().to_string(),
+                &after.revisions.config.get().to_string(),
+                "native-pause-rules-reviewed-draft",
+            )
+            .unwrap();
+        host.wait_applied(&fresh);
+        let applied = handle.read_snapshot().unwrap();
+        assert_eq!(applied.config.food_max.to_bits(), 0.75_f32.to_bits());
+        assert_eq!(applied.config.control.auto_pause_age_above, Some(120));
+        assert_eq!(applied.world.tick, before.world.tick);
+        assert_ne!(fresh.command_id, refused.command_id);
+    }
+
+    #[test]
+    fn pause_rules_cannot_overwrite_a_tick_stage_closed_world_intervention() {
+        let (handle, host) = handle();
+        let before = handle.read_snapshot().unwrap();
+        let rules = scriptbots_core::ControlSettings {
+            auto_pause_population_below: Some(0),
+            ..scriptbots_core::ControlSettings::default()
+        };
+        let envelope = handle
+            .prepare_pause_rules(
+                rules.clone(),
+                &before.session_id.get().to_string(),
+                &before.revisions.config.get().to_string(),
+                "rules-prepared-before-closure",
+            )
+            .unwrap();
+        let closed = !before.config.closed;
+        let intervention = handle
+            .submit_command(
+                ControlCommand::Intervention(Box::new(scriptbots_core::InterventionCommand::new(
+                    scriptbots_core::Intervention::SetClosedWorld { closed },
+                    scriptbots_core::InterventionSurface::Script,
+                    "pause-rules-race",
+                ))),
+                None,
+            )
+            .unwrap();
+        host.wait_applied(&intervention);
+        assert_eq!(
+            handle.read_snapshot().unwrap().config.closed,
+            before.config.closed
+        );
+        let step = handle.step().unwrap();
+        host.wait_applied(&step);
+        let changed = handle.read_snapshot().unwrap();
+        assert_eq!(changed.config.closed, closed);
+        assert_eq!(changed.world.tick, before.world.tick + 1);
+        assert_eq!(changed.revisions.config, before.revisions.config);
+        assert!(changed.revisions.scientific > before.revisions.scientific);
+
+        let submission = handle.host.clone().submit(envelope).unwrap();
+        let refused = host.wait_finished(&submission.command_id().to_string());
+        assert_eq!(refused.application_state, "rejected");
+        assert_eq!(
+            refused.rejection_reason,
+            Some(serde_json::json!({
+                "kind": "scientific_revision_conflict",
+                "expected": before.revisions.scientific.get(),
+                "actual": changed.revisions.scientific.get(),
+            }))
+        );
+        let after = handle.read_snapshot().unwrap();
+        assert_eq!(after.config, changed.config);
+        assert_eq!(after.world, changed.world);
+        assert_eq!(after.revisions, changed.revisions);
+
+        let fresh = handle
+            .set_pause_rules(
+                rules.clone(),
+                &after.session_id.get().to_string(),
+                &after.revisions.config.get().to_string(),
+                "rules-reviewed-after-closure",
+            )
+            .unwrap();
+        host.wait_applied(&fresh);
+        let current = handle.read_snapshot().unwrap();
+        assert_eq!(current.config.closed, closed);
+        assert_eq!(current.config.control, rules);
+        assert_eq!(current.world.tick, changed.world.tick);
     }
 
     #[test]
@@ -17062,7 +22160,8 @@ pub(crate) mod tests {
                 HostCommand::Shutdown,
             ))
             .expect("ordered shutdown");
-        host.worker
+        let _ = host
+            .worker
             .take()
             .expect("owner handle")
             .join()
@@ -17103,6 +22202,213 @@ pub(crate) mod tests {
         );
         assert_eq!(polled.journal_state, "committed_volatile");
         assert_eq!(handle.status().expect("completed step").tick, before + 1);
+    }
+
+    #[test]
+    fn command_receipt_preserves_real_failure_and_original_applied_boundary() {
+        let owner = TestHost::spawn(
+            WorldState::new(ScriptBotsConfig {
+                world_width: 64,
+                world_height: 64,
+                food_cell_size: 16,
+                rng_seed: Some(42),
+                closed: true,
+                ..ScriptBotsConfig::default()
+            })
+            .expect("receipt world"),
+        );
+        let handle = owner.handle();
+        let mut port = owner.port.clone();
+        let admitted = handle
+            .submit_command(
+                ControlCommand::SpawnCrossover {
+                    parent_a: scriptbots_core::AgentUid(900),
+                    parent_b: scriptbots_core::AgentUid(901),
+                },
+                Some("missing-crossover-parents"),
+            )
+            .expect("actual owner admission");
+        assert!(admitted.applied_tick.is_none());
+        assert!(admitted.application_failure.is_none());
+        let failed = owner.wait_finished(&admitted.command_id);
+        let command_id = serde_json::from_value(Value::String(admitted.command_id.clone()))
+            .expect("command identity");
+        let raw = port
+            .command_status(command_id)
+            .expect("raw owner lookup")
+            .expect("retained actual failure");
+        let ApplicationState::Failed(source) = raw.application() else {
+            panic!("missing parents must produce an actual application failure");
+        };
+        assert!(!source.code.is_empty());
+        assert!(!source.message.is_empty());
+        assert_eq!(failed.application_state, "failed");
+        assert_eq!(failed.journal_state, "committed_volatile");
+        assert_eq!(
+            failed.application_failure,
+            Some(CommandFailureDto {
+                code: source.code.clone(),
+                message: source.message.clone(),
+                diagnostic_truncated: false,
+            }),
+        );
+        assert!(failed.rejection_reason.is_none());
+        assert!(failed.journal_failure.is_none());
+        assert!(failed.applied_tick.is_none());
+        assert_eq!(handle.status().unwrap().tick, 0);
+
+        owner.wait_applied(
+            &handle
+                .apply_patch(serde_json::json!({"food_growth_rate": 0.02}))
+                .expect("configuration admission"),
+        );
+        let applied = owner.wait_applied(&handle.step().expect("first step"));
+        let id = serde_json::from_value(Value::String(applied.command_id.clone()))
+            .expect("applied command identity");
+        let raw = port.command_status(id).unwrap().unwrap();
+        let ApplicationState::Applied(boundary) = raw.application() else {
+            panic!("step must have applied");
+        };
+        assert_eq!(applied.applied_tick, Some(1));
+        assert_eq!(applied.control_revision, boundary.revisions.control.get());
+        assert_eq!(
+            applied.scientific_revision,
+            boundary.revisions.scientific.get()
+        );
+        assert_eq!(applied.config_revision, boundary.revisions.config.get());
+        assert!(applied.config_revision > 0);
+        assert!(applied.application_failure.is_none());
+        assert!(applied.journal_failure.is_none());
+
+        owner.wait_applied(
+            &handle
+                .apply_patch(serde_json::json!({"food_growth_rate": 0.03}))
+                .expect("later configuration admission"),
+        );
+        owner.wait_applied(&handle.step().expect("later step"));
+        let now = handle.read_snapshot().unwrap();
+        assert!(now.world.tick > boundary.tick.0);
+        assert!(now.revisions.control > boundary.revisions.control);
+        assert!(now.revisions.scientific > boundary.revisions.scientific);
+        assert!(now.revisions.config > boundary.revisions.config);
+        assert_eq!(
+            handle.command_status(&applied.command_id).unwrap().unwrap(),
+            applied,
+            "lookup must retain the command's cut rather than substitute current world progress",
+        );
+    }
+
+    #[test]
+    fn command_receipt_projects_independent_failures_without_inventing_application() {
+        use scriptbots_runtime::{
+            AdmissionSequence, ApplicationFailure, AppliedCommand, CommandStatus, ConfigRevision,
+            ControlRevision, HostRevisions, JournalFailure, RejectionReason,
+        };
+
+        let (handle, _owner) = handle();
+        let boundary = AppliedCommand {
+            tick: Tick(41),
+            revisions: HostRevisions {
+                control: ControlRevision::new(7),
+                scientific: ScientificRevision::new(11),
+                config: ConfigRevision::new(3),
+            },
+        };
+        let application_failure = ApplicationFailure {
+            code: "science_refused".into(),
+            message: "the retained scientific transition did not complete".into(),
+        };
+        let journal_failure = JournalFailure {
+            code: "disk_full".into(),
+            message: "the command journal could not commit".into(),
+        };
+        for (application, journal) in [
+            (
+                ApplicationState::Failed(application_failure.clone()),
+                JournalState::CommittedVolatile,
+            ),
+            (
+                ApplicationState::Applied(boundary),
+                JournalState::Failed(journal_failure.clone()),
+            ),
+            (
+                ApplicationState::Failed(application_failure.clone()),
+                JournalState::Failed(journal_failure.clone()),
+            ),
+            (
+                ApplicationState::Rejected(RejectionReason::ConfigRevisionConflict {
+                    expected: ConfigRevision::new(2),
+                    actual: ConfigRevision::new(3),
+                }),
+                JournalState::Failed(journal_failure.clone()),
+            ),
+        ] {
+            let raw = CommandStatus::try_new(
+                CommandId::new(0x71),
+                Some(AdmissionSequence::new(5)),
+                application.clone(),
+                journal.clone(),
+            )
+            .expect("valid independent owner axes");
+            let projected = handle.status_dto(raw).expect("receipt projection");
+            let wire = serde_json::to_value(&projected).unwrap();
+            assert_eq!(
+                projected.application_failure.is_some(),
+                matches!(application, ApplicationState::Failed(_)),
+            );
+            assert_eq!(
+                projected.journal_failure.is_some(),
+                matches!(journal, JournalState::Failed(_)),
+            );
+            if let Some(failure) = &projected.application_failure {
+                assert_eq!(failure.code, application_failure.code);
+                assert_eq!(failure.message, application_failure.message);
+                assert!(!failure.diagnostic_truncated);
+            } else {
+                assert!(wire.get("application_failure").is_none());
+            }
+            if let Some(failure) = &projected.journal_failure {
+                assert_eq!(failure.code, journal_failure.code);
+                assert_eq!(failure.message, journal_failure.message);
+                assert!(!failure.diagnostic_truncated);
+            } else {
+                assert!(wire.get("journal_failure").is_none());
+            }
+            if matches!(application, ApplicationState::Applied(_)) {
+                assert_eq!(projected.applied_tick, Some(41));
+                assert_eq!(projected.control_revision, 7);
+                assert_eq!(projected.scientific_revision, 11);
+                assert_eq!(projected.config_revision, 3);
+            } else {
+                assert!(wire.get("applied_tick").is_none());
+            }
+            assert_eq!(
+                projected.rejection_reason.is_some(),
+                matches!(application, ApplicationState::Rejected(_)),
+            );
+            assert_eq!(
+                serde_json::from_value::<CommandStatusDto>(wire).unwrap(),
+                projected,
+            );
+        }
+    }
+
+    #[test]
+    fn command_failure_diagnostics_preserve_utf8_and_label_only_actual_truncation() {
+        let code = "é".repeat(64);
+        let message = "💡".repeat(128);
+        let exact = CommandFailureDto::from_diagnostic(&code, &message);
+        assert_eq!(exact.code, code);
+        assert_eq!(exact.message, message);
+        assert!(!exact.diagnostic_truncated);
+
+        let clipped = CommandFailureDto::from_diagnostic(
+            &format!("{}💡", "a".repeat(127)),
+            &format!("{}💡", "b".repeat(511)),
+        );
+        assert_eq!(clipped.code, "a".repeat(127));
+        assert_eq!(clipped.message, "b".repeat(511));
+        assert!(clipped.diagnostic_truncated);
     }
 
     /// A stale revision is rejected by the owner without advancing science.
@@ -17227,6 +22533,121 @@ pub(crate) mod tests {
             1,
             "a retried Step must advance once"
         );
+    }
+
+    #[test]
+    fn command_status_by_key_recovers_without_allocating_or_admitting_a_command() {
+        let (handle, owner) = handle();
+        let key = "lost-keyed-receipt";
+        let original = handle
+            .submit_command(ControlCommand::Step, Some(key))
+            .expect("actual owner admission");
+        let applied = owner.wait_applied(&original);
+        assert!(
+            applied.settled,
+            "the volatile owner's receipt is fully settled"
+        );
+        let before = handle.read_snapshot().expect("completed original step");
+        let session = handle.session_id().get().to_string();
+
+        // A reconnect has no local receipt cache or command allocator in common.
+        let reconnected = owner.handle();
+        let counter = reconnected
+            .command_counter
+            .load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..3 {
+            let recovered = reconnected
+                .command_status_by_key(key, &session)
+                .expect("read original key")
+                .expect("retained original command");
+            assert_eq!(recovered, applied);
+        }
+        assert_eq!(
+            reconnected
+                .command_counter
+                .load(std::sync::atomic::Ordering::Relaxed),
+            counter,
+            "read-only recovery must not allocate an envelope"
+        );
+        let after = handle.read_snapshot().expect("after status recovery");
+        assert_eq!(after.world, before.world);
+        assert_eq!(after.revisions, before.revisions);
+        assert_eq!(after.last_applied_command, before.last_applied_command);
+        assert_eq!(after.command_queue_depth, 0);
+
+        let next = handle.pause(None).expect("next independent admission");
+        assert_eq!(
+            next.admission_sequence,
+            applied.admission_sequence.map(|sequence| sequence + 1),
+            "recovery must not consume another admission order"
+        );
+        owner.wait_applied(&next);
+        assert_eq!(handle.status().unwrap().tick, 1);
+    }
+
+    #[test]
+    fn command_status_by_key_requires_exact_session_and_bounded_key() {
+        let world = WorldState::new(ScriptBotsConfig {
+            world_width: 64,
+            world_height: 64,
+            food_cell_size: 16,
+            rng_seed: Some(42),
+            persistence_interval: 0,
+            closed: true,
+            ..ScriptBotsConfig::default()
+        })
+        .expect("session-fenced lookup world");
+        let owner = TestHost::spawn_with_identity(
+            world,
+            None,
+            scriptbots_runtime::HostSessionId::new(u64::MAX),
+        );
+        let handle = owner.handle();
+        let session = u64::MAX.to_string();
+        let key = "maximum-session-key";
+        let original = handle
+            .submit_command(ControlCommand::Pause, Some(key))
+            .expect("maximum-width session command");
+        let applied = owner.wait_applied(&original);
+        assert_eq!(
+            handle.command_status_by_key(key, &session).unwrap(),
+            Some(applied)
+        );
+        let before = handle.read_snapshot().unwrap();
+        for invalid in [
+            "",
+            "+18446744073709551615",
+            "018446744073709551615",
+            "18446744073709551615 ",
+            "18446744073709551616",
+            "1.0",
+        ] {
+            assert!(matches!(
+                handle.command_status_by_key(key, invalid),
+                Err(ControlError::InvalidPatch(_))
+            ));
+        }
+        assert!(matches!(
+            handle.command_status_by_key(key, "1"),
+            Err(ControlError::Conflict(_))
+        ));
+        for invalid in ["".to_owned(), "k".repeat(1025)] {
+            assert!(matches!(
+                handle.command_status_by_key(&invalid, &session),
+                Err(ControlError::InvalidPatch(_))
+            ));
+        }
+        assert!(
+            handle
+                .command_status_by_key("never-submitted", &session)
+                .unwrap()
+                .is_none()
+        );
+        let after = handle.read_snapshot().unwrap();
+        assert_eq!(after.world, before.world);
+        assert_eq!(after.revisions, before.revisions);
+        assert_eq!(after.last_applied_command, before.last_applied_command);
+        assert_eq!(after.command_queue_depth, 0);
     }
 
     #[test]
@@ -18049,3 +23470,4 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("exceeds the limit"), "{err}");
     }
 }
+

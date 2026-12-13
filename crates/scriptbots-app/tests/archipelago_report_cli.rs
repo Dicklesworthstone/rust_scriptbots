@@ -3,21 +3,26 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
-use std::path::PathBuf;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fsqlite::compat::RowExt;
-use scriptbots_app::archipelago_report::{ReportArchipelagoArgs, run_archipelago_report};
+use scriptbots_app::BrainPreset;
+use scriptbots_app::archipelago_report::{
+    ReplayArchipelagoArgs, ReportArchipelagoArgs, replay_archipelago, run_archipelago_report,
+};
 use scriptbots_core::{AgentData, PersistenceBatch, ScriptBotsConfig, WorldState};
 use scriptbots_runtime::migrator::EmigrantSelectionRule;
 use scriptbots_runtime::{
     Archipelago, ArchipelagoConfig, ArchipelagoMigration, HostCoreOptions, IslandId, IslandSpec,
-    Topology,
+    RunId, Topology,
 };
 use scriptbots_storage::{
-    ArchipelagoBarrierSink, ArchipelagoReport, Connection, Storage, StorageReader,
+    ArchipelagoBarrierSink, ArchipelagoReport, Connection, RunManifestRecord, Storage,
+    StorageReader,
 };
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -71,6 +76,717 @@ fn retain_cli(
             .write_all(bytes)?;
     }
     Ok(output)
+}
+
+/// Produce evidence with the actual recorder, including heterogeneous islands and real
+/// migrations both before and at the terminal boundary. The replay oracle must reproduce
+/// the saved science; agreement between two freshly simulated worlds is not sufficient.
+fn recorded_replay_fixture(
+    directory: &Path,
+) -> Result<(PathBuf, serde_json::Value), Box<dyn std::error::Error>> {
+    recorded_replay_with_topology(directory, &["--migration-topology", "ring"])
+}
+
+fn recorded_replay_with_topology(
+    directory: &Path,
+    topology: &[&str],
+) -> Result<(PathBuf, serde_json::Value), Box<dyn std::error::Error>> {
+    let database = directory.join("recorded.sqlite");
+    let output = retain_cli(
+        directory,
+        "record",
+        recorded_cli()
+            .args(["--run-archipelago", "3", "--archipelago-ticks", "4"])
+            .arg("--archipelago-db")
+            .arg(&database)
+            .args([
+                "--threads",
+                "1",
+                "--brain",
+                "mlp",
+                "--migration-interval",
+                "2",
+                "--migration-selection",
+                "random",
+            ])
+            .args(topology)
+            .args([
+                "--island-overlay",
+                "1:{\"food_growth_rate\":0.04}",
+                "--set",
+                "rng_seed=42",
+                "--set",
+                "persistence_interval=1",
+                "--set",
+                "world_width=600",
+                "--set",
+                "world_height=600",
+                "--set",
+                "closed=true",
+            ]),
+    )?;
+    assert!(
+        output.status.success(),
+        "real replay source recording failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result["status"], "complete");
+    assert!(result["migration_count"].as_u64().unwrap() > 0);
+    assert!(
+        result["islands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|island| island["population"].as_u64().unwrap() > 0),
+        "empty worlds cannot prove organism or migration replay"
+    );
+    Ok((database, result))
+}
+
+#[test]
+fn custom_migration_corridor_preserves_an_isolated_control_and_replays_both_directions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = retained_directory("archipelago-custom-corridor-")?;
+    let (database, recorded) =
+        recorded_replay_with_topology(&directory, &["--migration-edge", "2:1"])?;
+    let topology = serde_json::json!({"Custom": [[1, 2]]});
+    assert_eq!(recorded["migration_policy"]["topology"], topology);
+    let reader = StorageReader::open_finished(database.to_str().unwrap())?;
+    let manifest: serde_json::Value = serde_json::from_str(&reader.run_manifest()?.manifest_json)?;
+    assert_eq!(
+        manifest["archipelago"]["migration_policy"]["topology"],
+        topology
+    );
+    let mut moves: Vec<_> = reader
+        .migrations()?
+        .into_iter()
+        .map(|m| (m.tick, m.island_id_from, m.island_id_to))
+        .collect();
+    moves.sort_unstable();
+    assert_eq!(moves, [(2, 1, 2), (2, 2, 1), (4, 1, 2), (4, 2, 1)]);
+    reader.close()?;
+    let replay = replay_archipelago(&replay_args(&database, 3))?;
+    assert!(replay.matched);
+    assert_eq!(replay.checked_summaries, 12);
+    assert_eq!(replay.checked_migrations, 4);
+
+    rewrite_recorded_manifest(&database, |doc| {
+        doc["archipelago"]["migration_policy"]["topology"] =
+            serde_json::json!({"Custom": [[1, 3]]});
+    })?;
+    let error = replay_archipelago(&replay_args(&database, 1)).unwrap_err();
+    assert!(format!("{error:#}").contains("outside the configured islands"));
+    Ok(())
+}
+
+#[test]
+fn trace_archipelago_follows_a_terminal_migrant_to_its_original_pedigree()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let (db, _) = recorded_replay_fixture(directory.path())?;
+    let reader = StorageReader::open_finished(db.to_str().unwrap())?;
+    let run_id = reader.run_id();
+    let movement = reader.migrations()?.pop().expect("terminal migration");
+    reader.close()?;
+
+    let command = |island: u32, uid: u64| {
+        let mut command = recorded_cli();
+        command
+            .arg("trace-archipelago")
+            .arg(&db)
+            .arg("--run-id")
+            .arg(run_id.to_string())
+            .arg("--island-id")
+            .arg(island.to_string())
+            .arg("--agent-uid")
+            .arg(uid.to_string());
+        command
+    };
+    let read_json =
+        |output: std::process::Output| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(serde_json::from_slice(&output.stdout)?)
+        };
+    let old = read_json(command(movement.island_id_from, movement.agent_uid).output()?)?;
+    let new = read_json(command(movement.island_id_to, movement.agent_uid_to).output()?)?;
+    assert_eq!(new["schema"], "scriptbots.archipelago-pedigree.v1");
+    assert_eq!(new["roots"], old["roots"]);
+    assert!(!new["roots"].as_array().unwrap().is_empty());
+    assert_eq!(new["manifest_digest"], old["manifest_digest"]);
+    let last = new["nodes"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["identity"], new["selected"]);
+    assert_eq!(last["entry"]["kind"], "migration");
+    assert_eq!(last["entry"]["source"], old["selected"]);
+    assert_eq!(last["entry"]["sequence"], movement.seq);
+    assert_eq!(last["tick"], new["recorded_through_tick"]);
+
+    let refused = command(movement.island_id_to, movement.agent_uid_to)
+        .args(["--max-agents", "1"])
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("1-identity limit"));
+    assert!(
+        !command(movement.island_id_to, i64::MAX as u64)
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
+fn conservation_cli_binds_the_run_and_distinguishes_sparse_history_from_missing_evidence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let (db, _) = recorded_replay_fixture(directory.path())?;
+    let path = db.to_str().unwrap();
+    let reader = StorageReader::open(path)?;
+    let recorded = reader.run_id();
+    reader.close()?;
+    let sparse = RunId::new(u128::MAX - 3);
+    assert_ne!(recorded, sparse);
+    let mut writer = Storage::append_run(path, RunManifestRecord::unattributed(sparse))?;
+    writer.close()?;
+    let json = directory.path().join("audit.json");
+    let run = |selected: Option<RunId>| -> Result<bool, Box<dyn std::error::Error>> {
+        let mut cmd = recorded_cli();
+        cmd.arg("report-archipelago")
+            .arg(&db)
+            .arg("--verify-conservation")
+            .arg("--json")
+            .arg(&json);
+        if let Some(id) = selected {
+            cmd.arg("--run-id").arg(id.to_string());
+        }
+        Ok(cmd.output()?.status.success())
+    };
+    let read = || -> Result<ArchipelagoReport, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_slice(&std::fs::read(&json)?)?)
+    };
+    assert!(!run(None)?);
+    assert!(!json.exists());
+    assert!(run(Some(recorded))?);
+    assert_eq!(read()?.run_id, recorded);
+    assert!(!run(Some(sparse))?);
+    let empty = read()?;
+    assert_eq!(empty.run_id, sparse);
+    assert!(empty.conservation_audit.coverage.is_empty());
+    assert!(!empty.conservation_audit.passed);
+
+    let conn = Connection::open(path)?;
+    for tick in [20_i64, 200] {
+        conn.execute_with_params(
+            "INSERT INTO tick_summaries
+             (run_id, tick, epoch, closed, agent_count, births, deaths, total_energy, average_energy, average_health, island_id)
+             VALUES (?1, ?2, 0, 1, 0, 0, 0, 0.0, 0.0, 0.0, 9)",
+            &[sparse.to_string().into(), tick.into()],
+        )?;
+    }
+    conn.close()?;
+    assert!(
+        run(Some(sparse))?,
+        "two sparse endpoints define one valid interval"
+    );
+    let sparse_audit = read()?.conservation_audit;
+    assert_eq!(sparse_audit.required_terminal_tick, None);
+    assert_eq!(sparse_audit.total_ticks_checked, 1);
+    assert_eq!(sparse_audit.coverage[0].first_tick, Some(20));
+    assert_eq!(sparse_audit.coverage[0].last_tick, Some(200));
+
+    let conn = Connection::open(path)?;
+    conn.execute_with_params(
+        "DELETE FROM tick_summaries WHERE run_id = ?1 AND
+         (island_id = 0 OR (island_id = 1 AND tick = 2))",
+        &[recorded.to_string().into()],
+    )?;
+    conn.close()?;
+    assert!(!run(Some(recorded))?);
+    let damaged = read()?.conservation_audit;
+    assert_eq!(damaged.required_terminal_tick, Some(4));
+    assert_eq!(damaged.total_islands_checked, 2);
+    assert_eq!(damaged.coverage[0].summary_count, 0);
+    assert!(
+        damaged.coverage[0]
+            .gaps
+            .contains(&scriptbots_storage::ConservationCoverageGap::NoInterval)
+    );
+    assert!(
+        damaged.coverage[1]
+            .gaps
+            .contains(&scriptbots_storage::ConservationCoverageGap::IncompleteRecordedTicks)
+    );
+    assert!(damaged.coverage[2].gaps.is_empty());
+    assert!(run(Some(sparse))?, "another run's damage is isolated");
+    Ok(())
+}
+
+fn replay_args(database: &Path, threads: usize) -> ReplayArchipelagoArgs {
+    ReplayArchipelagoArgs {
+        db: database.to_owned(),
+        run_id: None,
+        brain: BrainPreset::Mlp,
+        threads: NonZeroUsize::new(threads).expect("positive test thread budget"),
+        max_island_transitions: NonZeroU64::new(12).expect("three islands times four ticks"),
+    }
+}
+
+/// Preserve a valid outer manifest digest so negative controls actually exercise the
+/// recorded-archipelago contract instead of stopping at a stale checksum.
+fn rewrite_recorded_manifest(
+    database: &Path,
+    change: impl FnOnce(&mut serde_json::Value),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let reader = StorageReader::open_finished(database.to_str().unwrap())?;
+    let mut record = reader.run_manifest()?;
+    reader.close()?;
+    let mut manifest: serde_json::Value = serde_json::from_str(&record.manifest_json)?;
+    change(&mut manifest);
+    record.manifest_json = serde_json::to_string(&manifest)?;
+    let digest = record.manifest_digest()?;
+    let connection = Connection::open(database.to_str().unwrap())?;
+    connection.execute_with_params(
+        "UPDATE runs SET manifest_json = ?1, manifest_digest = ?2 WHERE run_id = ?3",
+        &[
+            record.manifest_json.clone().into(),
+            digest.clone().into(),
+            record.run_id.to_string().into(),
+        ],
+    )?;
+    let observed = connection.query_row_with_params(
+        "SELECT manifest_json, manifest_digest FROM runs WHERE run_id = ?1",
+        &[record.run_id.to_string().into()],
+    )?;
+    assert_eq!(observed.get_typed::<String>(0)?, record.manifest_json);
+    assert_eq!(observed.get_typed::<String>(1)?, digest);
+    connection.close()?;
+    Ok(())
+}
+
+#[test]
+fn recorded_archipelago_replay_reexecutes_all_islands_and_real_migrations_read_only()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = retained_directory("archipelago-recorded-replay-")?;
+    let (database, recorded) = recorded_replay_fixture(&directory)?;
+    let reader = StorageReader::open_finished(database.to_str().unwrap())?;
+    let manifest = reader.run_manifest()?;
+    let migrations = reader.migrations()?;
+    assert_eq!(migrations.first().unwrap().tick, 2);
+    assert_eq!(migrations.last().unwrap().tick, 4);
+    assert!(reader.archipelago_report()?.conservation_audit.passed);
+    reader.close()?;
+    let connection = Connection::open(database.to_str().unwrap())?;
+    let event_count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM replay_events")?
+        .get_typed(0)?;
+    let digest_count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM replay_events WHERE event_type = 'world_digest'")?
+        .get_typed(0)?;
+    connection.close()?;
+    assert_eq!(
+        digest_count, 12,
+        "each island and tick must have its own anchor"
+    );
+    assert!(
+        event_count > digest_count,
+        "the replay must compare non-digest events too"
+    );
+    let source_bytes = std::fs::read(&database)?;
+
+    for threads in [1, 3] {
+        let actual = serde_json::to_value(replay_archipelago(&replay_args(&database, threads))?)?;
+        assert_eq!(actual["matched"], true);
+        assert_eq!(actual["run_id"], serde_json::to_value(manifest.run_id)?);
+        assert_eq!(actual["manifest_digest"], manifest.manifest_digest()?);
+        assert_eq!(actual["recorded_ticks"], 4);
+        assert_eq!(actual["verified_through_tick"], 4);
+        assert_eq!(actual["island_count"], 3);
+        assert_eq!(actual["checked_summaries"], 12);
+        assert_eq!(actual["checked_digest_events"], digest_count);
+        assert_eq!(actual["checked_replay_events"], event_count);
+        assert_eq!(actual["checked_migrations"], recorded["migration_count"]);
+        assert!(actual["first_divergence"].is_null());
+        assert_eq!(std::fs::read(&database)?, source_bytes);
+    }
+
+    let output = retain_cli(
+        &directory,
+        "replay",
+        recorded_cli()
+            .arg("replay-archipelago")
+            .arg(&database)
+            .args([
+                "--brain",
+                "mlp",
+                "--threads",
+                "3",
+                "--max-island-transitions",
+                "12",
+            ]),
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(actual["matched"], true);
+    assert_eq!(actual["checked_summaries"], 12);
+    assert_eq!(actual["checked_digest_events"], 12);
+    assert_eq!(actual["checked_migrations"], recorded["migration_count"]);
+    assert_eq!(std::fs::read(&database)?, source_bytes);
+    Ok(())
+}
+
+#[test]
+fn recorded_archipelago_replay_reports_the_first_changed_scientific_observation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = retained_directory("archipelago-replay-divergence-")?;
+    let (database, _) = recorded_replay_fixture(&directory)?;
+    let original = std::fs::read(&database)?;
+    for (name, tick, island) in [
+        ("summary", 3_u64, Some(1_u32)),
+        ("digest", 3, Some(1)),
+        ("action", 3, Some(1)),
+        ("migration", 4, None),
+    ] {
+        let changed = directory.join(format!("{name}.sqlite"));
+        std::fs::copy(&database, &changed)?;
+        let connection = Connection::open(changed.to_str().unwrap())?;
+        match name {
+            "summary" => {
+                let previous: i64 = connection
+                    .query_row(
+                        "SELECT agent_count FROM tick_summaries WHERE island_id = 1 AND tick = 3",
+                    )?
+                    .get_typed(0)?;
+                connection.execute_with_params(
+                    "UPDATE tick_summaries SET agent_count = ?1 WHERE island_id = 1 AND tick = 3",
+                    &[(previous + 1).into()],
+                )?;
+                let actual: i64 = connection
+                    .query_row(
+                        "SELECT agent_count FROM tick_summaries WHERE island_id = 1 AND tick = 3",
+                    )?
+                    .get_typed(0)?;
+                assert_eq!(actual, previous + 1);
+            }
+            "digest" | "action" => {
+                let event_type = if name == "digest" {
+                    "world_digest"
+                } else {
+                    "action"
+                };
+                let row = connection.query_row_with_params(
+                    "SELECT seq, payload FROM replay_events
+                     WHERE island_id = 1 AND tick = 3 AND event_type = ?1
+                     ORDER BY seq ASC LIMIT 1",
+                    &[event_type.into()],
+                )?;
+                let sequence: i64 = row.get_typed(0)?;
+                let previous: String = row.get_typed(1)?;
+                let mut payload: serde_json::Value = serde_json::from_str(&previous)?;
+                if name == "digest" {
+                    payload["overall"] = if payload["overall"] == "0000000000000000" {
+                        "1111111111111111".into()
+                    } else {
+                        "0000000000000000".into()
+                    };
+                } else {
+                    payload["left_wheel"] = if payload["left_wheel"].as_f64() == Some(0.0) {
+                        0.25.into()
+                    } else {
+                        0.0.into()
+                    };
+                }
+                let changed_payload = serde_json::to_string(&payload)?;
+                assert_ne!(changed_payload, previous);
+                connection.execute_with_params(
+                    "UPDATE replay_events SET payload = ?1
+                     WHERE island_id = 1 AND tick = 3 AND seq = ?2",
+                    &[changed_payload.clone().into(), sequence.into()],
+                )?;
+                let actual: String = connection
+                    .query_row_with_params(
+                        "SELECT payload FROM replay_events WHERE island_id = 1 AND tick = 3 AND seq = ?1",
+                        &[sequence.into()],
+                    )?
+                    .get_typed(0)?;
+                assert_eq!(actual, changed_payload);
+            }
+            "migration" => {
+                let previous: i64 = connection
+                    .query_row("SELECT agent_uid_to FROM migrations WHERE tick = 4 AND seq = 0")?
+                    .get_typed(0)?;
+                connection.execute_with_params(
+                    "UPDATE migrations SET agent_uid_to = ?1 WHERE tick = 4 AND seq = 0",
+                    &[(previous + 1_000_000).into()],
+                )?;
+                let actual: i64 = connection
+                    .query_row("SELECT agent_uid_to FROM migrations WHERE tick = 4 AND seq = 0")?
+                    .get_typed(0)?;
+                assert_eq!(actual, previous + 1_000_000);
+            }
+            _ => unreachable!("fixed mutation cases"),
+        }
+        connection.close()?;
+        let changed_bytes = std::fs::read(&changed)?;
+        assert_ne!(changed_bytes, original);
+        let actual = serde_json::to_value(replay_archipelago(&replay_args(&changed, 1))?)?;
+        assert_eq!(actual["matched"], false, "{name} was not detected");
+        assert_eq!(actual["verified_through_tick"], tick - 1, "{name}");
+        let first = &actual["first_divergence"];
+        assert_eq!(first["tick"], tick, "{name}");
+        if let Some(island) = island {
+            assert_eq!(first["island_id"], island, "{name}");
+        }
+        let component = first["component"]
+            .as_str()
+            .expect("typed divergence component");
+        assert!(
+            match name {
+                "summary" => component.contains("summary"),
+                "digest" => component.contains("digest") || component.contains("replay"),
+                "action" => component.contains("replay"),
+                "migration" => component.contains("migration"),
+                _ => false,
+            },
+            "{name} was classified as {component}"
+        );
+        assert_ne!(first["expected"], first["actual"], "{name}");
+        let recent = first["recent_migrations"]
+            .as_array()
+            .expect("migration context");
+        assert!(
+            !recent.is_empty() && recent.len() <= 3,
+            "{name}: {recent:?}"
+        );
+        assert!(
+            recent
+                .iter()
+                .all(|movement| movement["tick"].as_u64().unwrap() <= tick)
+        );
+        assert_eq!(
+            std::fs::read(&changed)?,
+            changed_bytes,
+            "{name} rewrote its evidence"
+        );
+
+        if name == "digest" {
+            let output = retain_cli(
+                &directory,
+                "divergence-cli",
+                recorded_cli()
+                    .arg("replay-archipelago")
+                    .arg(&changed)
+                    .args(["--brain", "mlp", "--threads", "1"]),
+            )?;
+            assert!(
+                !output.status.success(),
+                "CLI accepted an observed digest difference"
+            );
+            let reported: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(reported["matched"], false);
+            assert_eq!(reported["first_divergence"]["tick"], 3);
+            assert_eq!(reported["first_divergence"]["island_id"], 1);
+            assert_eq!(std::fs::read(&changed)?, changed_bytes);
+        }
+        assert_eq!(std::fs::read(&database)?, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn recorded_archipelago_replay_refuses_incomplete_scope_and_incoherent_manifest()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = retained_directory("archipelago-replay-refusals-")?;
+    let (database, _) = recorded_replay_fixture(&directory)?;
+    let original = std::fs::read(&database)?;
+
+    for (name, mutation, observation, expected) in [
+        (
+            "missing-summary",
+            "DELETE FROM tick_summaries WHERE island_id = 1 AND tick = 2",
+            "SELECT COUNT(*) FROM tick_summaries WHERE island_id = 1 AND tick = 2",
+            0_i64,
+        ),
+        (
+            "missing-digest",
+            "DELETE FROM replay_events WHERE island_id = 1 AND tick = 2 AND event_type = 'world_digest'",
+            "SELECT COUNT(*) FROM replay_events WHERE event_type = 'world_digest'",
+            11,
+        ),
+        (
+            "foreign-island",
+            "UPDATE replay_events SET island_id = 99 WHERE island_id = 1 AND tick = 3 AND event_type = 'world_digest'",
+            "SELECT COUNT(*) FROM replay_events WHERE island_id = 99",
+            1,
+        ),
+        (
+            "malformed-event",
+            "UPDATE replay_events SET payload = '{' WHERE island_id = 1 AND tick = 3 AND event_type = 'world_digest'",
+            "SELECT COUNT(*) FROM replay_events WHERE payload = '{'",
+            1,
+        ),
+    ] {
+        let changed = directory.join(format!("{name}.sqlite"));
+        std::fs::copy(&database, &changed)?;
+        let connection = Connection::open(changed.to_str().unwrap())?;
+        connection.execute(mutation)?;
+        assert_eq!(
+            connection.query_row(observation)?.get_typed::<i64>(0)?,
+            expected
+        );
+        connection.close()?;
+        let changed_bytes = std::fs::read(&changed)?;
+        let result = replay_archipelago(&replay_args(&changed, 1));
+        assert!(
+            result.is_err(),
+            "{name} must refuse incomplete or malformed evidence"
+        );
+        assert_eq!(std::fs::read(changed)?, changed_bytes);
+    }
+
+    for name in [
+        "missing-archipelago",
+        "unknown-schema",
+        "wrong-summary-phase",
+        "wrong-root-seed",
+    ] {
+        let changed = directory.join(format!("{name}.sqlite"));
+        std::fs::copy(&database, &changed)?;
+        rewrite_recorded_manifest(&changed, |manifest| match name {
+            "missing-archipelago" => {
+                manifest.as_object_mut().unwrap().remove("archipelago");
+            }
+            "unknown-schema" => {
+                manifest["archipelago"]["schema"] = "scriptbots.recorded-archipelago.v999".into()
+            }
+            "wrong-summary-phase" => {
+                manifest["archipelago"]["tick_summary_phase"] = "after_migration".into()
+            }
+            "wrong-root-seed" => manifest["archipelago"]["root_seed"] = 43.into(),
+            _ => unreachable!("fixed manifest mutations"),
+        })?;
+        let changed_bytes = std::fs::read(&changed)?;
+        assert!(
+            replay_archipelago(&replay_args(&changed, 1)).is_err(),
+            "{name} must not manufacture a reproducible launch"
+        );
+        assert_eq!(std::fs::read(changed)?, changed_bytes);
+    }
+
+    let mut too_small = replay_args(&database, 1);
+    too_small.max_island_transitions = NonZeroU64::new(11).unwrap();
+    assert!(
+        replay_archipelago(&too_small).is_err(),
+        "the total island workload must be bounded"
+    );
+    let mut wrong_brain = replay_args(&database, 1);
+    wrong_brain.brain = BrainPreset::Assembly;
+    assert!(
+        replay_archipelago(&wrong_brain).is_err(),
+        "a different registry cannot replay the run"
+    );
+    let mut unknown_run = replay_args(&database, 1);
+    unknown_run.run_id = Some(RunId::new(u128::MAX));
+    assert!(replay_archipelago(&unknown_run).is_err());
+    assert_eq!(std::fs::read(&database)?, original);
+
+    let output = retain_cli(
+        &directory,
+        "bounded-cli",
+        recorded_cli()
+            .arg("replay-archipelago")
+            .arg(&database)
+            .args(["--brain", "mlp", "--max-island-transitions", "11"]),
+    )?;
+    assert!(!output.status.success());
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        assert_ne!(value["matched"], true);
+    }
+    assert_eq!(std::fs::read(&database)?, original);
+
+    let absent = directory.join("absent.sqlite");
+    let output = retain_cli(
+        &directory,
+        "absent-cli",
+        recorded_cli()
+            .arg("replay-archipelago")
+            .arg(&absent)
+            .args(["--brain", "mlp"]),
+    )?;
+    assert!(!output.status.success());
+    assert!(
+        !absent.exists(),
+        "read-only replay must not create its missing input"
+    );
+    Ok(())
+}
+
+#[test]
+fn recorded_archipelago_replay_requires_explicit_run_selection_and_ignores_foreign_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = retained_directory("archipelago-replay-run-selection-")?;
+    let (database, recorded) = recorded_replay_fixture(&directory)?;
+    let reader = StorageReader::open_finished(database.to_str().unwrap())?;
+    let source_run = reader.run_id();
+    reader.close()?;
+    let unrelated_run = RunId::new(u128::MAX - 1);
+    assert_ne!(source_run, unrelated_run);
+    let mut unrelated = Storage::append_run(
+        database.to_str().unwrap(),
+        RunManifestRecord::unattributed(unrelated_run),
+    )?;
+    unrelated.close()?;
+    let connection = Connection::open(database.to_str().unwrap())?;
+    connection.execute_with_params(
+        "INSERT INTO tick_summaries
+         (run_id, tick, epoch, closed, agent_count, births, deaths, total_energy, average_energy, average_health, island_id)
+         VALUES (?1, 9000, 0, 1, 999, 0, 0, 0.0, 0.0, 0.0, 99)",
+        &[unrelated_run.to_string().into()],
+    )?;
+    connection.close()?;
+    let source_bytes = std::fs::read(&database)?;
+    assert!(replay_archipelago(&replay_args(&database, 1)).is_err());
+    let mut args = replay_args(&database, 1);
+    args.run_id = Some(source_run);
+    let actual = serde_json::to_value(replay_archipelago(&args)?)?;
+    assert_eq!(actual["matched"], true);
+    assert_eq!(actual["run_id"], serde_json::to_value(source_run)?);
+    assert_eq!(actual["recorded_ticks"], 4);
+    assert_eq!(actual["checked_summaries"], 12);
+    assert_eq!(actual["checked_digest_events"], 12);
+    assert_eq!(actual["checked_migrations"], recorded["migration_count"]);
+    args.run_id = Some(unrelated_run);
+    assert!(
+        replay_archipelago(&args).is_err(),
+        "unattributed foreign run is not a replay source"
+    );
+    assert_eq!(std::fs::read(&database)?, source_bytes);
+
+    let output = retain_cli(
+        &directory,
+        "selected-run-cli",
+        recorded_cli()
+            .arg("replay-archipelago")
+            .arg(&database)
+            .args(["--brain", "mlp", "--run-id"])
+            .arg(source_run.to_string()),
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(actual["matched"], true);
+    assert_eq!(actual["run_id"], serde_json::to_value(source_run)?);
+    assert_eq!(std::fs::read(&database)?, source_bytes);
+    Ok(())
 }
 
 #[test]
@@ -304,7 +1020,10 @@ fn recorded_archipelago_cli_executes_the_declared_spread_or_grid_founders()
             manifest["scenario"]["population_recipe"],
             format!("{};brain=mlp", recipe.id())
         );
-        assert!(reader.archipelago_report()?.conservation_audit.passed);
+        let audit = reader.archipelago_report()?.conservation_audit;
+        assert!(!audit.passed, "a single barrier provides a baseline only");
+        assert_eq!(audit.total_ticks_checked, 0);
+        assert!(audit.breaches.is_empty());
         reader.close()?;
 
         // Birth positions are the original tick-zero observations, before motion
@@ -905,6 +1624,55 @@ fn recorded_archipelago_cli_migration_rejects_invalid_policy_without_creating_st
             "outside the configured islands",
         ),
         (
+            "custom-without-edges",
+            "3",
+            vec![
+                "--migration-interval",
+                "1",
+                "--migration-topology",
+                "custom",
+            ],
+            "at least one --migration-edge",
+        ),
+        (
+            "custom-self-edge",
+            "3",
+            vec!["--migration-interval", "1", "--migration-edge", "1:1"],
+            "two distinct islands",
+        ),
+        (
+            "custom-unknown-endpoint",
+            "3",
+            vec!["--migration-interval", "1", "--migration-edge", "0:3"],
+            "outside the configured islands",
+        ),
+        (
+            "custom-duplicate-corridor",
+            "3",
+            vec![
+                "--migration-interval",
+                "1",
+                "--migration-edge",
+                "0:2",
+                "--migration-edge",
+                "2:0",
+            ],
+            "unique and sorted",
+        ),
+        (
+            "conflicting-topology",
+            "3",
+            vec![
+                "--migration-interval",
+                "1",
+                "--migration-topology",
+                "ring",
+                "--migration-edge",
+                "0:2",
+            ],
+            "requires a custom migration topology",
+        ),
+        (
             "duplicate-overlay",
             "2",
             vec!["--island-overlay", "0:{}", "--island-overlay", "0:{}"],
@@ -992,6 +1760,16 @@ impl scriptbots_runtime::JournalPort for HarnessJournal {
 #[test]
 fn test_archipelago_report_reconstructs_and_verifies_conservation_e2e()
 -> Result<(), Box<dyn std::error::Error>> {
+    exercise_archipelago_report(false)
+}
+
+#[test]
+fn local_injections_and_migration_are_conserved_at_their_own_boundaries()
+-> Result<(), Box<dyn std::error::Error>> {
+    exercise_archipelago_report(true)
+}
+
+fn exercise_archipelago_report(with_injections: bool) -> Result<(), Box<dyn std::error::Error>> {
     const ISLANDS: u32 = 4;
     const BARRIERS: u32 = 3;
 
@@ -1008,7 +1786,11 @@ fn test_archipelago_report_reconstructs_and_verifies_conservation_e2e()
         world_height: 64,
         food_cell_size: 16,
         rng_seed: Some(0x0151_a4d0),
-        closed: true,
+        closed: !with_injections,
+        population_minimum: 0,
+        population_spawn_interval: 1,
+        population_spawn_count: 1,
+        population_crossover_chance: 0.0,
         history_capacity: 8,
         persistence_interval: 1,
         narrative_interval: 0,
@@ -1094,9 +1876,15 @@ fn test_archipelago_report_reconstructs_and_verifies_conservation_e2e()
     // =======================================================================
     let args = ReportArchipelagoArgs {
         db: db_path.clone(),
+        run_id: None,
         json: Some(json_path.clone()),
         verify_conservation: true,
     };
+
+    let collision = ReportArchipelagoArgs { json: Some(db_path.clone()), ..args.clone() };
+    let bytes_before = std::fs::read(&db_path)?;
+    assert!(run_archipelago_report(&collision).is_err());
+    assert_eq!(std::fs::read(&db_path)?, bytes_before);
 
     let pass = run_archipelago_report(&args)?;
     assert!(
@@ -1135,6 +1923,32 @@ fn test_archipelago_report_reconstructs_and_verifies_conservation_e2e()
         ISLANDS as usize
     );
     assert_eq!(reconstructed.conservation_audit.breaches.len(), 0);
+    let expected_injections = if with_injections { i64::from(ISLANDS * (BARRIERS - 1)) } else { 0 };
+    assert_eq!(reconstructed.conservation_audit.local_injections, expected_injections);
+
+    if with_injections {
+        // Re-express the final local injection at a start-of-step cohort's timestamp.
+        // Its identity was absent at the previous cut, present at the new cut, and is
+        // not the re-identified destination of a movement. Only its phase changes.
+        let conn = Connection::open(&path_str)?;
+        let uid: i64 = conn.query_row(
+            "SELECT b.agent_uid FROM births b WHERE b.island_id = 0 AND b.tick = 3
+             AND b.origin = 'injected' AND NOT EXISTS (
+                 SELECT 1 FROM migrations m WHERE m.run_id = b.run_id AND m.tick = b.tick
+                 AND m.island_id_to = b.island_id AND m.agent_uid_to = b.agent_uid
+             ) LIMIT 1",
+        )?.get_typed(0)?;
+        assert_eq!(conn.execute_with_params(
+            "UPDATE births SET tick = 2 WHERE island_id = 0 AND agent_uid = ?1",
+            &[uid.into()],
+        )?, 1);
+        conn.close()?;
+        let reader = StorageReader::open(&path_str)?;
+        let adjusted = reader.audit_archipelago_conservation()?;
+        assert!(adjusted.passed, "{adjusted:?}");
+        assert_eq!(adjusted.local_injections, expected_injections);
+        reader.close()?;
+    }
 
     // =======================================================================
     // 3. Negative control: inject a phantom death to break conservation

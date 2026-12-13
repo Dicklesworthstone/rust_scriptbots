@@ -5,14 +5,19 @@
 //! existing host while a checkpoint is being viewed.
 
 use super::*;
+use bevy::ecs::message::{MessageCursor, Messages};
+use bevy::input::keyboard::{Key as LogicalKey, KeyboardInput};
+use bevy::ui::RelativeCursorPosition;
 use scriptbots_runtime::{
     HostSessionId,
     lab_workflows::{
-        LAB_MAX_TREATMENT_PERCENT, LAB_PAGE_SIZE, LabAction, LabBranchCreationState,
-        LabBranchTreatment, LabCheckpointSaveState, LabCheckpointView, LabEventIdentity,
-        LabEventReview, LabExperimentCapabilities, LabExperimentCreationState, LabExperimentDesign,
-        LabExperimentTreatment, LabMetric, LabPanel, LabWorkflowSubmit, LabWorkflows,
-        VARIANTS_PER_PAGE, branch_report_lines, comparison_lines,
+        COMPARISONS_PER_PAGE, LAB_MAX_ARTIFACT_BYTES, LAB_MAX_TREATMENT_PERCENT, LAB_PAGE_SIZE, LabAction,
+        LabArtifactExportState, LabBranchCreationState, LabBranchTreatment, LabCheckpointSaveState,
+        LabCheckpointView, LabEventIdentity, LabEventReview, LabExperimentCapabilities,
+        LabExperimentCreationState, LabExperimentDesign, LabExperimentTreatment, LabMetric,
+        LabPanel, LabReplayReview, LabReplaySummary, LabReplayVerification, LabWorkflowSubmit,
+        LabWorkflows, VARIANTS_PER_PAGE, artifact_export_lines, branch_report_lines,
+        comparison_lines, replay_summary_lines,
     },
 };
 
@@ -33,6 +38,7 @@ enum PanelAction {
     Panel(LabPanel),
     Close,
     Workflow(LabAction),
+    EditReplayTarget,
     NarrativeOlder,
     NarrativeNewer,
     NarrativeLatest,
@@ -96,6 +102,7 @@ impl PanelRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ReviewSource {
     Checkpoint(String),
+    Replay(LabReplaySummary),
     NarrativeEvent {
         event: LabEventIdentity,
         checkpoint_id: String,
@@ -104,7 +111,7 @@ enum ReviewSource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ReviewFrame {
+pub(super) struct ReviewFrame {
     source: ReviewSource,
     tick: u64,
 }
@@ -112,14 +119,56 @@ struct ReviewFrame {
 impl ReviewFrame {
     fn heading(&self) -> &'static str {
         match &self.source {
-            ReviewSource::Checkpoint(_) => "SCRIPTBOTS  /  SAVED CHECKPOINT",
-            ReviewSource::NarrativeEvent { .. } => "SCRIPTBOTS  /  EVENT REVIEW",
+            ReviewSource::Checkpoint(_) => "Checkpoint",
+            ReviewSource::Replay(_) => "Replay",
+            ReviewSource::NarrativeEvent { .. } => "Event review",
+        }
+    }
+
+    fn return_label(&self) -> String {
+        match &self.source {
+            ReviewSource::Replay(summary) => {
+                let verification = match &summary.verification {
+                    LabReplayVerification::SavedCut => "Saved cut verified".to_owned(),
+                    LabReplayVerification::CapturedInterval {
+                        verified_through_tick,
+                        ..
+                    } => format!("Verified through tick {verified_through_tick}"),
+                };
+                format!(
+                    "Replay tick {} · {verification} · Return to live (Esc)",
+                    self.tick
+                )
+            }
+            _ => format!(
+                "{} at tick {} · Return to live (Esc)",
+                self.heading(),
+                self.tick
+            ),
         }
     }
 
     fn description(&self) -> String {
         match &self.source {
             ReviewSource::Checkpoint(id) => format!("SAVED CHECKPOINT {id} | TICK {}", self.tick),
+            ReviewSource::Replay(summary) => {
+                let verification = match &summary.verification {
+                    LabReplayVerification::SavedCut => "SAVED CUT VERIFIED".to_owned(),
+                    LabReplayVerification::CapturedInterval {
+                        verified_through_tick,
+                        ..
+                    } => {
+                        format!("VERIFIED THROUGH CAPTURED TICK {verified_through_tick}")
+                    }
+                };
+                format!(
+                    "REPLAY | TICK {} | SOURCE CHECKPOINT {} AT TICK {} | {verification} | APPLICATION SESSION {}",
+                    summary.target_tick,
+                    summary.checkpoint.checkpoint_id,
+                    summary.checkpoint.tick,
+                    summary.session_id.get(),
+                )
+            }
             ReviewSource::NarrativeEvent {
                 event,
                 checkpoint_id,
@@ -275,6 +324,8 @@ pub(super) struct LabPresentation {
     review: Option<ReviewFrame>,
     narrative: NarrativeTimeline,
     keyboard_captured: bool,
+    replay_editing: bool,
+    replay_select_all: bool,
     focus: Option<usize>,
     focus_changed: bool,
 }
@@ -292,6 +343,8 @@ impl LabPresentation {
             self.source = source;
             self.review = None;
             self.live = None;
+            self.replay_editing = false;
+            self.replay_select_all = false;
             self.narrative = NarrativeTimeline::default();
             // Revision integers are meaningful only within their source.
             state.last_applied_palette = None;
@@ -317,6 +370,38 @@ impl LabPresentation {
         self.show_history(
             ReviewSource::Checkpoint(checkpoint_id),
             snapshot,
+            state,
+            motion,
+        )
+    }
+
+    pub(super) fn show_replay_review(
+        &mut self,
+        review: LabReplayReview,
+        state: &mut SnapshotState,
+        motion: &mut AgentMotionSettings,
+    ) -> bool {
+        let summary = &review.summary;
+        if self.source != Some(summary.session_id)
+            || review.snapshot.session_id != summary.session_id
+            || review.snapshot.world.tick != summary.target_tick
+            || summary.checkpoint.tick > summary.target_tick
+            || match &summary.verification {
+                LabReplayVerification::SavedCut => summary.target_tick != summary.checkpoint.tick,
+                LabReplayVerification::CapturedInterval {
+                    verified_through_tick,
+                    ..
+                } => {
+                    summary.target_tick <= summary.checkpoint.tick
+                        || *verified_through_tick < summary.target_tick
+                }
+            }
+        {
+            return false;
+        }
+        self.show_history(
+            ReviewSource::Replay(review.summary),
+            &review.snapshot,
             state,
             motion,
         )
@@ -381,7 +466,11 @@ impl LabPresentation {
         true
     }
 
-    fn return_live(&mut self, state: &mut SnapshotState, motion: &mut AgentMotionSettings) {
+    pub(super) fn return_live(
+        &mut self,
+        state: &mut SnapshotState,
+        motion: &mut AgentMotionSettings,
+    ) {
         self.review = None;
         if let Some(live) = self.live.take() {
             motion.enabled = !live.reduced_motion;
@@ -392,12 +481,22 @@ impl LabPresentation {
         }
     }
 
-    fn change_panel(&mut self, panel: LabPanel) {
+    pub(super) fn change_panel(&mut self, panel: LabPanel) {
         if self.panel != panel {
             self.panel = panel;
+            self.replay_editing = false;
+            self.replay_select_all = false;
             self.focus = None;
             self.focus_changed = true;
         }
+    }
+
+    pub(super) fn panel(&self) -> LabPanel {
+        self.panel
+    }
+
+    pub(super) fn release_keyboard_capture(&mut self) {
+        self.keyboard_captured = false;
     }
 
     fn select_narrative(&mut self, session_id: HostSessionId, ordinal: u64) {
@@ -426,11 +525,22 @@ impl LabPresentation {
         self.review.is_some()
     }
 
+    pub(super) fn review_frame(&self) -> Option<&ReviewFrame> {
+        self.review.as_ref()
+    }
+
+    pub(super) fn replay_summary(&self) -> Option<&LabReplaySummary> {
+        match self.review_frame().map(|review| &review.source) {
+            Some(ReviewSource::Replay(summary)) => Some(summary),
+            _ => None,
+        }
+    }
+
     fn checkpoint_source_is_live(&self) -> bool {
         self.source.is_some() && self.review.is_none()
     }
 
-    fn world_controls_allowed(&self) -> bool {
+    pub(super) fn world_controls_allowed(&self) -> bool {
         self.panel == LabPanel::Inactive && self.review.is_none() && !self.keyboard_captured
     }
 
@@ -453,31 +563,32 @@ pub(super) fn camera_controls_allowed(presentation: Option<Res<LabPresentation>>
     presentation.is_none_or(|presentation| presentation.camera_controls_allowed())
 }
 
-pub(super) fn setup_panel(commands: &mut Commands, font: Handle<Font>) {
-    // Keep the historical source visible with the modal closed. This banner is
-    // a return button, so a mouse-only user cannot get stuck in saved review.
-    commands.spawn((
-        Button,
-        Node {
-            display: Display::None,
-            position_type: PositionType::Absolute,
-            left: Val::Percent(3.0),
-            right: Val::Percent(3.0),
-            bottom: Val::Px(8.0),
-            padding: UiRect::all(Val::Px(8.0)),
-            ..default()
-        },
-        GlobalZIndex(80),
-        BackgroundColor(Color::srgba(0.22, 0.16, 0.04, 0.96)),
-        Text::new("Saved checkpoint - return to live"),
-        TextFont {
-            font: font.clone(),
-            font_size: 13.0,
-            ..default()
-        },
-        TextColor(Color::srgb(1.0, 0.88, 0.57)),
-        LabReviewBanner,
-    ));
+pub(super) fn setup_panel(commands: &mut Commands, font: Handle<Font>, toolbar: Entity) {
+    // The return control participates in the dock layout above the command rail.
+    // Full source identifiers remain available in the Lab and the replay receipt.
+    let banner = commands
+        .spawn((
+            Button,
+            Node {
+                display: Display::None,
+                width: Val::Percent(100.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                ..default()
+            },
+            BorderRadius::all(Val::Px(6.0)),
+            BackgroundColor(Color::srgb(0.20, 0.15, 0.05)),
+            Text::new("Return to live (Esc)"),
+            TextLayout::new_with_linebreak(bevy::text::LineBreak::WordOrCharacter),
+            TextFont {
+                font: font.clone(),
+                font_size: 12.0,
+                ..default()
+            },
+            TextColor(Color::srgb(1.0, 0.88, 0.57)),
+            LabReviewBanner,
+        ))
+        .id();
+    commands.entity(toolbar).add_child(banner);
     let root = commands
         .spawn((
             Node {
@@ -565,9 +676,126 @@ pub(super) fn setup_panel(commands: &mut Commands, font: Handle<Font>) {
     });
 }
 
+/// Edit only the bounded replay draft, preserving the order of native text events.
+/// Optional messages keep headless presentation consumers independent of InputPlugin.
+fn replay_target_input(
+    model: &mut LabWorkflows,
+    presentation: &mut LabPresentation,
+    keys: &ButtonInput<KeyCode>,
+    keyboard: Option<&Messages<KeyboardInput>>,
+    cursor: &mut MessageCursor<KeyboardInput>,
+) {
+    let Some(keyboard) = keyboard else {
+        return;
+    };
+    let events = cursor.read(keyboard).collect::<Vec<_>>();
+    let modifier_keys = [
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::AltLeft,
+        KeyCode::AltRight,
+    ];
+    let mut modifiers = modifier_keys.map(|key| keys.pressed(key));
+    // ButtonInput describes the end of this frame. Undo this batch's modifier
+    // transitions, then replay them in order so a fast Ctrl+A, release, digit
+    // sequence behaves exactly like the same keys arriving in separate frames.
+    for event in events.iter().rev() {
+        if let Some(index) = modifier_keys.iter().position(|key| *key == event.key_code) {
+            match event.state {
+                ButtonState::Pressed if !event.repeat => modifiers[index] = false,
+                ButtonState::Released => modifiers[index] = true,
+                _ => {}
+            }
+        }
+    }
+    for event in events {
+        if let Some(index) = modifier_keys.iter().position(|key| *key == event.key_code) {
+            modifiers[index] = event.state == ButtonState::Pressed;
+        }
+        if event.state != ButtonState::Pressed
+            || !presentation.replay_editing
+            || !model.viewing_replay
+            || presentation.panel != LabPanel::Checkpoints
+        {
+            continue;
+        }
+        presentation.keyboard_captured = true;
+        let control = modifiers[0] || modifiers[1];
+        let command = modifiers[2] || modifiers[3];
+        let alt = modifiers[4] || modifiers[5];
+        if control || command {
+            if matches!(&event.logical_key, LogicalKey::Character(text) if text.eq_ignore_ascii_case("a"))
+            {
+                presentation.replay_select_all = true;
+            }
+            continue;
+        }
+        if alt {
+            continue;
+        }
+        match &event.logical_key {
+            LogicalKey::Escape | LogicalKey::Tab => {
+                presentation.replay_editing = false;
+                presentation.replay_select_all = false;
+            }
+            LogicalKey::Enter => {
+                if !event.repeat
+                    && model.can_seek_replay()
+                    && let Some(action) = model.replay_seek_action()
+                {
+                    // Dispatch at the event's actual position: a later digit in
+                    // this same input batch must invalidate this request's view.
+                    model.dispatch(action);
+                }
+                presentation.replay_select_all = false;
+            }
+            LogicalKey::Backspace => {
+                let mut text = if presentation.replay_select_all {
+                    String::new()
+                } else {
+                    model.replay_tick_text.clone()
+                };
+                if !presentation.replay_select_all {
+                    text.pop();
+                }
+                presentation.replay_select_all = false;
+                model.dispatch(LabAction::ReplayTickText(text));
+            }
+            LogicalKey::Delete => {
+                presentation.replay_select_all = false;
+                model.dispatch(LabAction::ReplayTickText(String::new()));
+            }
+            _ => {
+                let typed = event.text.as_deref().or_else(|| match &event.logical_key {
+                    LogicalKey::Character(text) => Some(text.as_str()),
+                    _ => None,
+                });
+                if let Some(typed) = typed.filter(|text| {
+                    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+                }) {
+                    let mut text = if presentation.replay_select_all {
+                        String::new()
+                    } else {
+                        model.replay_tick_text.clone()
+                    };
+                    presentation.replay_select_all = false;
+                    // Twenty-one digits cannot form a valid u64. Keep overflow
+                    // visibly invalid rather than truncating to a seekable value.
+                    text.extend(typed.chars().take(21));
+                    model.dispatch(LabAction::ReplayTickText(text));
+                }
+            }
+        }
+    }
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct LabInput<'w, 's> {
     keys: Res<'w, ButtonInput<KeyCode>>,
+    keyboard: Option<Res<'w, Messages<KeyboardInput>>>,
+    keyboard_cursor: Local<'s, MessageCursor<KeyboardInput>>,
     open: Query<'w, 's, &'static Interaction, (Changed<Interaction>, With<OpenLabButton>)>,
     rows: Query<'w, 's, (&'static LabRow, &'static Interaction), Changed<Interaction>>,
     banners: Query<'w, 's, &'static Interaction, (Changed<Interaction>, With<LabReviewBanner>)>,
@@ -586,6 +814,8 @@ pub(super) fn update(
 ) {
     let LabInput {
         keys,
+        keyboard,
+        mut keyboard_cursor,
         open,
         rows,
         banners,
@@ -599,6 +829,10 @@ pub(super) fn update(
         model.synchronize(session, presentation.panel);
     }
     model.select_event(presentation.selected_event());
+    if !model.viewing_replay || presentation.panel != LabPanel::Checkpoints {
+        presentation.replay_editing = false;
+        presentation.replay_select_all = false;
+    }
     let mut action = rows.iter().find_map(|(row, interaction)| {
         if row.enabled && *interaction == Interaction::Pressed {
             row.action.clone()
@@ -606,6 +840,29 @@ pub(super) fn update(
             None
         }
     });
+    // Activate mouse-selected editing before consuming this frame's ordered text.
+    if action == Some(PanelAction::EditReplayTarget) {
+        presentation.replay_editing = true;
+        presentation.replay_select_all = true;
+        presentation.keyboard_captured = true;
+        action = None;
+    } else if action.is_some() {
+        presentation.replay_editing = false;
+        presentation.replay_select_all = false;
+    }
+    let was_editing_replay = presentation.replay_editing;
+    replay_target_input(
+        &mut model,
+        &mut presentation,
+        &keys,
+        keyboard.as_deref(),
+        &mut keyboard_cursor,
+    );
+    if was_editing_replay && keys.just_pressed(KeyCode::Escape) {
+        presentation.replay_editing = false;
+        presentation.replay_select_all = false;
+        presentation.keyboard_captured = true;
+    }
     if open
         .iter()
         .any(|interaction| *interaction == Interaction::Pressed)
@@ -636,11 +893,15 @@ pub(super) fn update(
         action = Some(PanelAction::Workflow(LabAction::ReturnLive));
         presentation.keyboard_captured = true;
     }
-    if keys.just_pressed(KeyCode::Escape) && presentation.panel != LabPanel::Inactive {
+    if keys.just_pressed(KeyCode::Escape)
+        && presentation.panel != LabPanel::Inactive
+        && !was_editing_replay
+    {
         action = Some(PanelAction::Close);
         presentation.keyboard_captured = true;
     }
     if presentation.panel != LabPanel::Inactive
+        && (!was_editing_replay || keys.just_pressed(KeyCode::Tab))
         && let Some(ui) = ui
     {
         let choices = ui
@@ -668,7 +929,7 @@ pub(super) fn update(
             presentation.focus = Some(choices[index]);
             presentation.focus_changed = true;
         }
-        if keys.just_pressed(KeyCode::Enter) {
+        if keys.just_pressed(KeyCode::Enter) && !was_editing_replay {
             action = presentation
                 .focus
                 .and_then(|focus| ui.shown.get(focus))
@@ -680,7 +941,18 @@ pub(super) fn update(
     if let Some(action) = action {
         rig.pending_clicked_follow = None;
         rig.clicked_follow_notice = None;
+        if action != PanelAction::EditReplayTarget {
+            presentation.replay_editing = false;
+            presentation.replay_select_all = false;
+        }
         match action {
+            PanelAction::EditReplayTarget => {
+                if model.viewing_replay && presentation.panel == LabPanel::Checkpoints {
+                    presentation.replay_editing = true;
+                    presentation.replay_select_all = true;
+                    presentation.keyboard_captured = true;
+                }
+            }
             PanelAction::Panel(panel) => presentation.change_panel(panel),
             PanelAction::Close => {
                 presentation.keyboard_captured = true;
@@ -751,6 +1023,22 @@ pub(super) fn update(
             model.set_notice("Event review could not match the selected evidence or complete visual layers; the displayed world is unchanged.");
         }
     }
+    if let Some(review) = model.take_replay_review() {
+        if presentation.show_replay_review(review, &mut state, &mut motion) {
+            // Keep the replay draft open so editing and explicit step/seek remain usable.
+            presentation.keyboard_captured = true;
+            model.set_notice(
+                "Viewing the reconstructed replay target. The live owner is unchanged; edit the target to seek again or return live.",
+            );
+            rig.pending_clicked_follow = None;
+            rig.clicked_follow_notice = None;
+            rig.queue_fit(FitCommand::World);
+        } else {
+            model.set_notice(
+                "Replay source, target or visual layers no longer match; the displayed world is unchanged.",
+            );
+        }
+    }
     model.maybe_refresh();
 }
 
@@ -792,17 +1080,32 @@ fn panel_rows(model: &LabWorkflows, presentation: &LabPresentation) -> Vec<Panel
         narrative_rows(model, presentation, &mut rows);
         return rows;
     }
+    if !model.viewing_artifacts {
+        rows.push(PanelRow::workflow(
+            if model.latest_artifact_export.is_some() {
+                "Artifacts / export (previous request retained)"
+            } else {
+                "Artifacts / export"
+            },
+            LabAction::ArtifactsPage(None),
+            true,
+        ));
+    }
     if model.submit.is_none() {
         rows.push(PanelRow::text(
             "Lab services are unavailable in this launch.",
         ));
-        return rows;
+        if !model.viewing_artifacts && !model.viewing_replay {
+            return rows;
+        }
     }
     if presentation.source.is_none() {
         rows.push(PanelRow::text(
             "Waiting for an identified host publication.",
         ));
-        return rows;
+        if !model.viewing_artifacts && !model.viewing_replay {
+            return rows;
+        }
     }
     let idle = !model.is_busy();
     rows.push(PanelRow::workflow(
@@ -816,7 +1119,15 @@ fn panel_rows(model: &LabWorkflows, presentation: &LabPresentation) -> Vec<Panel
     ));
     if !idle {
         rows.push(PanelRow::workflow(
-            "Discard pending result",
+            if model
+                .latest_artifact_export
+                .as_ref()
+                .is_some_and(|export| matches!(&export.state, LabArtifactExportState::Pending))
+            {
+                "Leave pending view; export may still complete"
+            } else {
+                "Discard pending result"
+            },
             LabAction::CancelRequest,
             true,
         ));
@@ -824,10 +1135,14 @@ fn panel_rows(model: &LabWorkflows, presentation: &LabPresentation) -> Vec<Panel
     if let Some(notice) = &model.notice {
         rows.push(PanelRow::text(notice.clone()));
     }
-    match presentation.panel {
-        LabPanel::Experiments => experiment_rows(model, presentation, idle, &mut rows),
-        LabPanel::Checkpoints => checkpoint_rows(model, presentation, idle, &mut rows),
-        LabPanel::Inactive | LabPanel::Narrative => {}
+    if model.viewing_artifacts {
+        artifact_rows(model, presentation, idle, &mut rows);
+    } else {
+        match presentation.panel {
+            LabPanel::Experiments => experiment_rows(model, presentation, idle, &mut rows),
+            LabPanel::Checkpoints => checkpoint_rows(model, presentation, idle, &mut rows),
+            LabPanel::Inactive | LabPanel::Narrative => {}
+        }
     }
     // Fail visibly if future extensions outgrow the widget pool; never silently
     // omit the end of a scientific comparison or its provenance.
@@ -839,6 +1154,116 @@ fn panel_rows(model: &LabWorkflows, presentation: &LabPresentation) -> Vec<Panel
         rows.push(PanelRow::button("Close panel", PanelAction::Close, true));
     }
     rows
+}
+
+fn artifact_rows(
+    model: &LabWorkflows,
+    presentation: &LabPresentation,
+    idle: bool,
+    rows: &mut Vec<PanelRow>,
+) {
+    rows.push(PanelRow::text("ARTIFACTS / EXPORT"));
+    rows.push(PanelRow::workflow(
+        "Back to previous Lab view",
+        LabAction::BackFromArtifacts,
+        true,
+    ));
+    rows.push(PanelRow::text(
+        "All retained artifacts from this application source. Export copies one verified artifact and records its source and checksums without changing the live world.",
+    ));
+    if let Some(export) = &model.latest_artifact_export {
+        if presentation.source != Some(export.session_id) {
+            rows.push(PanelRow::text(
+                "Historical export: this request belongs to a previous application source.",
+            ));
+        }
+        rows.extend(
+            artifact_export_lines(export)
+                .into_iter()
+                .map(PanelRow::text),
+        );
+    }
+    let Some(page) = &model.artifacts else {
+        rows.push(PanelRow::text(
+            "No artifact page has been observed. Refresh when application services are available; retained export outcomes remain above.",
+        ));
+        return;
+    };
+    rows.push(PanelRow::text(format!(
+        "{} retained artifacts | export directory on the application host: {}",
+        page.total, page.export_directory,
+    )));
+    if let Some(session) = presentation.source {
+        rows.push(PanelRow::text(format!("Source session: {}", session.get())));
+    }
+    for artifact in page.items.iter().take(LAB_PAGE_SIZE) {
+        let selected = model.selected_artifact.as_ref() == Some(&artifact.artifact_id);
+        rows.push(PanelRow::workflow(
+            format!(
+                "{}{} | {} | {} bytes",
+                if selected { "Selected: " } else { "" },
+                artifact.filename,
+                artifact.artifact_id,
+                artifact.byte_size,
+            ),
+            LabAction::SelectArtifact(artifact.artifact_id.clone()),
+            true,
+        ));
+    }
+    if page.items.is_empty() {
+        rows.push(PanelRow::text(
+            "No retained artifacts are available from this source.",
+        ));
+    }
+    if let Some(artifact) = model.selected_artifact_metadata() {
+        for line in [
+            format!("Artifact: {} | {}", artifact.artifact_id, artifact.content_type),
+            format!("Source path: {}", artifact.relative_path),
+            format!("Created: {} | {} bytes", artifact.created_at_utc, artifact.byte_size),
+            format!("BLAKE3: {}", artifact.checksum_blake3),
+            format!("SHA-256: {}", artifact.checksum_sha256),
+            format!(
+                "Destination: {}",
+                std::path::Path::new(&page.export_directory)
+                    .join("<unique request ID>")
+                    .join(&artifact.filename)
+                    .display(),
+            ),
+            "A new request folder is assigned only when Export selected is pressed. It also contains export-manifest.json; existing paths are refused.".to_owned(),
+        ] {
+            rows.push(PanelRow::text(line));
+        }
+        if let Some(action) = model.export_artifact_action() {
+            rows.push(PanelRow::workflow(
+                "Export selected",
+                action,
+                model.can_export_artifact(),
+            ));
+        } else if artifact.byte_size > LAB_MAX_ARTIFACT_BYTES as u64 {
+            rows.push(PanelRow::text(format!(
+                "Export unavailable: {} bytes exceeds the {LAB_MAX_ARTIFACT_BYTES}-byte native export limit. Metadata remains inspectable.",
+                artifact.byte_size,
+            )));
+        } else {
+            rows.push(PanelRow::text(
+                "Export unavailable until the current application source and its data services are available.",
+            ));
+        }
+    } else {
+        rows.push(PanelRow::text(
+            "Select a retained artifact to review its metadata and destination.",
+        ));
+    }
+    rows.push(PanelRow::workflow(
+        "Previous artifacts",
+        LabAction::ArtifactsPage(previous_cursor(page.offset)),
+        idle && page.offset > 0,
+    ));
+    rows.push(PanelRow::workflow(
+        "Next artifacts",
+        LabAction::ArtifactsPage(page.next_cursor.clone()),
+        idle && page.next_cursor.is_some(),
+    ));
 }
 
 fn narrative_rows(model: &LabWorkflows, presentation: &LabPresentation, rows: &mut Vec<PanelRow>) {
@@ -869,7 +1294,15 @@ fn narrative_rows(model: &LabWorkflows, presentation: &LabPresentation, rows: &m
     }
     if model.is_busy() {
         rows.push(PanelRow::workflow(
-            "Discard pending review result",
+            if model
+                .latest_artifact_export
+                .as_ref()
+                .is_some_and(|export| matches!(&export.state, LabArtifactExportState::Pending))
+            {
+                "Leave pending view; export may still complete"
+            } else {
+                "Discard pending review result"
+            },
             LabAction::CancelRequest,
             true,
         ));
@@ -1404,6 +1837,30 @@ fn experiment_rows(
             ));
             return;
         };
+        if let Some(family) = &model.comparison_family {
+            rows.push(PanelRow::workflow(
+                "Back to comparison setup",
+                LabAction::ClearComparisonFamily,
+                true,
+            ));
+            rows.extend(model.comparison_family_lines().into_iter().map(PanelRow::text));
+            rows.push(PanelRow::workflow(
+                "Previous comparison rows",
+                LabAction::ComparisonFamilyPage(
+                    model.comparison_family_offset.saturating_sub(COMPARISONS_PER_PAGE),
+                ),
+                model.comparison_family_offset > 0,
+            ));
+            rows.push(PanelRow::workflow(
+                "Next comparison rows",
+                LabAction::ComparisonFamilyPage(
+                    model.comparison_family_offset.saturating_add(COMPARISONS_PER_PAGE),
+                ),
+                model.comparison_family_offset.saturating_add(COMPARISONS_PER_PAGE)
+                    < family.comparisons.len(),
+            ));
+            return;
+        }
         let summary = &batch.summary;
         rows.push(PanelRow::text(format!(
             "{} | {}\n{} / {} completed; {} failed\nPlan {} | observation generation {}",
@@ -1518,6 +1975,19 @@ fn experiment_rows(
             LabAction::Compare,
             idle && model.comparison_request().is_some(),
         ));
+        rows.push(PanelRow::text(
+            "Compare every other arm with this baseline in one jointly corrected family (up to seven challengers).",
+        ));
+        rows.push(PanelRow::workflow(
+            format!("Compare all arms: {}", model.metric.label()),
+            LabAction::CompareFamily { all_metrics: false },
+            idle && model.comparison_family_request(false).is_some(),
+        ));
+        rows.push(PanelRow::workflow(
+            "Compare all arms and all endpoints",
+            LabAction::CompareFamily { all_metrics: true },
+            idle && model.comparison_family_request(true).is_some(),
+        ));
         if let Some(comparison) = &model.comparison {
             rows.extend(comparison_lines(comparison).into_iter().map(PanelRow::text));
         }
@@ -1610,7 +2080,7 @@ fn branch_composer_rows(
             LabBranchCreationState::Created { .. } => {}
         }
         rows.push(PanelRow::text(if current_source {
-            "Retry preserves this exact saved source, treatment, horizon and request. Abandon clears the local retry only; an admitted study may still exist in the catalog."
+            "Retry preserves this exact saved source, treatment, delay, horizon and request. Abandon clears the local retry only; an admitted study may still exist in the catalog."
         } else {
             "This previous-source request cannot be retried here. Abandon clears the local retry only; an admitted study may still exist in the catalog."
         }));
@@ -1696,6 +2166,52 @@ fn branch_composer_rows(
                 .checked_add(1)
                 .is_some_and(|ticks| ticks <= capabilities.max_ticks),
     ));
+    rows.push(PanelRow::text(format!(
+        "Treatment delay: {} completed future ticks",
+        draft.intervention_delay_ticks,
+    )));
+    rows.push(PanelRow::workflow(
+        "Apply treatment one tick earlier",
+        LabAction::BranchDelay(draft.intervention_delay_ticks.saturating_sub(1)),
+        editing && draft.intervention_delay_ticks > 0,
+    ));
+    for delay in [0, 1, 10, 100, 1_000] {
+        if delay < draft.ticks {
+            rows.push(PanelRow::workflow(
+                format!(
+                    "{}{}",
+                    if draft.intervention_delay_ticks == delay {
+                        "Selected: "
+                    } else {
+                        ""
+                    },
+                    if delay == 0 {
+                        "Apply immediately".to_owned()
+                    } else {
+                        format!("Apply after {delay} future ticks")
+                    },
+                ),
+                LabAction::BranchDelay(delay),
+                editing && (delay == 0 || draft.treatment != LabBranchTreatment::Unchanged),
+            ));
+        }
+    }
+    rows.push(PanelRow::workflow(
+        "Apply treatment one tick later",
+        LabAction::BranchDelay(
+            draft
+                .intervention_delay_ticks
+                .checked_add(1)
+                .unwrap_or(draft.intervention_delay_ticks),
+        ),
+        editing
+            && draft.treatment != LabBranchTreatment::Unchanged
+            && draft
+                .intervention_delay_ticks
+                .checked_add(1)
+                .is_some_and(|delay| delay < draft.ticks),
+    ));
+    rows.push(PanelRow::text(draft.timing_description()));
     let target = draft.checkpoint.tick.checked_add(draft.ticks);
     let total_ticks = draft.treatment.branch_count().checked_mul(draft.ticks);
     rows.push(PanelRow::text(format!(
@@ -1708,7 +2224,7 @@ fn branch_composer_rows(
         total_ticks.map(|ticks| ticks.to_string()).unwrap_or_else(|| "overflow".into()),
     )));
     rows.push(PanelRow::text(
-        "Outcomes describe one saved starting state. Repeated ticks are not independent seed replicates. Any selected intervention applies at the saved boundary before its next tick.",
+        "Outcomes describe one saved starting state. Repeated ticks are not independent seed replicates. Recovery and extinction observations start at each arm's reported baseline.",
     ));
     if let Err(reason) = draft.validate(capabilities) {
         rows.push(PanelRow::text(format!("Plan needs attention: {reason}")));
@@ -1802,6 +2318,15 @@ fn checkpoint_study_rows(
                 "Requested target tick: {}. Source and target describe the plan; they are not a live progress counter.",
                 branch.target_tick,
             )));
+            rows.push(PanelRow::text(branch.intervention_tick.map_or_else(
+                || "No intervention requested; unchanged future only.".into(),
+                |tick| {
+                    format!(
+                        "Requested intervention boundary: tick {tick}, after {} future ticks.",
+                        tick - branch.source_tick
+                    )
+                },
+            )));
             rows.push(PanelRow::workflow(
                 "Request study cancellation",
                 LabAction::CancelCheckpointBranch,
@@ -1826,12 +2351,130 @@ fn checkpoint_study_rows(
     }
 }
 
+fn replay_rows(model: &LabWorkflows, presentation: &LabPresentation, rows: &mut Vec<PanelRow>) {
+    rows.push(PanelRow::text("REPLAY / SEEK"));
+    rows.push(PanelRow::workflow(
+        "Back to saved checkpoints",
+        LabAction::BackFromReplay,
+        true,
+    ));
+    rows.push(PanelRow::workflow(
+        "Return to live world",
+        LabAction::ReturnLive,
+        true,
+    ));
+    rows.push(PanelRow::text(
+        "Review an exact tick from the selected saved cut. Seeking reconstructs an independent historical view; it never steps or replaces the live owner.",
+    ));
+    let Some(checkpoint) = &model.replay_checkpoint else {
+        rows.push(PanelRow::text(
+            "Select a saved checkpoint before opening replay.",
+        ));
+        return;
+    };
+    rows.push(PanelRow::text(format!(
+        "Source checkpoint {} | saved tick {} | {} agents | {} bytes",
+        checkpoint.checkpoint_id, checkpoint.tick, checkpoint.agent_count, checkpoint.byte_size,
+    )));
+    rows.push(PanelRow::text(format!(
+        "Saved world digest: {}",
+        checkpoint.world_digest,
+    )));
+    if let Some(capabilities) = &model.replay_capabilities {
+        rows.push(PanelRow::text(format!(
+            "Application session {} | observed live tick {} | maximum saved-cut-to-current verification interval {} ticks",
+            capabilities.session_id.get(),
+            capabilities.observed_tick,
+            capabilities.max_verification_ticks,
+        )));
+    } else {
+        rows.push(PanelRow::text(
+            "Replay bounds have not arrived. Refresh to observe this application's current tick and verification limit.",
+        ));
+    }
+    rows.push(PanelRow::button(
+        format!(
+            "Target tick: {}{}",
+            if model.replay_tick_text.is_empty() {
+                "(type decimal digits)"
+            } else {
+                &model.replay_tick_text
+            },
+            if presentation.replay_editing {
+                if presentation.replay_select_all {
+                    " [selected: type to replace]"
+                } else {
+                    " [editing]"
+                }
+            } else {
+                " [click or select to edit]"
+            },
+        ),
+        PanelAction::EditReplayTarget,
+        true,
+    ));
+    rows.push(PanelRow::text(
+        "Activate Target tick and type the exact number. Enter seeks; Backspace edits; Delete or Clear empties; Ctrl+A selects all; Escape leaves editing. Tab returns to panel navigation.",
+    ));
+    for (label, delta) in [
+        ("−10 ticks", -10_i64),
+        ("−1 tick", -1),
+        ("+1 tick", 1),
+        ("+10 ticks", 10),
+    ] {
+        rows.push(PanelRow::workflow(
+            label,
+            LabAction::ReplayStep(delta),
+            model.parsed_replay_tick().is_some_and(|tick| {
+                tick.checked_add_signed(delta)
+                    .is_some_and(|next| next >= checkpoint.tick)
+            }),
+        ));
+    }
+    rows.push(PanelRow::workflow(
+        "Clear target",
+        LabAction::ReplayTickText(String::new()),
+        true,
+    ));
+    if let Some(action) = model.replay_seek_action() {
+        rows.push(PanelRow::workflow(
+            "Seek exact tick",
+            action,
+            model.can_seek_replay(),
+        ));
+    }
+    if model.parsed_replay_tick().is_none() {
+        rows.push(PanelRow::text(
+            "Invalid target: enter one unsigned 64-bit decimal tick (0 through 18446744073709551615).",
+        ));
+    } else if model.replay_seek_action().is_none() {
+        rows.push(PanelRow::text(
+            "Seek unavailable: the target must be at or after the saved cut. A later tick needs current replay bounds, a target no later than the observed live tick, and the whole saved-cut-to-current interval within the displayed limit.",
+        ));
+    }
+    rows.push(PanelRow::text(
+        "The saved tick verifies the saved cut alone. A later target is published only after replay matches the captured-current scientific digest. This does not locate a first divergent tick or provide a per-tick oracle.",
+    ));
+    if let Some(summary) = &model.replay_summary {
+        rows.push(PanelRow::text("Last verified review"));
+        rows.extend(
+            replay_summary_lines(summary)
+                .into_iter()
+                .map(PanelRow::text),
+        );
+    }
+}
+
 fn checkpoint_rows(
     model: &LabWorkflows,
     presentation: &LabPresentation,
     idle: bool,
     rows: &mut Vec<PanelRow>,
 ) {
+    if model.viewing_replay {
+        replay_rows(model, presentation, rows);
+        return;
+    }
     if model.checkpoint_view != LabCheckpointView::SavedCuts {
         checkpoint_study_rows(model, presentation, idle, rows);
         return;
@@ -1903,6 +2546,11 @@ fn checkpoint_rows(
         "Review selected checkpoint in world",
         LabAction::ReviewCheckpoint,
         idle && model.selected_checkpoint_metadata().is_some(),
+    ));
+    rows.push(PanelRow::workflow(
+        "Replay / seek from selected checkpoint",
+        LabAction::OpenReplay,
+        model.selected_checkpoint_metadata().is_some(),
     ));
     rows.push(PanelRow::workflow(
         "Configure a checkpoint study",
@@ -2024,14 +2672,14 @@ pub(super) fn refresh_panel(
                 presentation
                     .review
                     .as_ref()
-                    .map_or("SCRIPTBOTS  /  LIVE WORLD", ReviewFrame::heading)
+                    .map_or("Live world", ReviewFrame::heading)
                     .into(),
             );
         }
     }
     for entity in &banners {
         if let Ok(mut node) = nodes.get_mut(entity) {
-            let display = if presentation.review.is_some() {
+            let display = if !open && presentation.review.is_some() {
                 Display::Flex
             } else {
                 Display::None
@@ -2041,13 +2689,7 @@ pub(super) fn refresh_panel(
             }
         }
         if let (Some(review), Ok(mut text)) = (&presentation.review, texts.get_mut(entity)) {
-            set_hud_text_if_changed(
-                &mut text,
-                format!(
-                    "{} | Live world continues separately. Click here or press Escape to return live.",
-                    review.description(),
-                ),
-            );
+            set_hud_text_if_changed(&mut text, review.return_label());
         }
     }
     let desired = if open {
@@ -2179,6 +2821,860 @@ mod tests {
         frame.revision = tick;
         motion_test_source(&mut frame);
         frame
+    }
+
+    #[test]
+    fn replay_controls_accept_ordered_exact_ticks_and_preserve_the_displayed_world() {
+        use scriptbots_runtime::lab_workflows::LabReplayCapabilities;
+
+        let frame = |tick: u64| {
+            let mut world = WorldState::new(scriptbots_core::ScriptBotsConfig {
+                rng_seed: Some(17),
+                world_width: 80,
+                world_height: 80,
+                food_cell_size: 40,
+                population_minimum: 0,
+                population_spawn_interval: 0,
+                persistence_interval: 0,
+                closed: true,
+                ..default()
+            })
+            .unwrap();
+            for _ in 0..tick {
+                world.step().unwrap();
+            }
+            let digest = world.world_digest_v1().unwrap().overall;
+            let snapshot = HostCore::new(
+                HostSessionId::new(717),
+                world,
+                HostCoreOptions {
+                    capture_agent_visuals: true,
+                    ..default()
+                },
+            )
+            .unwrap()
+            .latest_snapshot();
+            (snapshot, digest)
+        };
+        let (saved, saved_digest) = frame(0);
+        let (target_twelve, _) = frame(12);
+        let (target_thirteen, _) = frame(13);
+        let (live, live_digest) = frame(20);
+        let (newest, _) = frame(21);
+        let session = live.session_id;
+        let checkpoint = LabCheckpoint {
+            checkpoint_id: "replay-saved-source".into(),
+            tick: 0,
+            agent_count: saved.world.agents.len(),
+            byte_size: 64,
+            world_digest: saved_digest,
+        };
+        let selected = checkpoint.clone();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        let (started, observed) = mpsc::channel();
+        let (release, released) = mpsc::channel::<bool>();
+        let released = Mutex::new(released);
+        // Explicit service double around real host publications: this exercises the
+        // shipped ECS input/projection path, not replay science or hardware pixels.
+        let provider: LabWorkflowSubmit = Arc::new(move |request| {
+            Ok(match request {
+                LabWorkflowRequest::ListCheckpoints { .. } => {
+                    LabWorkflowResponse::Checkpoints(LabCheckpointPage {
+                        items: vec![selected.clone()],
+                        total: 1,
+                        offset: 0,
+                        next_cursor: None,
+                        retained_bytes: 64,
+                        max_bytes: 1_024,
+                    })
+                }
+                LabWorkflowRequest::ReplayCapabilities => {
+                    LabWorkflowResponse::ReplayCapabilities(LabReplayCapabilities {
+                        session_id: session,
+                        observed_tick: 20,
+                        max_verification_ticks: 32,
+                    })
+                }
+                request @ LabWorkflowRequest::ReviewReplay { .. } => {
+                    recorded.lock().unwrap().push(request.clone());
+                    started.send(()).unwrap();
+                    if !released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap()
+                    {
+                        return Err(
+                            "Replay differs from the captured-current scientific digest; earliest divergent tick is unknown."
+                                .into(),
+                        );
+                    }
+                    let LabWorkflowRequest::ReviewReplay {
+                        session_id,
+                        checkpoint,
+                        target_tick,
+                    } = request
+                    else {
+                        unreachable!("matched replay request")
+                    };
+                    let snapshot = match target_tick {
+                        12 => Arc::clone(&target_twelve),
+                        13 => Arc::clone(&target_thirteen),
+                        other => panic!("unexpected requested target {other}"),
+                    };
+                    LabWorkflowResponse::ReplayFrame(LabReplayReview {
+                        summary: LabReplaySummary {
+                            session_id,
+                            checkpoint,
+                            target_tick,
+                            verification: LabReplayVerification::CapturedInterval {
+                                verified_through_tick: 20,
+                                captured_current_digest: live_digest.clone(),
+                            },
+                        },
+                        snapshot,
+                    })
+                }
+                other => panic!("unexpected replay UI request: {other:?}"),
+            })
+        });
+        let mut presentation = LabPresentation {
+            panel: LabPanel::Checkpoints,
+            ..default()
+        };
+        let mut state = SnapshotState::default();
+        let mut motion = AgentMotionSettings { enabled: true };
+        presentation.receive_live(
+            WorldSnapshot::from_snapshot(&live).unwrap(),
+            &mut state,
+            &mut motion,
+        );
+        presentation.source_changed = false;
+        let mut model = consumer(Some(provider));
+        model.synchronize(session, LabPanel::Checkpoints);
+        let mut app = App::new();
+        app.insert_non_send_resource(model)
+            .insert_resource(presentation)
+            .insert_resource(state)
+            .insert_resource(motion)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<CameraRig>()
+            .add_message::<KeyboardInput>()
+            .add_systems(Update, update);
+        let window = app.world_mut().spawn_empty().id();
+        let button = app
+            .world_mut()
+            .spawn((LabRow::default(), Interaction::None))
+            .id();
+        let press = |app: &mut App, action: PanelAction| {
+            let row = panel_rows(
+                app.world().non_send_resource::<LabWorkflows>(),
+                app.world().resource::<LabPresentation>(),
+            )
+            .into_iter()
+            .find(|row| row.action.as_ref() == Some(&action))
+            .expect("production replay control");
+            assert!(row.enabled, "enabled replay control: {}", row.text);
+            app.world_mut().entity_mut(button).insert((
+                LabRow {
+                    index: 0,
+                    action: row.action,
+                    enabled: row.enabled,
+                },
+                Interaction::Pressed,
+            ));
+            app.update();
+            app.world_mut().entity_mut(button).insert(Interaction::None);
+        };
+        let type_digits = |app: &mut App, digits: &str| {
+            {
+                let mut messages = app.world_mut().resource_mut::<Messages<KeyboardInput>>();
+                for byte in digits.bytes() {
+                    let physical = [
+                        KeyCode::Digit0,
+                        KeyCode::Digit1,
+                        KeyCode::Digit2,
+                        KeyCode::Digit3,
+                        KeyCode::Digit4,
+                        KeyCode::Digit5,
+                        KeyCode::Digit6,
+                        KeyCode::Digit7,
+                        KeyCode::Digit8,
+                        KeyCode::Digit9,
+                    ][usize::from(byte - b'0')];
+                    let text = char::from(byte).to_string();
+                    messages.write(KeyboardInput {
+                        key_code: physical,
+                        logical_key: LogicalKey::Character(text.clone().into()),
+                        state: ButtonState::Pressed,
+                        text: Some(text.into()),
+                        repeat: false,
+                        window,
+                    });
+                }
+            }
+            // All digits arrive before one update, so a render-captured buffer
+            // would lose all but the final digit and fail this real input path.
+            app.update();
+        };
+        let key = |app: &mut App, logical_key: LogicalKey, key_code: KeyCode| {
+            app.world_mut()
+                .resource_mut::<Messages<KeyboardInput>>()
+                .write(KeyboardInput {
+                    key_code,
+                    logical_key,
+                    state: ButtonState::Pressed,
+                    text: None,
+                    repeat: false,
+                    window,
+                });
+            app.update();
+        };
+        let wait_idle = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.update();
+                if !app.world().non_send_resource::<LabWorkflows>().is_busy() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "native replay worker deadline");
+                std::thread::yield_now();
+            }
+        };
+        wait_idle(&mut app);
+        press(
+            &mut app,
+            PanelAction::Workflow(LabAction::SelectCheckpoint(
+                checkpoint.checkpoint_id.clone(),
+            )),
+        );
+        press(&mut app, PanelAction::Workflow(LabAction::OpenReplay));
+        wait_idle(&mut app);
+        press(&mut app, PanelAction::EditReplayTarget);
+        type_digits(&mut app, "18446744073709551616");
+        assert_eq!(
+            app.world()
+                .non_send_resource::<LabWorkflows>()
+                .replay_tick_text,
+            "18446744073709551616",
+        );
+        assert!(
+            !app.world()
+                .non_send_resource::<LabWorkflows>()
+                .can_seek_replay()
+        );
+        key(&mut app, LogicalKey::Enter, KeyCode::Enter);
+        assert!(calls.lock().unwrap().is_empty(), "overflow cannot seek");
+        key(&mut app, LogicalKey::Delete, KeyCode::Delete);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ControlLeft);
+        {
+            let mut messages = app.world_mut().resource_mut::<Messages<KeyboardInput>>();
+            for (key_code, logical_key, text) in [
+                (
+                    KeyCode::Digit7,
+                    LogicalKey::Character("7".into()),
+                    Some("7".into()),
+                ),
+                (KeyCode::ControlLeft, LogicalKey::Control, None),
+            ] {
+                messages.write(KeyboardInput {
+                    key_code,
+                    logical_key,
+                    state: ButtonState::Pressed,
+                    text,
+                    repeat: false,
+                    window,
+                });
+            }
+        }
+        app.update();
+        assert_eq!(
+            app.world()
+                .non_send_resource::<LabWorkflows>()
+                .replay_tick_text,
+            "7",
+            "a modifier pressed later in the same batch must not suppress an earlier digit",
+        );
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        {
+            let mut messages = app.world_mut().resource_mut::<Messages<KeyboardInput>>();
+            for (key_code, logical_key, state, text) in [
+                (
+                    KeyCode::ControlLeft,
+                    LogicalKey::Control,
+                    ButtonState::Released,
+                    None,
+                ),
+                (
+                    KeyCode::ControlLeft,
+                    LogicalKey::Control,
+                    ButtonState::Pressed,
+                    None,
+                ),
+                (
+                    KeyCode::KeyA,
+                    LogicalKey::Character("a".into()),
+                    ButtonState::Pressed,
+                    Some("a".into()),
+                ),
+                (
+                    KeyCode::ControlLeft,
+                    LogicalKey::Control,
+                    ButtonState::Released,
+                    None,
+                ),
+                (
+                    KeyCode::Digit1,
+                    LogicalKey::Character("1".into()),
+                    ButtonState::Pressed,
+                    Some("1".into()),
+                ),
+                (
+                    KeyCode::Digit2,
+                    LogicalKey::Character("2".into()),
+                    ButtonState::Pressed,
+                    Some("2".into()),
+                ),
+            ] {
+                messages.write(KeyboardInput {
+                    key_code,
+                    logical_key,
+                    state,
+                    text,
+                    repeat: false,
+                    window,
+                });
+            }
+        }
+        app.update();
+        assert_eq!(
+            app.world()
+                .non_send_resource::<LabWorkflows>()
+                .parsed_replay_tick(),
+            Some(12),
+            "ordered Ctrl+A, release, and digits replace the exact current draft",
+        );
+        let return_live_row = panel_rows(
+            app.world().non_send_resource::<LabWorkflows>(),
+            app.world().resource::<LabPresentation>(),
+        )
+        .into_iter()
+        .find(|row| row.action == Some(PanelAction::Workflow(LabAction::ReturnLive)))
+        .expect("production return-live row");
+        app.insert_resource(LabUi {
+            rows: Vec::new(),
+            shown: vec![return_live_row],
+        });
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::Enter);
+            keys.press(KeyCode::Tab);
+        }
+        {
+            let mut messages = app.world_mut().resource_mut::<Messages<KeyboardInput>>();
+            for (logical_key, key_code) in [
+                (LogicalKey::Enter, KeyCode::Enter),
+                (LogicalKey::Tab, KeyCode::Tab),
+            ] {
+                messages.write(KeyboardInput {
+                    key_code,
+                    logical_key,
+                    state: ButtonState::Pressed,
+                    text: None,
+                    repeat: false,
+                    window,
+                });
+            }
+        }
+        app.update();
+        app.insert_resource(ButtonInput::<KeyCode>::default());
+        assert_eq!(app.world().resource::<LabPresentation>().focus, Some(0));
+        // Enter belonged to the editor before Tab moved panel focus. It must
+        // not activate the newly focused Return Live row and cancel this seek.
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(app.world().non_send_resource::<LabWorkflows>().is_busy());
+        release.send(true).unwrap();
+        wait_idle(&mut app);
+        let presentation = app.world().resource::<LabPresentation>();
+        assert_eq!(presentation.review.as_ref().unwrap().tick, 12);
+        assert!(
+            presentation
+                .review
+                .as_ref()
+                .unwrap()
+                .description()
+                .contains("VERIFIED THROUGH CAPTURED TICK 20",)
+        );
+        assert_eq!(presentation.panel, LabPanel::Checkpoints);
+        assert!(
+            app.world()
+                .non_send_resource::<LabWorkflows>()
+                .viewing_replay
+        );
+        assert_eq!(
+            app.world()
+                .resource::<SnapshotState>()
+                .latest
+                .as_ref()
+                .unwrap()
+                .tick,
+            12
+        );
+        assert!(
+            app.world()
+                .resource::<SnapshotState>()
+                .latest
+                .as_ref()
+                .unwrap()
+                .owner_source
+                .is_none()
+        );
+        assert!(!app.world().resource::<AgentMotionSettings>().enabled);
+        let rows = panel_rows(
+            app.world().non_send_resource::<LabWorkflows>(),
+            presentation,
+        );
+        assert!(rows.len() <= MAX_PANEL_ROWS);
+        assert!(rows.iter().any(|row| row.text == "Last verified review"));
+        assert!(
+            rows.iter()
+                .any(|row| row.text.contains("captured current tick 20"))
+        );
+
+        press(&mut app, PanelAction::Workflow(LabAction::ReplayStep(1)));
+        let seek = app
+            .world()
+            .non_send_resource::<LabWorkflows>()
+            .replay_seek_action()
+            .unwrap();
+        press(&mut app, PanelAction::Workflow(seek));
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        press(&mut app, PanelAction::EditReplayTarget);
+        type_digits(&mut app, "14");
+        assert!(app.world().non_send_resource::<LabWorkflows>().is_busy());
+        release.send(true).unwrap();
+        wait_idle(&mut app);
+        assert_eq!(
+            app.world()
+                .resource::<SnapshotState>()
+                .latest
+                .as_ref()
+                .unwrap()
+                .tick,
+            12
+        );
+        assert_eq!(
+            app.world()
+                .non_send_resource::<LabWorkflows>()
+                .replay_summary
+                .as_ref()
+                .unwrap()
+                .target_tick,
+            12
+        );
+
+        press(&mut app, PanelAction::EditReplayTarget);
+        type_digits(&mut app, "13");
+        key(&mut app, LogicalKey::Enter, KeyCode::Enter);
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(false).unwrap();
+        wait_idle(&mut app);
+        assert_eq!(
+            app.world()
+                .resource::<SnapshotState>()
+                .latest
+                .as_ref()
+                .unwrap()
+                .tick,
+            12
+        );
+        assert!(
+            panel_rows(
+                app.world().non_send_resource::<LabWorkflows>(),
+                app.world().resource::<LabPresentation>(),
+            )
+            .iter()
+            .any(|row| row.text.contains("earliest divergent tick is unknown"))
+        );
+
+        key(&mut app, LogicalKey::Enter, KeyCode::Enter);
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.world_mut()
+            .resource_scope(|world, mut presentation: Mut<LabPresentation>| {
+                world.resource_scope(|world, mut state: Mut<SnapshotState>| {
+                    let mut motion = world.resource_mut::<AgentMotionSettings>();
+                    presentation.receive_live(
+                        WorldSnapshot::from_snapshot(&newest).unwrap(),
+                        &mut state,
+                        &mut motion,
+                    );
+                });
+            });
+        press(&mut app, PanelAction::Workflow(LabAction::ReturnLive));
+        assert_eq!(
+            app.world()
+                .resource::<SnapshotState>()
+                .latest
+                .as_ref()
+                .unwrap()
+                .tick,
+            21
+        );
+        assert!(app.world().resource::<LabPresentation>().review.is_none());
+        assert!(app.world().non_send_resource::<LabWorkflows>().is_busy());
+        release.send(true).unwrap();
+        wait_idle(&mut app);
+        assert_eq!(
+            app.world()
+                .resource::<SnapshotState>()
+                .latest
+                .as_ref()
+                .unwrap()
+                .tick,
+            21
+        );
+        assert!(
+            app.world()
+                .resource::<SnapshotState>()
+                .latest
+                .as_ref()
+                .unwrap()
+                .owner_source
+                .is_some()
+        );
+        assert!(
+            app.world()
+                .non_send_resource::<LabWorkflows>()
+                .viewing_replay
+        );
+        assert_eq!(calls.lock().unwrap().len(), 4);
+        assert!(matches!(
+            &calls.lock().unwrap()[0],
+            LabWorkflowRequest::ReviewReplay { session_id, checkpoint: observed, target_tick: 12 }
+                if *session_id == session && observed == &checkpoint
+        ));
+    }
+
+    #[test]
+    fn artifact_panel_routes_frozen_exports_and_retains_late_historical_receipts() {
+        use scriptbots_runtime::lab_workflows::{
+            LabArtifact, LabArtifactExportReceipt, LabArtifactPage,
+        };
+        use std::time::{Duration, Instant};
+
+        let mut presentation = LabPresentation {
+            panel: LabPanel::Experiments,
+            ..default()
+        };
+        let mut state = SnapshotState::default();
+        let mut motion = AgentMotionSettings { enabled: true };
+        presentation.receive_live(live_frame(12), &mut state, &mut motion);
+        presentation.source_changed = false;
+        let session = presentation.source.unwrap();
+        let directory = std::env::temp_dir()
+            .join("scriptbots-bevy-artifact-ui-test")
+            .to_string_lossy()
+            .into_owned();
+        let items = (0..LAB_PAGE_SIZE)
+            .map(|index| LabArtifact {
+                artifact_id: format!("artifact-{index}"),
+                filename: format!("report-{index}.json"),
+                content_type: "application/json".into(),
+                byte_size: if index + 1 == LAB_PAGE_SIZE {
+                    LAB_MAX_ARTIFACT_BYTES as u64 + 1
+                } else {
+                    3
+                },
+                checksum_blake3: "a".repeat(64),
+                checksum_sha256: "b".repeat(64),
+                created_at_utc: "2026-11-23T00:00:00Z".into(),
+                relative_path: format!("run-42/report-{index}.json"),
+            })
+            .collect::<Vec<_>>();
+        let expected = items[0].clone();
+        let page = LabArtifactPage {
+            items,
+            total: LAB_PAGE_SIZE + 1,
+            offset: 0,
+            next_cursor: Some(LAB_PAGE_SIZE.to_string()),
+            export_directory: directory.clone(),
+        };
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let (started, observed) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let released = std::sync::Mutex::new(released);
+        // Explicit application-service double: this checks native UI routing and
+        // retained worker evidence, not filesystem durability or GPU rendering.
+        let mut model = consumer(Some(Arc::new(move |request| {
+            Ok(match request {
+                LabWorkflowRequest::ListExperiments { .. } => {
+                    LabWorkflowResponse::Experiments(LabExperimentPage {
+                        items: Vec::new(),
+                        total: 0,
+                        offset: 0,
+                        next_cursor: None,
+                        reserved_run_slots: 0,
+                        max_run_slots: 1,
+                    })
+                }
+                LabWorkflowRequest::ListArtifacts { cursor } => {
+                    assert!(cursor.is_none());
+                    LabWorkflowResponse::Artifacts(page.clone())
+                }
+                request @ LabWorkflowRequest::ExportArtifact { .. } => {
+                    recorded.lock().unwrap().push(request.clone());
+                    started.send(()).unwrap();
+                    match released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                    {
+                        Ok(true) => {}
+                        Ok(false) => return Err("export readback checksum mismatch".into()),
+                        Err(error) => return Err(format!("test release unavailable: {error}")),
+                    }
+                    let LabWorkflowRequest::ExportArtifact {
+                        request_id,
+                        session_id,
+                        artifact,
+                        export_directory,
+                    } = request
+                    else {
+                        unreachable!("matched export request")
+                    };
+                    let capsule = std::path::Path::new(&export_directory).join(&request_id);
+                    LabWorkflowResponse::ArtifactExported(LabArtifactExportReceipt {
+                        output_path: capsule
+                            .join(&artifact.filename)
+                            .to_string_lossy()
+                            .into_owned(),
+                        manifest_path: capsule
+                            .join("export-manifest.json")
+                            .to_string_lossy()
+                            .into_owned(),
+                        request_id,
+                        session_id,
+                        artifact,
+                        export_directory,
+                    })
+                }
+                other => panic!("unexpected artifact UI request: {other:?}"),
+            })
+        })));
+        model.synchronize(session, LabPanel::Experiments);
+        let mut app = App::new();
+        app.insert_non_send_resource(model)
+            .insert_resource(presentation)
+            .insert_resource(state)
+            .insert_resource(motion)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<CameraRig>()
+            .add_systems(Update, update);
+        let button = app
+            .world_mut()
+            .spawn((LabRow::default(), Interaction::None))
+            .id();
+        let press = |app: &mut App, action: LabAction| {
+            let row = panel_rows(
+                app.world().non_send_resource::<LabWorkflows>(),
+                app.world().resource::<LabPresentation>(),
+            )
+            .into_iter()
+            .find(|row| row.action == Some(PanelAction::Workflow(action.clone())))
+            .expect("production artifact pane exposes the action");
+            let enabled = row.enabled;
+            app.world_mut().entity_mut(button).insert((
+                LabRow {
+                    index: 0,
+                    action: row.action,
+                    enabled,
+                },
+                Interaction::Pressed,
+            ));
+            app.update();
+            app.world_mut().entity_mut(button).insert(Interaction::None);
+            enabled
+        };
+        let wait = |app: &mut App, ready: &dyn Fn(&LabWorkflows) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.update();
+                let model = app.world().non_send_resource::<LabWorkflows>();
+                if ready(model) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "artifact worker deadline: {:?}",
+                    model.notice,
+                );
+                std::thread::yield_now();
+            }
+        };
+        wait(&mut app, &|model| {
+            model.experiments.is_some() && !model.is_busy()
+        });
+        assert!(press(&mut app, LabAction::ArtifactsPage(None)));
+        wait(&mut app, &|model| {
+            model.artifacts.is_some() && !model.is_busy()
+        });
+        assert!(press(
+            &mut app,
+            LabAction::SelectArtifact(format!("artifact-{}", LAB_PAGE_SIZE - 1)),
+        ));
+        let rows = panel_rows(
+            app.world().non_send_resource::<LabWorkflows>(),
+            app.world().resource::<LabPresentation>(),
+        );
+        assert!(rows.iter().any(|row| row.text.contains("exceeds the")));
+        assert!(!rows.iter().any(|row| matches!(
+            &row.action,
+            Some(PanelAction::Workflow(LabAction::ExportArtifact { .. })),
+        )));
+        assert!(press(
+            &mut app,
+            LabAction::SelectArtifact(expected.artifact_id.clone()),
+        ));
+        let model = app.world().non_send_resource::<LabWorkflows>();
+        let action = model.export_artifact_action().unwrap();
+        assert_eq!(
+            action,
+            LabAction::ExportArtifact {
+                session_id: session,
+                artifact: expected.clone(),
+                export_directory: directory.clone(),
+            },
+        );
+        let rows = panel_rows(model, app.world().resource::<LabPresentation>());
+        assert!(rows.len() <= MAX_PANEL_ROWS);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(
+                    &row.action,
+                    Some(PanelAction::Workflow(LabAction::SelectArtifact(_))),
+                ))
+                .count(),
+            LAB_PAGE_SIZE,
+        );
+        let destination = rows
+            .iter()
+            .position(|row| row.text.starts_with("Destination:"))
+            .unwrap();
+        let export = rows
+            .iter()
+            .position(|row| row.text == "Export selected")
+            .unwrap();
+        assert!(
+            destination < export,
+            "review destination before the write action"
+        );
+        assert!(rows[destination].text.contains(&directory));
+        assert!(
+            rows.iter()
+                .any(|row| row.text.contains(&expected.relative_path))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.text.contains(&expected.checksum_sha256))
+        );
+        assert!(press(&mut app, action.clone()));
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            !press(&mut app, action.clone()),
+            "occupied worker disables another export",
+        );
+        release.send(false).unwrap();
+        wait(&mut app, &|model| !model.is_busy());
+        let rows = panel_rows(
+            app.world().non_send_resource::<LabWorkflows>(),
+            app.world().resource::<LabPresentation>(),
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.text.contains("export readback checksum mismatch"))
+        );
+        assert!(matches!(
+            &app.world()
+                .non_send_resource::<LabWorkflows>()
+                .latest_artifact_export
+                .as_ref()
+                .unwrap()
+                .state,
+            LabArtifactExportState::Failed { .. },
+        ));
+        assert!(press(&mut app, action));
+        observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        let pending_rows = panel_rows(
+            app.world().non_send_resource::<LabWorkflows>(),
+            app.world().resource::<LabPresentation>(),
+        );
+        assert!(
+            pending_rows
+                .iter()
+                .any(|row| row.text.contains("export may still complete"))
+        );
+        app.world_mut().resource_mut::<LabPresentation>().panel = LabPanel::Narrative;
+        let narrative_rows = panel_rows(
+            app.world().non_send_resource::<LabWorkflows>(),
+            app.world().resource::<LabPresentation>(),
+        );
+        assert!(narrative_rows.iter().any(|row| {
+            row.action == Some(PanelAction::Workflow(LabAction::CancelRequest))
+                && row.text.contains("export may still complete")
+        }));
+        app.world_mut().resource_mut::<LabPresentation>().panel = LabPanel::Experiments;
+        assert!(press(&mut app, LabAction::CancelRequest));
+        assert!(app.world().non_send_resource::<LabWorkflows>().is_busy());
+        app.world_mut().resource_mut::<LabPresentation>().source = Some(HostSessionId::new(999));
+        app.update();
+        assert!(app.world().non_send_resource::<LabWorkflows>().is_busy());
+        release.send(true).unwrap();
+        wait(&mut app, &|model| !model.is_busy());
+        let receipt = {
+            let model = app.world().non_send_resource::<LabWorkflows>();
+            let LabArtifactExportState::Exported(receipt) =
+                &model.latest_artifact_export.as_ref().unwrap().state
+            else {
+                panic!("matching late export receipt must remain inspectable");
+            };
+            assert_eq!(receipt.session_id, session);
+            receipt.clone()
+        };
+        {
+            let mut model = app.world_mut().non_send_resource_mut::<LabWorkflows>();
+            // Reopen read-only history even after application services disappear.
+            model.submit = None;
+            model.dispatch(LabAction::ArtifactsPage(None));
+        }
+        let rows = panel_rows(
+            app.world().non_send_resource::<LabWorkflows>(),
+            app.world().resource::<LabPresentation>(),
+        );
+        assert!(rows.len() <= MAX_PANEL_ROWS);
+        for expected in [
+            "Historical export",
+            &receipt.output_path,
+            &receipt.manifest_path,
+        ] {
+            assert!(
+                rows.iter().any(|row| row.text.contains(expected)),
+                "missing {expected}",
+            );
+        }
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(
+            app.world()
+                .resource::<SnapshotState>()
+                .latest
+                .as_ref()
+                .unwrap()
+                .tick,
+            12,
+        );
     }
 
     fn saved_snapshot() -> Arc<RenderSnapshot> {
@@ -2486,7 +3982,7 @@ mod tests {
         presentation.narrative.select(1);
         assert!(presentation.show_event_review(selected_event_review(), &mut state, &mut motion));
         let review = presentation.review.as_ref().unwrap();
-        assert_eq!(review.heading(), "SCRIPTBOTS  /  EVENT REVIEW");
+        assert_eq!(review.heading(), "Event review");
         assert!(review.description().contains("EVENT #1 | TICK 0"));
         assert!(
             review
@@ -2622,6 +4118,123 @@ mod tests {
         assert!(last.iter().any(|row| row.text.starts_with(&last_variant)));
         assert!(!last.iter().any(|row| row.text.starts_with("variant-0 |")));
         assert!(first.len() <= MAX_PANEL_ROWS && last.len() <= MAX_PANEL_ROWS);
+    }
+
+    #[test]
+    fn family_report_pages_complete_metric_rows_within_the_fixed_widget_pool() {
+        use scriptbots_runtime::lab_workflows::{LabComparisonFamily, LabComparisonInference};
+
+        let mut model = consumer(Some(Arc::new(|_| Err("paging must not call the provider".into()))));
+        model.synchronize(HostSessionId::new(1), LabPanel::Experiments);
+        model.selected_experiment = Some("family-cohort".into());
+        model.baseline = Some("baseline".into());
+        model.challenger = Some("arm-1".into());
+        model.batch = Some(LabExperiment {
+            summary: LabExperimentSummary {
+                experiment_id: "family-cohort".into(),
+                status: "completed".into(),
+                total_runs: 6,
+                completed_runs: 6,
+                failed_runs: 0,
+            },
+            plan_digest: "family-plan".into(),
+            generation: 3,
+            variants: ["baseline", "arm-1", "arm-2"].into_iter().map(|id| LabVariantProgress {
+                variant_id: id.into(),
+                brain_family: "mlp".into(),
+                total_runs: 2,
+                completed_runs: 2,
+                failed_runs: 0,
+                running_runs: 0,
+            }).collect(),
+            error_reason: None,
+        });
+        let comparisons = ["arm-1", "arm-2"].into_iter().flat_map(|challenger| {
+            LabMetric::ALL.into_iter().map(move |metric| LabComparison {
+                experiment_id: "family-cohort".into(),
+                baseline_variant: "baseline".into(),
+                challenger_variant: challenger.into(),
+                metric,
+                endpoint_tick: 12,
+                matched_seeds: vec![7, 11],
+                mean_difference: 0.0,
+                ci_95: Some((0.0, 0.0)),
+                standardized_effect: None,
+                p_value: Some(1.0),
+                adjusted_p_value: Some(1.0),
+                descriptive_only: false,
+                underpowered_reason: Some("two independent seed pairs".into()),
+                undefined_effect_reason: Some("zero_variance".into()),
+                plan_digest: "family-plan".into(),
+                status_generation: 3,
+            })
+        }).collect();
+        model.comparison_family = Some(LabComparisonFamily {
+            schema_version: 1,
+            experiment_id: "family-cohort".into(),
+            baseline_variant: "baseline".into(),
+            challenger_variants: vec!["arm-1".into(), "arm-2".into()],
+            metrics: LabMetric::ALL.to_vec(),
+            endpoint_tick: 12,
+            matched_seeds: vec![7, 11],
+            plan_digest: "family-plan".into(),
+            status_generation: 3,
+            correction: "benjamini_hochberg".into(),
+            alpha: 0.05,
+            alternative: "two_sided".into(),
+            bootstrap_iterations: 2_000,
+            permutation_iterations: 4_000,
+            resampling_seed: 0x7453,
+            recommended_pairs: 10,
+            inference: Some(LabComparisonInference {
+                p_value_procedure: "paired_sign_flip_exact".into(),
+                sign_assignments_evaluated: 4,
+                confidence_interval_procedure: "percentile_bootstrap".into(),
+            }),
+            comparisons,
+        });
+        let presentation = LabPresentation {
+            panel: LabPanel::Experiments,
+            source: Some(HostSessionId::new(1)),
+            ..default()
+        };
+        let first = panel_rows(&model, &presentation);
+        for metric in LabMetric::ALL {
+            assert!(first.iter().any(|row| {
+                row.text.starts_with(&format!("arm-1 · {}:", metric.label()))
+            }));
+            assert!(!first.iter().any(|row| {
+                row.text.starts_with(&format!("arm-2 · {}:", metric.label()))
+            }));
+        }
+        let next = first.iter().find(|row| {
+            row.enabled && row.action == Some(PanelAction::Workflow(
+                LabAction::ComparisonFamilyPage(COMPARISONS_PER_PAGE),
+            ))
+        }).expect("the displayed report has a reachable next page");
+        let Some(PanelAction::Workflow(action)) = next.action.clone() else {
+            panic!("expected comparison page action");
+        };
+        model.dispatch(action);
+        let last = panel_rows(&model, &presentation);
+        for metric in LabMetric::ALL {
+            assert!(last.iter().any(|row| {
+                row.text.starts_with(&format!("arm-2 · {}:", metric.label()))
+            }));
+            assert!(!last.iter().any(|row| {
+                row.text.starts_with(&format!("arm-1 · {}:", metric.label()))
+            }));
+        }
+        assert!(first.len() <= MAX_PANEL_ROWS && last.len() <= MAX_PANEL_ROWS);
+        assert!(!model.is_busy(), "paging a retained matrix must not start another read");
+        model.dispatch(LabAction::ClearComparisonFamily);
+        assert!(model.comparison_family.is_none());
+        assert_eq!(model.baseline.as_deref(), Some("baseline"));
+        assert!(panel_rows(&model, &presentation).iter().any(|row| {
+            row.enabled && row.action == Some(PanelAction::Workflow(
+                LabAction::CompareFamily { all_metrics: true },
+            ))
+        }), "returning to setup restores the whole-family action");
     }
 
     #[test]
@@ -3294,6 +4907,26 @@ mod tests {
         model.set_notice(
             "Refreshing current capabilities while the previous-source question remains frozen.",
         );
+        // The worst-case composer must still fit with a retained export receipt.
+        // The receipt remains in its own view instead of consuming extra rows here.
+        model.latest_artifact_export = Some(scriptbots_runtime::lab_workflows::LabArtifactExport {
+            request_id: "previous-export".into(),
+            session_id: HostSessionId::new(70),
+            artifact: scriptbots_runtime::lab_workflows::LabArtifact {
+                artifact_id: "previous-report".into(),
+                filename: "report.json".into(),
+                content_type: "application/json".into(),
+                byte_size: 3,
+                checksum_blake3: "a".repeat(64),
+                checksum_sha256: "b".repeat(64),
+                created_at_utc: "2026-11-23T00:00:00Z".into(),
+                relative_path: "run-42/report.json".into(),
+            },
+            export_directory: std::env::temp_dir().to_string_lossy().into_owned(),
+            state: LabArtifactExportState::Failed {
+                reason: "Previous destination was unavailable.".into(),
+            },
+        });
         let rows = panel_rows(&model, &presentation);
         assert!(rows.len() <= MAX_PANEL_ROWS);
         assert!(
@@ -3692,6 +5325,7 @@ mod tests {
             status: "completed".into(),
             source_tick: checkpoint.tick,
             target_tick: 18,
+            intervention_tick: Some(checkpoint.tick + 4),
             world_digest: checkpoint.world_digest.clone(),
             artifact_id: Some("retained-report-1".into()),
             error_reason: None,
@@ -3718,6 +5352,7 @@ mod tests {
                 command_applied_tick: None,
                 minimum_population: 3,
                 extinction_tick: None,
+                baseline_tick: branch.source_tick,
                 baseline_population: 3,
                 recovery_ratio: Some(1.0),
                 first_divergence: None,
@@ -3729,17 +5364,18 @@ mod tests {
                 total_energy: 4.0,
                 average_health: Some(0.7),
                 final_digest: "3333333333333333".into(),
-                command_applied_tick: Some(branch.source_tick),
+                command_applied_tick: branch.intervention_tick,
                 minimum_population: 2,
                 extinction_tick: None,
+                baseline_tick: branch.intervention_tick.unwrap(),
                 baseline_population: 3,
                 recovery_ratio: Some(2.0 / 3.0),
                 first_divergence: Some(LabBranchDivergence {
-                    tick: 8,
+                    tick: branch.intervention_tick.unwrap() + 1,
                     stage: "food".into(),
                     control_digest: "4444444444444444".into(),
                     branch_digest: "5555555555555555".into(),
-                    command_applied_tick: branch.source_tick,
+                    command_applied_tick: branch.intervention_tick.unwrap(),
                     details: "Fixture's first differing food lane.".into(),
                 }),
             }),
@@ -3803,6 +5439,7 @@ mod tests {
                         status: "running".into(),
                         source_tick: draft.checkpoint.tick,
                         target_tick: draft.checkpoint.tick + draft.ticks,
+                        intervention_tick: draft.intervention_tick(),
                         world_digest: draft.checkpoint.world_digest.clone(),
                         artifact_id: None,
                         error_reason: None,
@@ -3917,6 +5554,7 @@ mod tests {
         ));
         assert!(press(&mut app, LabAction::BranchTicks(10)));
         assert!(press(&mut app, LabAction::BranchTicks(11)));
+        assert!(press(&mut app, LabAction::BranchDelay(10)));
         let rows = panel_rows(
             app.world().non_send_resource::<LabWorkflows>(),
             app.world().resource::<LabPresentation>(),
@@ -3926,6 +5564,14 @@ mod tests {
                 && row.text.contains("source tick 7 -> target tick 18")
                 && row.text.contains("22 total scientific transitions")
         }));
+        assert!(rows.iter().any(|row| {
+            row.text
+                .contains("Treatment after 10 future ticks, at completed tick 17")
+        }));
+        assert!(
+            rows.iter()
+                .any(|row| row.text == "Apply treatment one tick later" && !row.enabled)
+        );
         assert!(press(&mut app, LabAction::CreateCheckpointBranch));
         wait(&mut app, &|model| {
             !model.is_busy()
@@ -3941,6 +5587,7 @@ mod tests {
             LabAction::BranchTreatment(LabBranchTreatment::FoodBloom)
         ));
         assert!(!press(&mut app, LabAction::BranchTicks(1_000)));
+        assert!(!press(&mut app, LabAction::BranchDelay(0)));
         assert!(press(&mut app, LabAction::BackToCheckpoints));
         wait(&mut app, &|model| {
             model.checkpoints.is_some() && !model.is_busy()
@@ -4000,7 +5647,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .tick,
-            8
+            12
         );
         let rows = panel_rows(model, app.world().resource::<LabPresentation>());
         assert!(rows.len() <= MAX_PANEL_ROWS);
@@ -4017,6 +5664,7 @@ mod tests {
         assert_eq!(recorded[0].2.checkpoint, study_checkpoint_fixture());
         assert_eq!(recorded[0].2.treatment, LabBranchTreatment::Drought);
         assert_eq!(recorded[0].2.ticks, 11);
+        assert_eq!(recorded[0].2.intervention_delay_ticks, 10);
         assert_eq!(
             app.world()
                 .resource::<SnapshotState>()
@@ -4051,6 +5699,7 @@ mod tests {
             },
             ticks: 10_000,
             treatment: LabBranchTreatment::Unchanged,
+            intervention_delay_ticks: 0,
         });
         let rows = panel_rows(&model, &presentation);
         assert!(rows.len() <= MAX_PANEL_ROWS);
@@ -4073,6 +5722,7 @@ mod tests {
                 checkpoint: study_checkpoint_fixture(),
                 ticks: 11,
                 treatment: LabBranchTreatment::FoodBloom,
+                intervention_delay_ticks: 4,
             },
             state: LabBranchCreationState::Pending,
         });
@@ -4091,13 +5741,19 @@ mod tests {
                 && row.text.contains(LabBranchTreatment::FoodBloom.label())
                 && row.text.contains("source tick 7 -> target tick 18")
         }));
+        assert!(rows.iter().any(|row| {
+            row.text
+                .contains("Treatment after 4 future ticks, at completed tick 11")
+        }));
         assert!(
             rows.iter()
                 .filter(|row| {
                     matches!(
                         &row.action,
                         Some(PanelAction::Workflow(
-                            LabAction::BranchTreatment(_) | LabAction::BranchTicks(_)
+                            LabAction::BranchTreatment(_)
+                                | LabAction::BranchTicks(_)
+                                | LabAction::BranchDelay(_)
                         ))
                     )
                 })
@@ -4473,7 +6129,8 @@ mod tests {
             .init_resource::<ButtonInput<KeyCode>>()
             .add_message::<MouseWheel>()
             .add_systems(Startup, |mut commands: Commands| {
-                setup_panel(&mut commands, Handle::default());
+                let toolbar = commands.spawn(Node::default()).id();
+                setup_panel(&mut commands, Handle::default(), toolbar);
             })
             .add_systems(Update, refresh_panel);
         app.world_mut().resource_mut::<LabPresentation>().panel = LabPanel::Experiments;
@@ -4486,5 +6143,22 @@ mod tests {
             app.world_mut().query::<&LabRow>().iter(app.world()).count(),
             MAX_PANEL_ROWS
         );
+
+        let mut presentation = app.world_mut().resource_mut::<LabPresentation>();
+        presentation.panel = LabPanel::Inactive;
+        presentation.review = Some(ReviewFrame {
+            source: ReviewSource::Checkpoint("cut-7".into()),
+            tick: 7,
+        });
+        app.update();
+        let world = app.world_mut();
+        let (node, text, parent) = world
+            .query_filtered::<(&Node, &Text, &ChildOf), With<LabReviewBanner>>()
+            .single(world)
+            .expect("one return button inside the toolbar");
+        assert_eq!(node.display, Display::Flex);
+        assert_eq!(node.position_type, PositionType::Relative);
+        assert!(world.get::<Node>(parent.parent()).is_some());
+        assert_eq!(text.0, "Checkpoint at tick 7 · Return to live (Esc)");
     }
 }

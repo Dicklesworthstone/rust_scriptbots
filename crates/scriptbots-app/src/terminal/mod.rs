@@ -13,6 +13,7 @@ use std::{
 
 pub mod subcell;
 
+use manual_focus::ManualFocus;
 use subcell::{ColorDepth, Layer, SubCellBuffer, SubCellMode, quantize};
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -37,8 +38,9 @@ use ratatui::{
 use scriptbots_core::{AgentId, ControlDisposition, TerrainLayer, WorldState};
 use scriptbots_core::{
     BrainActivations, BrainInspectionClientId, BrainInspectionRevision, ControlCommand,
-    ControlSettings, NUM_EYES, SENSOR_LAYOUT, ScriptBotsConfig, SelectionMode, SelectionState,
-    SelectionUpdate, SensorAttribution, SensorKind, SimulationCommand, TerrainKind, TickSummary,
+    ControlSettings, DietClass, NUM_EYES, SENSOR_LAYOUT, ScriptBotsConfig, SelectionMode,
+    SelectionState, SelectionUpdate, SensorAttribution, SensorKind, SimulationCommand, TerrainKind,
+    TickSummary,
     attribution::{AttributionMethod, EffectiveOutput, OutputExplanation, explain_outputs},
     narrative::{
         EventKind as NarrativeEventKind, EventRecord as NarrativeEventRecord, FocusResolution,
@@ -54,9 +56,10 @@ use scriptbots_runtime::{
     channel::ChannelHostPort,
     lab_guide::{LabGuideSource, LabGuideStep},
     lab_workflows::{
-        LabAction, LabCheckpoint, LabCheckpointSave, LabCheckpointSaveState, LabCheckpointView,
-        LabExperiment, LabExperimentCreationState,
-        LabExperimentDesign, LabExperimentDraft, LabMetric, LabPanel, LabWorkflowRequest,
+        COMPARISONS_PER_PAGE, LabAction, LabCheckpoint, LabCheckpointSave, LabCheckpointSaveState,
+        LabCheckpointView,
+        LabExperiment, LabExperimentCreationState, LabExperimentDesign, LabExperimentDraft,
+        LabMetric, LabPanel, LabReplaySummary, LabReplayVerification, LabWorkflowRequest,
         LabWorkflowResponse, LabWorkflowSubmit, LabWorkflows,
     },
 };
@@ -88,6 +91,7 @@ pub use command_palette::{
 };
 pub mod export;
 pub mod frankentui_shell;
+mod manual_focus;
 pub mod pointer;
 pub mod science_screens;
 pub mod science_widgets;
@@ -121,7 +125,9 @@ const PROBE_CONE_ROWS: usize = 6;
 const TARGET_SIM_HZ: f32 = 60.0;
 const UI_TICK_MILLIS: u64 = 100;
 const DEFAULT_HEADLESS_FRAMES: usize = 12;
-const MAX_HEADLESS_FRAMES: usize = 360;
+/// Maximum rendered captures retained by one terminal headless report.
+pub const MAX_HEADLESS_FRAMES: usize = 360;
+const MAX_HEADLESS_TICKS: usize = 1_000_000;
 const EVENT_LOG_CAPACITY: usize = 16;
 /// Observed visual publications, not a complete checkpoint/replay archive.
 const MAX_CANVAS_HISTORY_FRAMES: usize = 128;
@@ -331,6 +337,13 @@ impl TerminalRenderer {
         };
         let mut program = Program::with_config(model, config)
             .context("failed to start FrankenTUI terminal runtime")?;
+        if scriptbots_runtime::native_preferences::claim_first_lab_guide_launch() {
+            program
+                .model()
+                .app
+                .borrow_mut()
+                .execute_palette_action(CommandPaletteAction::ShowLabGuide);
+        }
         let result = program.run();
         let failure = program.model().failure.borrow_mut().take();
         drop(program);
@@ -369,6 +382,8 @@ impl CanvasReviewTarget {
         match self {
             Self::Checkpoint(id) => {
                 app.frankentui.route == frankentui_shell::ShellRoute::Replay
+                    && !app.replay_lab.workflows.viewing_replay
+                    && !app.replay_lab.workflows.viewing_artifacts
                     && app.selected_checkpoint_id() == Some(id.as_str())
             }
             Self::Narrative { route, event } => {
@@ -403,8 +418,8 @@ struct TerminalExperimentLab {
     draft_edit: Option<(TerminalLabDraftField, String)>,
 }
 
-/// Read-only saved-source browsing. Checkpoint saves, canvas reviews and branch
-/// mutations still use the terminal's existing presentation and lifecycle rail.
+/// Saved-source browsing and exact-tick replay use the shared bounded Lab worker.
+/// Checkpoint saves and branch mutations retain the existing lifecycle rail.
 /// Each shared model retains its occupied worker even after leaving its route.
 #[derive(Default)]
 struct TerminalReplayLab {
@@ -413,6 +428,8 @@ struct TerminalReplayLab {
     selected_row: Option<String>,
     scroll: u16,
     refresh_saved: bool,
+    /// Exact catalog observation and destination awaiting explicit confirmation.
+    export_draft: Option<LabAction>,
 }
 
 impl TerminalReplayLab {
@@ -444,6 +461,9 @@ impl TerminalReplayLab {
     }
 
     fn reconcile_selection(&mut self) {
+        if self.workflows.viewing_artifacts {
+            return;
+        }
         let rows = self.rows();
         if self
             .selected_row
@@ -482,6 +502,12 @@ impl TerminalReplayLab {
     /// X still reaches the original active-study cancellation observer.
     fn handle_key(&mut self, key: ftui::core::event::KeyCode) -> bool {
         use ftui::core::event::KeyCode as K;
+        if self.workflows.viewing_replay {
+            return self.handle_replay_key(key);
+        }
+        if self.workflows.viewing_artifacts {
+            return self.handle_artifact_key(key);
+        }
         let view = self.workflows.checkpoint_view;
         let action = match key {
             K::Up | K::Down => {
@@ -497,6 +523,8 @@ impl TerminalReplayLab {
                 return true;
             }
             K::Char('r' | 'R') => LabAction::Refresh,
+            K::F(2) => LabAction::ArtifactsPage(None),
+            K::Char('t' | 'T') if view == LabCheckpointView::SavedCuts => LabAction::OpenReplay,
             K::Char('b' | 'B') => LabAction::CheckpointBranchesPage(None),
             K::Char('a' | 'A') => LabAction::BackToCheckpoints,
             K::Escape if view != LabCheckpointView::SavedCuts => LabAction::BackToCheckpoints,
@@ -555,6 +583,145 @@ impl TerminalReplayLab {
         };
         self.workflows.dispatch(action);
         self.reconcile_selection();
+        self.scroll = 0;
+        true
+    }
+
+    fn handle_artifact_key(&mut self, key: ftui::core::event::KeyCode) -> bool {
+        use ftui::core::event::KeyCode as K;
+        let action = match key {
+            K::Up | K::Down if self.export_draft.is_some() => {
+                self.scroll = if key == K::Up {
+                    self.scroll.saturating_sub(1)
+                } else {
+                    self.scroll.saturating_add(1)
+                };
+                return true;
+            }
+            K::PageUp | K::PageDown => {
+                self.scroll = if key == K::PageUp {
+                    self.scroll.saturating_sub(6)
+                } else {
+                    self.scroll.saturating_add(6)
+                };
+                return true;
+            }
+            K::Up | K::Down => {
+                let Some(page) = &self.workflows.artifacts else {
+                    return true;
+                };
+                let index = page.items.iter().position(|row| {
+                    self.workflows.selected_artifact.as_ref() == Some(&row.artifact_id)
+                });
+                let index = match (index, key) {
+                    (Some(i), K::Down) => (i + 1).min(page.items.len().saturating_sub(1)),
+                    (Some(i), _) => i.saturating_sub(1),
+                    (None, _) => 0,
+                };
+                let Some(row) = page.items.get(index) else {
+                    return true;
+                };
+                LabAction::SelectArtifact(row.artifact_id.clone())
+            }
+            K::Char('[') => LabAction::ArtifactsPage(None),
+            K::Char(']') => {
+                let Some(cursor) = self
+                    .workflows
+                    .artifacts
+                    .as_ref()
+                    .and_then(|p| p.next_cursor.clone())
+                else {
+                    self.workflows
+                        .set_notice("No next artifact page is available.");
+                    return true;
+                };
+                LabAction::ArtifactsPage(Some(cursor))
+            }
+            K::Char('r' | 'R') => LabAction::Refresh,
+            K::Char('e' | 'E') => {
+                self.export_draft = self.workflows.export_artifact_action();
+                if self.export_draft.is_none() || self.workflows.is_busy() {
+                    self.export_draft = None;
+                    self.workflows.set_notice(
+                        "Select an exportable file and wait for the current request to finish.",
+                    );
+                }
+                self.scroll = 0;
+                return true;
+            }
+            K::Enter => {
+                let Some(action) = self.export_draft.take() else {
+                    return true;
+                };
+                // The shared reducer compares the whole staged descriptor, owner and
+                // destination against the current page before it admits any file I/O.
+                action
+            }
+            K::Escape if self.export_draft.take().is_some() => return true,
+            K::Escape => LabAction::BackFromArtifacts,
+            K::Char('1'..='9' | 'q' | 'Q' | '?' | ':' | 'h') => {
+                self.export_draft = None;
+                return false;
+            }
+            _ => return true,
+        };
+        self.export_draft = None;
+        self.workflows.dispatch(action);
+        self.scroll = 0;
+        true
+    }
+
+    /// Tick entry owns character keys while visible: digits cannot navigate to
+    /// another screen, and simulation or study shortcuts cannot escape the editor.
+    fn handle_replay_key(&mut self, key: ftui::core::event::KeyCode) -> bool {
+        use ftui::core::event::KeyCode as K;
+        let action = match key {
+            K::Char(digit @ '0'..='9') => {
+                let mut text = self.workflows.replay_tick_text.clone();
+                text.push(digit);
+                LabAction::ReplayTickText(text)
+            }
+            K::Backspace => {
+                let mut text = self.workflows.replay_tick_text.clone();
+                let _ = text.pop();
+                LabAction::ReplayTickText(text)
+            }
+            K::Delete => LabAction::ReplayTickText(String::new()),
+            K::Left => LabAction::ReplayStep(-1),
+            K::Right => LabAction::ReplayStep(1),
+            K::Down => LabAction::ReplayStep(-10),
+            K::Up => LabAction::ReplayStep(10),
+            K::Home => {
+                let Some(checkpoint) = &self.workflows.replay_checkpoint else {
+                    return true;
+                };
+                LabAction::ReplayTickText(checkpoint.tick.to_string())
+            }
+            K::Enter => {
+                let Some(action) = self.workflows.replay_seek_action() else {
+                    self.workflows.set_notice("Seek unavailable. Enter a valid exact tick within the saved source and current replay limits; R refreshes those limits.");
+                    return true;
+                };
+                action
+            }
+            K::Char('r' | 'R') => LabAction::Refresh,
+            K::Char('x' | 'X') => LabAction::CancelRequest,
+            K::Escape | K::Char('a' | 'A') => LabAction::BackFromReplay,
+            K::Char('g' | 'G') => {
+                self.workflows.dispatch(LabAction::ReturnLive);
+                return false;
+            }
+            K::PageUp => {
+                self.scroll = self.scroll.saturating_sub(6);
+                return true;
+            }
+            K::PageDown => {
+                self.scroll = self.scroll.saturating_add(6);
+                return true;
+            }
+            _ => return true,
+        };
+        self.workflows.dispatch(action);
         self.scroll = 0;
         true
     }
@@ -1186,6 +1353,36 @@ impl TerminalExperimentLab {
         self.scroll = 0;
     }
 
+    fn handle_comparison_family_key(&mut self, key: ftui::core::event::KeyCode) -> bool {
+        use ftui::core::event::KeyCode as K;
+        let action = match key {
+            K::Escape | K::Char('b' | 'B') => LabAction::ClearComparisonFamily,
+            K::Left | K::Char('[') => LabAction::ComparisonFamilyPage(
+                self.workflows.comparison_family_offset.saturating_sub(COMPARISONS_PER_PAGE),
+            ),
+            K::Right | K::Char(']') => LabAction::ComparisonFamilyPage(
+                self.workflows.comparison_family_offset.saturating_add(COMPARISONS_PER_PAGE),
+            ),
+            K::Home => LabAction::ComparisonFamilyPage(0),
+            K::End => LabAction::ComparisonFamilyPage(usize::MAX),
+            K::Up | K::PageUp => {
+                self.scroll = self.scroll.saturating_sub(if key == K::Up { 1 } else { 6 });
+                return true;
+            }
+            K::Down | K::PageDown => {
+                self.scroll = self.scroll.saturating_add(if key == K::Down { 1 } else { 6 });
+                return true;
+            }
+            K::Char('r' | 'R') => LabAction::Refresh,
+            K::Char('x' | 'X') => LabAction::CancelRequest,
+            K::Char('a' | 'A') => LabAction::AllExperiments,
+            _ => return false,
+        };
+        self.workflows.dispatch(action);
+        self.scroll = 0;
+        true
+    }
+
     fn handle_key(&mut self, key: ftui::core::event::KeyCode, session: HostSessionId) -> bool {
         use ftui::core::event::KeyCode as K;
         if self
@@ -1203,6 +1400,8 @@ impl TerminalExperimentLab {
                             | 'M'
                             | 'c'
                             | 'C'
+                            | 'g'
+                            | 'G'
                             | 'd'
                             | 'D'
                             | 'u'
@@ -1222,6 +1421,9 @@ impl TerminalExperimentLab {
         {
             self.workflows.set_notice("Experiment request pending. X discards its result; navigation leaves the request view.");
             return true;
+        }
+        if self.workflows.comparison_family.is_some() {
+            return self.handle_comparison_family_key(key);
         }
         if self.workflows.composing_experiment && self.handle_composer_key(key, session) {
             return true;
@@ -1302,6 +1504,12 @@ impl TerminalExperimentLab {
                 LabAction::Metric(LabMetric::ALL[(index + step) % LabMetric::ALL.len()])
             }
             K::Char('c' | 'C') if self.workflows.batch.is_some() => LabAction::Compare,
+            K::Char('g') if self.workflows.batch.is_some() => {
+                LabAction::CompareFamily { all_metrics: false }
+            }
+            K::Char('G') if self.workflows.batch.is_some() => {
+                LabAction::CompareFamily { all_metrics: true }
+            }
             K::Char('d' | 'D') if self.workflows.batch.is_some() => LabAction::CancelExperiment,
             K::Char('u' | 'U') if self.workflows.batch.is_some() => LabAction::ResumeExperiment,
             K::Char('f' | 'F') => {
@@ -1311,7 +1519,7 @@ impl TerminalExperimentLab {
                 };
                 action
             }
-            K::Enter | K::Char('b' | 'B' | 'v' | 'V' | 'm' | 'M' | 'c' | 'C' | '[' | ']') => {
+            K::Enter | K::Char('b' | 'B' | 'v' | 'V' | 'm' | 'M' | 'c' | 'C' | 'g' | 'G' | '[' | ']') => {
                 self.workflows.set_notice("Select an experiment from the catalog and wait for its details before comparing arms.");
                 return true;
             }
@@ -2499,6 +2707,7 @@ impl LiveTerminalModel<'_> {
                                             base_tick: snapshot.world.tick,
                                             snapshot,
                                             checkpoint_id: id.clone(),
+                                            verification: LabReplayVerification::SavedCut,
                                         }),
                                     CanvasReviewTarget::Narrative { event, .. } => {
                                         handle.event_canvas(event.tick.0)
@@ -2527,6 +2736,7 @@ impl LiveTerminalModel<'_> {
                     branch_name,
                     ticks,
                     intervention,
+                    intervention_delay_ticks,
                 } => {
                     if self
                         .branch_study
@@ -2547,6 +2757,7 @@ impl LiveTerminalModel<'_> {
                                 branch_name,
                                 ticks,
                                 intervention,
+                                intervention_delay_ticks,
                                 idempotency_key,
                             },
                             branch_id: None,
@@ -2665,11 +2876,13 @@ impl LiveTerminalModel<'_> {
                 self.checkpoint_in_flight = true;
                 let session_id = app.client.session_id();
                 app.guide_checkpoint_request = Some((request_id.clone(), session_id));
-                app.frankentui.guide.observe_checkpoint_save(&LabCheckpointSave {
-                    request_id: request_id.clone(),
-                    session_id,
-                    state: LabCheckpointSaveState::Pending,
-                });
+                app.frankentui
+                    .guide
+                    .observe_checkpoint_save(&LabCheckpointSave {
+                        request_id: request_id.clone(),
+                        session_id,
+                        state: LabCheckpointSaveState::Pending,
+                    });
                 commands.push(Cmd::task(move || {
                     let result = handle
                         .create_checkpoint(crate::control::CheckpointCreateRequest {
@@ -3098,7 +3311,10 @@ fn terminal_runtime_finished(
 
 impl TerminalRenderer {
     fn run_headless(&self, ctx: RendererContext<'_>) -> Result<HeadlessReport> {
-        self.run_headless_frames(ctx, self.headless_frame_budget())
+        let frames = std::env::var_os("SCRIPTBOTS_TERMINAL_HEADLESS_FRAMES");
+        let ticks = std::env::var_os("SCRIPTBOTS_TERMINAL_HEADLESS_TICKS");
+        let budget = HeadlessBudget::from_values(frames.as_deref(), ticks.as_deref())?;
+        self.run_headless_budget(ctx, budget)
     }
 
     /// Execute and inspect a bounded sequence of real terminal TestBackend frames.
@@ -3109,24 +3325,55 @@ impl TerminalRenderer {
         ctx: RendererContext<'_>,
         frames: usize,
     ) -> Result<HeadlessReport> {
-        ensure!(
-            (1..=MAX_HEADLESS_FRAMES).contains(&frames),
-            "headless frame budget must be in 1..={MAX_HEADLESS_FRAMES}"
-        );
+        self.run_headless_budget(ctx, HeadlessBudget::new(frames, frames)?)
+    }
+
+    fn run_headless_budget(
+        &self,
+        ctx: RendererContext<'_>,
+        budget: HeadlessBudget,
+    ) -> Result<HeadlessReport> {
         let backend = ratatui::backend::TestBackend::new(80, 36);
         let mut terminal = Terminal::new(backend).context("failed to build test backend")?;
         let mut app = TerminalApp::new(self, ctx);
         app.palette = Palette::test_backend_evidence();
-        let mut report = HeadlessReport::new(app.snapshot().clone(), app.scenario.as_ref());
+        let session_id = app.retained_render.session_id;
+        let mut report = HeadlessReport::new(app.snapshot().clone(), app.scenario.as_ref(), budget);
 
-        for frame_index in 0..frames {
+        for tick_index in 0..budget.ticks {
             app.ensure_control_runtime_running()?;
             // bd-2z0.8.9.8: ask the final tick's batch to carry the canonical world digest
             // so replay verification can compare final science state.
-            if frame_index + 1 == frames {
+            if tick_index + 1 == budget.ticks {
                 app.host.request_replay_world_digest()?;
             }
-            app.submit_and_wait(ControlCommand::Step)?;
+            let step_result = app.submit_and_wait(ControlCommand::Step);
+            // A completed Step can be Applied while its scientific boundary
+            // carries a fault. The immutable publication survives ingress
+            // closure, so preserve that cause before any consequent transport
+            // error and never count or present the failed boundary as success.
+            let latest = app.host.snapshot_hub().latest();
+            if let Some(fault) = latest.health.fault() {
+                return Err(TerminalHostFailure(fault.clone()).into());
+            }
+            step_result?;
+            ensure!(
+                app.retained_render.session_id == session_id,
+                "headless Step changed its world owner session"
+            );
+            // Science advances through its existing receipt/publication barrier
+            // on every iteration. Rendering and retained frame evidence have a
+            // separate fixed bound, so a long study cannot be silently shortened
+            // to the visual capture limit or accumulate an unbounded report.
+            if !budget.capture_after_tick(tick_index) {
+                let snapshot = Arc::clone(&app.retained_render);
+                let stats = FrameStats::from_publication(&snapshot);
+                app.ingest_tick_history(&stats);
+                app.report_scheduled_patches(&snapshot);
+                report.record(stats)?;
+                app.record_canvas_frame(snapshot);
+                continue;
+            }
             app.refresh_snapshot();
             terminal.draw(|frame| app.draw(frame))?;
             let backend_buffer = terminal.backend().buffer();
@@ -3139,17 +3386,35 @@ impl TerminalRenderer {
             // headless+REST deployments rather than refusing there. The buffer is
             // already in hand for the evidence pass above.
             app.publish_presented_frame(Some(backend_buffer.clone()));
-            report.record(app.snapshot(), evidence);
+            report.record(FrameStats::from_snapshot(app.snapshot(), Some(evidence)))?;
         }
+        // The capture schedule always includes the final tick. Its narrative
+        // ring is the report's final observation.
+        report
+            .narrative_events
+            .clone_from(&app.snapshot().narrative);
+        report.narrative_dropped_events = app.snapshot().narrative_dropped;
 
-        let world_digest = match app.host.scientific_digest_v1() {
-            Ok(digest) => {
+        // A paused Step can leave a partial batch or an unacknowledged journal
+        // append. Settle this exact boundary without taking another step.
+        let final_revisions = app.retained_render.revisions;
+        let flush = CommandEnvelope::new(app.next_command_id(), HostCommand::FlushPersistence);
+        app.submit_envelope_and_wait(flush)?;
+        let world_digest = match app.host.scientific_digest_cut() {
+            Ok(cut) => {
+                ensure!(
+                    cut.digest.tick.0 == report.summary.final_tick
+                        && cut.session_id == session_id
+                        && cut.scientific_revision == final_revisions.scientific
+                        && cut.config_revision == final_revisions.config,
+                    "headless final digest does not match the observed scientific boundary"
+                );
                 tracing::info!(
-                    tick = app.snapshot().tick,
-                    world_digest = %digest.overall,
+                    tick = cut.digest.tick.0,
+                    world_digest = %cut.digest.overall,
                     "captured final world digest for the replay stream"
                 );
-                Some(digest.overall)
+                Some(cut.digest.overall)
             }
             Err(error) => {
                 tracing::warn!("failed to capture final world digest: {error}");
@@ -3157,7 +3422,7 @@ impl TerminalRenderer {
             }
         };
 
-        report.finalize(world_digest);
+        report.finalize(world_digest)?;
 
         if let Some(path) = report_file_path_from_env() {
             report.write_json(&path).with_context(|| {
@@ -3167,14 +3432,52 @@ impl TerminalRenderer {
 
         Ok(report)
     }
+}
 
-    fn headless_frame_budget(&self) -> usize {
-        std::env::var("SCRIPTBOTS_TERMINAL_HEADLESS_FRAMES")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<usize>().ok())
-            .filter(|value| *value > 0)
-            .map(|value| value.min(MAX_HEADLESS_FRAMES))
-            .unwrap_or(DEFAULT_HEADLESS_FRAMES)
+/// Independent limits for scientific execution and retained terminal captures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct HeadlessBudget {
+    ticks: usize,
+    frame_limit: usize,
+}
+
+impl HeadlessBudget {
+    fn new(ticks: usize, frame_limit: usize) -> Result<Self> {
+        ensure!(
+            (1..=MAX_HEADLESS_TICKS).contains(&ticks),
+            "headless tick budget must be in 1..={MAX_HEADLESS_TICKS}"
+        );
+        ensure!(
+            (1..=MAX_HEADLESS_FRAMES).contains(&frame_limit),
+            "headless frame budget must be in 1..={MAX_HEADLESS_FRAMES}; use SCRIPTBOTS_TERMINAL_HEADLESS_TICKS for longer studies"
+        );
+        Ok(Self { ticks, frame_limit })
+    }
+
+    fn from_values(frames: Option<&OsStr>, ticks: Option<&OsStr>) -> Result<Self> {
+        fn parse(raw: &OsStr, name: &str) -> Result<usize> {
+            raw.to_str()
+                .with_context(|| format!("{name} must contain a Unicode integer"))?
+                .trim()
+                .parse()
+                .with_context(|| format!("{name} must contain a positive integer"))
+        }
+
+        let frame_limit = frames
+            .map(|raw| parse(raw, "SCRIPTBOTS_TERMINAL_HEADLESS_FRAMES"))
+            .transpose()?
+            .unwrap_or(DEFAULT_HEADLESS_FRAMES);
+        let ticks = ticks
+            .map(|raw| parse(raw, "SCRIPTBOTS_TERMINAL_HEADLESS_TICKS"))
+            .transpose()?
+            .unwrap_or(frame_limit);
+        Self::new(ticks, frame_limit)
+    }
+
+    fn capture_after_tick(self, tick_index: usize) -> bool {
+        let frames = self.frame_limit.min(self.ticks);
+        // At most 1,000,000 * 360: bounded even on a 32-bit target.
+        ((tick_index + 1) * frames) / self.ticks > (tick_index * frames) / self.ticks
     }
 }
 
@@ -3288,6 +3591,7 @@ struct TerminalApp<'a> {
     intervention_watermark: u64,
     scheduled_patch_watermark: u64,
     last_event_tick: u64,
+    last_event_census: (u64, usize),
     snapshot: Snapshot,
     canvas_history: VecDeque<Arc<RenderSnapshot>>,
     /// A separate visual projection: live controls/read models never read this.
@@ -3328,8 +3632,7 @@ struct TerminalApp<'a> {
     // instead of auto-expanding on wide terminals.
     expanded_user_override: bool,
     // Brain view controls
-    focused_agent_cursor: usize,
-    manual_focus_cleared: bool,
+    manual_focus: ManualFocus,
     activation_layer_index: usize,
     activation_row_offset: usize,
     focus_lock: FocusLockMode,
@@ -3513,6 +3816,7 @@ impl<'a> TerminalApp<'a> {
             intervention_watermark: 0,
             scheduled_patch_watermark: 0,
             last_event_tick: 0,
+            last_event_census: (0, 0),
             snapshot: Snapshot::default(),
             canvas_history: VecDeque::with_capacity(MAX_CANVAS_HISTORY_FRAMES),
             canvas_review: None,
@@ -3534,8 +3838,7 @@ impl<'a> TerminalApp<'a> {
             simulation_fault: None,
             expanded: false,
             expanded_user_override: false,
-            focused_agent_cursor: 0,
-            manual_focus_cleared: false,
+            manual_focus: ManualFocus::default(),
             activation_layer_index: 0,
             activation_row_offset: 0,
             focus_lock: FocusLockMode::Manual,
@@ -3667,11 +3970,9 @@ impl<'a> TerminalApp<'a> {
             HostCommand::UpdateConfig(config) => ControlCommand::UpdateConfig(config.clone()),
             _ => return,
         };
-        self.frankentui.guide.record_command(
-            &command,
-            envelope.command_id,
-            &self.retained_render,
-        );
+        self.frankentui
+            .guide
+            .record_command(&command, envelope.command_id, &self.retained_render);
     }
 
     fn handle_guide_input(&mut self, key: ftui::core::event::KeyCode) -> bool {
@@ -3689,8 +3990,7 @@ impl<'a> TerminalApp<'a> {
             return false;
         }
         if key == K::Enter
-            || (self.frankentui.guide_growth_draft.is_none()
-                && matches!(key, K::Char('e' | 'E')))
+            || (self.frankentui.guide_growth_draft.is_none() && matches!(key, K::Char('e' | 'E')))
         {
             self.refresh_snapshot();
         }
@@ -3715,14 +4015,17 @@ impl<'a> TerminalApp<'a> {
                     }
                 }
                 K::Enter => {
-                    let source_matches = self.guide_growth_source.is_some_and(|(source, generation)| {
-                        generation == self.frankentui.guide.generation()
-                            && source.session_id == self.retained_render.session_id
-                            && source.revisions.config == self.retained_render.revisions.config
-                            && source.revisions.scientific
-                                == self.retained_render.revisions.scientific
-                            && source.tick == self.retained_render.world.tick
-                    });
+                    let source_matches =
+                        self.guide_growth_source
+                            .is_some_and(|(source, generation)| {
+                                generation == self.frankentui.guide.generation()
+                                    && source.session_id == self.retained_render.session_id
+                                    && source.revisions.config
+                                        == self.retained_render.revisions.config
+                                    && source.revisions.scientific
+                                        == self.retained_render.revisions.scientific
+                                    && source.tick == self.retained_render.world.tick
+                            });
                     if !source_matches || !self.frankentui.guide_view_is_current() {
                         self.frankentui.guide_growth_draft = None;
                         self.guide_growth_source = None;
@@ -3759,8 +4062,9 @@ impl<'a> TerminalApp<'a> {
                     if self.frankentui.guide.ready() {
                         self.frankentui.guide_growth_draft = None;
                         self.guide_growth_source = None;
-                        self.frankentui.guide_notice =
-                            Some("This change is already observed. Enter continues the guide.".into());
+                        self.frankentui.guide_notice = Some(
+                            "This change is already observed. Enter continues the guide.".into(),
+                        );
                         return true;
                     }
                     if self.frankentui.guide.pending_command_id().is_some()
@@ -3793,7 +4097,11 @@ impl<'a> TerminalApp<'a> {
                         )
                         .map_or_else(
                             || "Configuration was not submitted; inspect the receipt.".into(),
-                            |id| format!("Configuration request {id}; its receipt reports the outcome."),
+                            |id| {
+                                format!(
+                                    "Configuration request {id}; its receipt reports the outcome."
+                                )
+                            },
                         ),
                     );
                 }
@@ -4365,18 +4673,17 @@ impl<'a> TerminalApp<'a> {
             .find(|(_, (agent, state))| {
                 pending.update.agent_ids.contains(&agent.id) && **state == SelectionState::Selected
             })
-            .map(|(index, _)| index);
+            .map(|(index, (agent, _))| (index, agent.uid.get()));
         let cleared = pending.update.mode == SelectionMode::Clear
             && pending.update.agent_ids.is_empty()
             && world
                 .agent_selection
                 .iter()
                 .all(|state| *state == SelectionState::None);
-        if let Some(index) = selected {
-            self.focused_agent_cursor = index;
-            self.manual_focus_cleared = false;
+        if let Some((row, uid)) = selected {
+            self.manual_focus = ManualFocus::Agent { row, uid };
         } else if cleared {
-            self.manual_focus_cleared = true;
+            self.manual_focus.clear();
         }
         if selected.is_some() || cleared {
             self.focus_lock = FocusLockMode::Manual;
@@ -4493,19 +4800,24 @@ impl<'a> TerminalApp<'a> {
         }
     }
 
-    /// Explicit batch-mode command barrier. Repainting never invokes this;
-    /// only a requested headless science step waits for its own receipt.
+    /// Apply a headless Step and wait for its scientific boundary.
     fn submit_and_wait(&mut self, command: ControlCommand) -> Result<()> {
+        let envelope = self
+            .prepare_envelope(command, None)
+            .map_err(|err| anyhow!("failed to prepare control command envelope: {err:?}"))?;
+        self.submit_envelope_and_wait(envelope)
+    }
+
+    /// Wait for application and, for a final persistence flush, journal commitment.
+    fn submit_envelope_and_wait(&mut self, envelope: CommandEnvelope) -> Result<()> {
         let timeout_secs = std::env::var("SCRIPTBOTS_COMMAND_BARRIER_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(120);
         let timeout = Duration::from_secs(timeout_secs);
         let deadline = Instant::now() + timeout;
-        let envelope = self
-            .prepare_envelope(command, None)
-            .map_err(|err| anyhow!("failed to prepare control command envelope: {err:?}"))?;
         let command_id = envelope.command_id;
+        let flush = matches!(&envelope.command, HostCommand::FlushPersistence);
         // A durable claim may finish after its acknowledgement times out. Keep
         // the exact identity/payload so retry cannot apply a second Step.
         loop {
@@ -4562,6 +4874,15 @@ impl<'a> TerminalApp<'a> {
                 })?;
             match status.application() {
                 ApplicationState::Applied(applied) => {
+                    if flush {
+                        if let JournalState::Failed(cause) = status.journal() {
+                            anyhow::bail!("headless final persistence failed: {cause:?}");
+                        }
+                        if !self.host.command_status_is_settled(&status)? {
+                            std::thread::park_timeout(Duration::from_millis(1));
+                            continue;
+                        }
+                    }
                     if let Some(polled) =
                         self.client.poll_snapshot(&mut self.snapshot_subscription)?
                     {
@@ -5083,6 +5404,9 @@ impl<'a> TerminalApp<'a> {
                 frame,
                 &self.replay_lab,
                 self.frankentui.checkpoint_branch.as_ref(),
+                self.canvas_review
+                    .as_ref()
+                    .and_then(|review| review.replay_summary.as_ref()),
                 self.snapshot.tick,
                 Style::default().fg(theme.text).bg(theme.surface),
             );
@@ -5121,6 +5445,7 @@ impl<'a> TerminalApp<'a> {
                     && (key.modifiers == Modifiers::NONE || key.modifiers == Modifiers::SHIFT)
                     && self.handle_guide_input(key.code)
                 {
+                    self.replay_lab.export_draft = None;
                     return Ok(false);
                 }
                 if self.frankentui.guide.visible && !self.palette_open {
@@ -5132,6 +5457,21 @@ impl<'a> TerminalApp<'a> {
                 {
                     self.frankentui.update(ShellMessage::Event(E::Key(key)));
                     return Ok(false);
+                }
+                if self.replay_lab.workflows.viewing_artifacts
+                    && !self.palette_open
+                    && !self.help_visible
+                    && key.modifiers != Modifiers::NONE
+                    && key.modifiers != Modifiers::SHIFT
+                {
+                    if key.modifiers == Modifiers::CTRL
+                        && matches!(key.code, K::Char('p' | 'P' | 'c'))
+                    {
+                        self.replay_lab.export_draft = None;
+                    } else {
+                        // Modified live controls must not reach the owner underneath this pane.
+                        return Ok(false);
+                    }
                 }
                 if !self.palette_open
                     && !self.help_visible
@@ -5239,6 +5579,21 @@ impl<'a> TerminalApp<'a> {
                 if self.frankentui.branch_draft.is_some() || self.frankentui.guide.visible {
                     return Ok(false);
                 }
+                if self.replay_lab.workflows.viewing_artifacts
+                    && !self.palette_open
+                    && !self.help_visible
+                {
+                    match terminal_mouse(mouse).kind {
+                        MouseEventKind::ScrollUp => {
+                            self.replay_lab.scroll = self.replay_lab.scroll.saturating_sub(1)
+                        }
+                        MouseEventKind::ScrollDown => {
+                            self.replay_lab.scroll = self.replay_lab.scroll.saturating_add(1)
+                        }
+                        _ => {}
+                    }
+                    return Ok(false);
+                }
                 self.handle_mouse(terminal_mouse(mouse))?;
                 Ok(false)
             }
@@ -5248,6 +5603,22 @@ impl<'a> TerminalApp<'a> {
                 self.palette_query
                     .extend(paste.text.chars().filter(|ch| !ch.is_control()).take(256));
                 self.palette_selected_index = 0;
+                Ok(false)
+            }
+            E::Paste(paste)
+                if !self.help_visible
+                    && !self.frankentui.guide.visible
+                    && self.frankentui.branch_draft.is_none()
+                    && self.frankentui.route == ShellRoute::Replay
+                    && self.replay_lab.enabled
+                    && self.replay_lab.workflows.viewing_replay =>
+            {
+                // Preserve invalid pasted text so it cannot silently authorize
+                // another tick after whitespace, signs, or excess digits vanish.
+                self.replay_lab
+                    .workflows
+                    .dispatch(LabAction::ReplayTickText(paste.text));
+                self.replay_lab.scroll = 0;
                 Ok(false)
             }
             _ => Ok(false),
@@ -5279,6 +5650,9 @@ impl<'a> TerminalApp<'a> {
             },
         );
         let reviewed = self.replay_lab.workflows.poll();
+        if !self.replay_lab.workflows.viewing_artifacts {
+            self.replay_lab.export_draft = None;
+        }
         if let (Some(branch), Some(report)) = (
             self.replay_lab.workflows.branch.as_ref(),
             self.replay_lab.workflows.branch_report.as_ref(),
@@ -5291,6 +5665,8 @@ impl<'a> TerminalApp<'a> {
         if active
             && self.replay_lab.refresh_saved
             && self.replay_lab.workflows.checkpoint_view == LabCheckpointView::SavedCuts
+            && !self.replay_lab.workflows.viewing_replay
+            && !self.replay_lab.workflows.viewing_artifacts
             && !self.replay_lab.workflows.is_busy()
         {
             self.replay_lab.refresh_saved = false;
@@ -5311,12 +5687,53 @@ impl<'a> TerminalApp<'a> {
                 .workflows
                 .synchronize(session, LabPanel::Inactive);
         }
+        if let Some(review) = self.replay_lab.workflows.take_replay_review()
+            && active
+            && self.frankentui.route == frankentui_shell::ShellRoute::Replay
+            && self.replay_lab.workflows.viewing_replay
+            && self.replay_lab.workflows.replay_checkpoint.as_ref()
+                == Some(&review.summary.checkpoint)
+            && self.selected_checkpoint_id()
+                == Some(review.summary.checkpoint.checkpoint_id.as_str())
+            && review.summary.session_id == session
+            && review.snapshot.session_id == session
+            && review.snapshot.world.tick == review.summary.target_tick
+        {
+            let summary = review.summary;
+            let verification = match &summary.verification {
+                LabReplayVerification::SavedCut => "verified saved cut".to_owned(),
+                LabReplayVerification::CapturedInterval {
+                    verified_through_tick,
+                    ..
+                } => format!("verified through captured tick {verified_through_tick}"),
+            };
+            let message = format!(
+                "Reviewing tick {} from checkpoint {} at tick {}; {verification}; live owner unchanged",
+                summary.target_tick, summary.checkpoint.checkpoint_id, summary.checkpoint.tick,
+            );
+            self.show_canvas_review(
+                &review.snapshot,
+                Some(summary.checkpoint.checkpoint_id.clone()),
+            );
+            if let Some(frame) = &mut self.canvas_review {
+                frame.replayed_from_tick = (summary.target_tick > summary.checkpoint.tick)
+                    .then_some(summary.checkpoint.tick);
+                frame.replay_summary = Some(summary);
+            }
+            self.frankentui.status_message = Some(message.clone());
+            self.push_toast(message);
+            self.replay_lab
+                .workflows
+                .synchronize(session, LabPanel::Inactive);
+        }
     }
 
     fn project_replay_catalog(&mut self) {
         use science_screens::{CheckpointViewEntry, ReplayViewData, ScreenDataState};
         let lab = &self.replay_lab;
-        let data = if lab.workflows.checkpoint_view == LabCheckpointView::SavedCuts {
+        let data = if lab.workflows.viewing_artifacts {
+            ScreenDataState::empty("Return from retained files to select a checkpoint.")
+        } else if lab.workflows.checkpoint_view == LabCheckpointView::SavedCuts {
             lab.workflows.checkpoints.as_ref().map_or_else(
                 || ScreenDataState::empty("No saved checkpoint page is loaded; R refreshes."),
                 |page| {
@@ -5524,11 +5941,13 @@ impl<'a> TerminalApp<'a> {
                     reason: reason.chars().take(2048).collect(),
                 },
             };
-            self.frankentui.guide.observe_checkpoint_save(&LabCheckpointSave {
-                request_id: request_id.clone(),
-                session_id: *session_id,
-                state,
-            });
+            self.frankentui
+                .guide
+                .observe_checkpoint_save(&LabCheckpointSave {
+                    request_id: request_id.clone(),
+                    session_id: *session_id,
+                    state,
+                });
             self.guide_checkpoint_request = None;
         }
         if result.is_ok() {
@@ -5996,6 +6415,7 @@ impl<'a> TerminalApp<'a> {
             day_night: frame.config.render.resolved_day_night(),
             source_checkpoint,
             replayed_from_tick: None,
+            replay_summary: None,
         });
         self.archipelago_view = false;
         self.hover_tooltip = None;
@@ -6107,8 +6527,10 @@ impl<'a> TerminalApp<'a> {
                         .map_or((norm_pos.0 * world_w, norm_pos.1 * world_h), |a| {
                             (a.position[0], a.position[1])
                         });
-                    self.focused_agent_cursor = best_idx;
-                    self.manual_focus_cleared = false;
+                    self.manual_focus = ManualFocus::Agent {
+                        row: best_idx,
+                        uid: uid.get(),
+                    };
                     self.pending_selections.clear();
                     self.focus_lock = FocusLockMode::Manual;
                     self.snapshot.focused_agent_uid = Some(uid.0);
@@ -6663,8 +7085,18 @@ impl<'a> TerminalApp<'a> {
             } else {
                 "REVIEW"
             };
+            let verification = review
+                .replay_summary
+                .as_ref()
+                .map_or_else(String::new, |summary| match &summary.verification {
+                    LabReplayVerification::SavedCut => " | verified saved cut".to_owned(),
+                    LabReplayVerification::CapturedInterval {
+                        verified_through_tick,
+                        ..
+                    } => format!(" | verified through {verified_through_tick}"),
+                });
             format!(
-                "World Map {}×{} | {source} tick {} (live {}){} | g live",
+                "World Map {}×{} | {source} tick {} (live {}){}{verification} | g live",
                 review.snapshot.world_size.0,
                 review.snapshot.world_size.1,
                 review.snapshot.tick,
@@ -7397,8 +7829,7 @@ impl<'a> TerminalApp<'a> {
         }
 
         // Legend for brain paging
-        if self.snapshot.agent_count > 0 {
-            let ai = self.focused_agent_cursor % self.snapshot.agent_count;
+        if let Some(uid) = self.snapshot.focused_agent_uid {
             let total_layers = self.snapshot.brain_layers.len();
             let li = if total_layers == 0 {
                 0
@@ -7409,7 +7840,7 @@ impl<'a> TerminalApp<'a> {
                 Span::styled("Focus ", self.palette.header_style()),
                 Span::raw(format!(
                     "agent #{:>3}  layer {:>2}/{}  row {:>3}",
-                    ai, li, total_layers, self.activation_row_offset
+                    uid, li, total_layers, self.activation_row_offset
                 )),
             ]));
         }
@@ -9103,12 +9534,10 @@ impl<'a> TerminalApp<'a> {
                 self.palette.header_style(),
             ));
 
-        let diet_desc = if tooltip.diet < 0.33 {
-            "Plant"
-        } else if tooltip.diet > 0.66 {
-            "Meat"
-        } else {
-            "Omni"
+        let diet_desc = match DietClass::from_tendency(tooltip.diet) {
+            DietClass::Herbivore => "Plant",
+            DietClass::Omnivore => "Omni",
+            DietClass::Carnivore => "Meat",
         };
         let brain_label = tooltip
             .brain_key
@@ -9127,8 +9556,10 @@ impl<'a> TerminalApp<'a> {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Result<bool> {
-        if key.code == KeyCode::F(1) && !self.palette_open {
-            self.handle_guide_input(ftui::core::event::KeyCode::F(1));
+        if key.code == KeyCode::F(1)
+            && !self.palette_open
+            && self.handle_guide_input(ftui::core::event::KeyCode::F(1))
+        {
             return Ok(false);
         }
         if matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R'))
@@ -9462,20 +9893,14 @@ impl<'a> TerminalApp<'a> {
                 if self.rail_visible && !self.snapshot.narrative.is_empty() {
                     self.move_rail_selection(-1);
                 } else {
-                    self.manual_focus_cleared = false;
-                    self.pending_selections.clear();
-                    self.focused_agent_cursor = self.focused_agent_cursor.saturating_sub(1);
-                    self.refresh_snapshot();
+                    self.browse_manual_focus(-1);
                 }
             }
             (KeyCode::Right, _) => {
                 if self.rail_visible && !self.snapshot.narrative.is_empty() {
                     self.move_rail_selection(1);
                 } else {
-                    self.manual_focus_cleared = false;
-                    self.pending_selections.clear();
-                    self.focused_agent_cursor = self.focused_agent_cursor.saturating_add(1);
-                    self.refresh_snapshot();
+                    self.browse_manual_focus(1);
                 }
             }
             (KeyCode::Char('v'), KeyModifiers::NONE) => {
@@ -9522,10 +9947,7 @@ impl<'a> TerminalApp<'a> {
                 self.push_event(self.snapshot.tick, EventKind::Info, "Focus: Oldest agents");
             }
             (KeyCode::Char('m') | KeyCode::Char('M'), _) => {
-                self.manual_focus_cleared = false;
-                self.pending_selections.clear();
-                self.focus_lock = FocusLockMode::Manual;
-                self.refresh_snapshot();
+                self.browse_manual_focus(0);
                 self.push_event(self.snapshot.tick, EventKind::Info, "Focus: Manual");
             }
             _ => {}
@@ -9639,6 +10061,18 @@ impl<'a> TerminalApp<'a> {
         &self.snapshot
     }
 
+    fn browse_manual_focus(&mut self, offset: isize) {
+        self.manual_focus.browse(
+            &self.snapshot.agents,
+            self.snapshot.focused_agent_uid,
+            offset,
+            |agent| agent.uid,
+        );
+        self.pending_selections.clear();
+        self.focus_lock = FocusLockMode::Manual;
+        self.refresh_snapshot();
+    }
+
     fn refresh_snapshot(&mut self) {
         let next_request_revision = BrainInspectionRevision::new(
             self.brain_inspection_revision
@@ -9672,16 +10106,9 @@ impl<'a> TerminalApp<'a> {
 
         // Determine focused agent id
         let agent_id_opt = match self.focus_lock {
-            FocusLockMode::Manual => {
-                if !self.manual_focus_cleared && snap.agent_count > 0 {
-                    world
-                        .world
-                        .agents
-                        .get(self.focused_agent_cursor % snap.agent_count)
-                } else {
-                    None
-                }
-            }
+            FocusLockMode::Manual => self
+                .manual_focus
+                .resolve(&world.world.agents, |agent| agent.uid.get()),
             FocusLockMode::TopPredator => snap
                 .leaderboard
                 .first()
@@ -9786,21 +10213,8 @@ impl<'a> TerminalApp<'a> {
         if request_issued {
             self.brain_inspection_revision = next_request_revision;
         }
-        self.ingest_events(&snap);
+        self.ingest_tick_history(&FrameStats::from_snapshot(&snap, None));
         self.snapshot = snap;
-
-        // Ingest science chart time-series samples (bd-2z0.14.2.3)
-        let chart_sample = science_widgets::ChartSample {
-            tick: self.snapshot.tick,
-            population: self.snapshot.agent_count as u64,
-            avg_energy: self.snapshot.avg_energy,
-            births: self.snapshot.births as u32,
-            deaths: self.snapshot.deaths as u32,
-        };
-        self.science_chart
-            .push_sample(chart_sample.clone(), self.snapshot.tick);
-        self.frankentui
-            .ingest_chart_sample(chart_sample, self.snapshot.tick);
 
         // Update 2D brain activation grid view (bd-2z0.14.2.3)
         let brain_grid_data = {
@@ -9925,48 +10339,57 @@ impl<'a> TerminalApp<'a> {
         );
     }
 
-    fn ingest_events(&mut self, new_snapshot: &Snapshot) {
-        if new_snapshot.tick <= self.last_event_tick && new_snapshot.tick <= self.snapshot.tick {
+    fn ingest_tick_history(&mut self, stats: &FrameStats) {
+        self.ingest_events(stats);
+        let sample = science_widgets::ChartSample {
+            tick: stats.tick,
+            population: stats.agent_count as u64,
+            avg_energy: stats.avg_energy,
+            births: stats.births as u32,
+            deaths: stats.deaths as u32,
+        };
+        self.science_chart.push_sample(sample.clone(), stats.tick);
+        self.frankentui.ingest_chart_sample(sample, stats.tick);
+    }
+
+    fn ingest_events(&mut self, stats: &FrameStats) {
+        let (previous_tick, previous_population) =
+            std::mem::replace(&mut self.last_event_census, (stats.tick, stats.agent_count));
+        if stats.tick <= self.last_event_tick && stats.tick <= previous_tick {
             return;
         }
 
-        if new_snapshot.tick > self.last_event_tick {
-            if new_snapshot.births > 0 {
-                let plural = if new_snapshot.births == 1 { "" } else { "s" };
+        if stats.tick > self.last_event_tick {
+            if stats.births > 0 {
+                let plural = if stats.births == 1 { "" } else { "s" };
                 self.push_event(
-                    new_snapshot.tick,
+                    stats.tick,
                     EventKind::Birth,
-                    format!("{} birth{}", new_snapshot.births, plural),
+                    format!("{} birth{}", stats.births, plural),
                 );
             }
-            if new_snapshot.deaths > 0 {
-                let plural = if new_snapshot.deaths == 1 { "" } else { "s" };
+            if stats.deaths > 0 {
+                let plural = if stats.deaths == 1 { "" } else { "s" };
                 self.push_event(
-                    new_snapshot.tick,
+                    stats.tick,
                     EventKind::Death,
-                    format!("{} death{}", new_snapshot.deaths, plural),
+                    format!("{} death{}", stats.deaths, plural),
                 );
             }
         }
 
-        if new_snapshot.tick > self.snapshot.tick {
-            let delta = new_snapshot.agent_count as i64 - self.snapshot.agent_count as i64;
-            if delta > 0 {
+        if stats.tick > previous_tick {
+            let delta = stats.agent_count as i64 - previous_population as i64;
+            if delta != 0 {
                 self.push_event(
-                    new_snapshot.tick,
+                    stats.tick,
                     EventKind::Population,
-                    format!("Population +{}", delta),
-                );
-            } else if delta < 0 {
-                self.push_event(
-                    new_snapshot.tick,
-                    EventKind::Population,
-                    format!("Population {}", delta),
+                    format!("Population {delta:+}"),
                 );
             }
         }
 
-        self.last_event_tick = new_snapshot.tick;
+        self.last_event_tick = stats.tick;
     }
 
     fn push_event(&mut self, tick: u64, kind: EventKind, message: impl Into<String>) {
@@ -10319,6 +10742,8 @@ struct CanvasReviewFrame {
     day_night: (u32, f32),
     source_checkpoint: Option<String>,
     replayed_from_tick: Option<u64>,
+    /// Exact provider evidence travels with the displayed historical frame.
+    replay_summary: Option<LabReplaySummary>,
 }
 
 /// One agent's senses, explained (bd-16g.4.2).
@@ -10435,25 +10860,6 @@ impl DietSplit {
             DietClass::Herbivore => self.herbivores += 1,
             DietClass::Omnivore => self.omnivores += 1,
             DietClass::Carnivore => self.carnivores += 1,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum DietClass {
-    Herbivore,
-    Omnivore,
-    Carnivore,
-}
-
-impl DietClass {
-    fn from_tendency(tendency: f32) -> Self {
-        if tendency <= 0.33 {
-            DietClass::Herbivore
-        } else if tendency >= 0.66 {
-            DietClass::Carnivore
-        } else {
-            DietClass::Omnivore
         }
     }
 }
@@ -11198,9 +11604,14 @@ pub const HEADLESS_REPORT_SCHEMA: &str = "scriptbots.terminal-headless.v1";
 pub struct HeadlessReport {
     schema: &'static str,
     scenario: ScenarioSummary,
+    /// Scientific horizon and maximum number of evenly spaced captures.
+    budget: HeadlessBudget,
     initial: FrameStats,
     frames: Vec<FrameStats>,
     summary: ReportSummary,
+    /// Running sum over every completed scientific tick, including uncaptured ones.
+    #[serde(skip)]
+    energy_sum: f64,
     /// The final observed narrative ring, not a claim that every run event was retained.
     narrative_events: Vec<scriptbots_core::narrative::EventRecord>,
     narrative_dropped_events: u64,
@@ -11225,27 +11636,102 @@ impl From<&ScenarioIdentityV0> for ScenarioSummary {
 }
 
 impl HeadlessReport {
-    fn new(initial_snapshot: Snapshot, scenario: &ScenarioIdentityV0) -> Self {
+    fn new(
+        initial_snapshot: Snapshot,
+        scenario: &ScenarioIdentityV0,
+        budget: HeadlessBudget,
+    ) -> Self {
+        let initial = FrameStats::from_snapshot(&initial_snapshot, None);
+        let summary = ReportSummary::from_initial(&initial);
         Self {
             schema: HEADLESS_REPORT_SCHEMA,
             scenario: ScenarioSummary::from(scenario),
-            initial: FrameStats::from_snapshot(&initial_snapshot, None),
+            budget,
+            initial,
             frames: Vec::new(),
-            summary: ReportSummary::default(),
+            summary,
+            energy_sum: 0.0,
             narrative_events: initial_snapshot.narrative,
             narrative_dropped_events: initial_snapshot.narrative_dropped,
         }
     }
 
-    fn record(&mut self, snapshot: &Snapshot, buffer: HeadlessBufferEvidence) {
-        self.frames
-            .push(FrameStats::from_snapshot(snapshot, Some(buffer)));
-        self.narrative_events.clone_from(&snapshot.narrative);
-        self.narrative_dropped_events = snapshot.narrative_dropped;
+    fn record(&mut self, snapshot: FrameStats) -> Result<()> {
+        ensure!(
+            Some(snapshot.tick) == self.summary.final_tick.checked_add(1),
+            "headless Step must publish exactly one next tick: expected tick {:?}, observed tick {}",
+            self.summary.final_tick.checked_add(1),
+            snapshot.tick
+        );
+        ensure!(
+            self.summary.ticks_simulated < self.budget.ticks as u64,
+            "headless report exceeded its requested tick budget"
+        );
+        ensure!(
+            snapshot.buffer.is_none() || self.frames.len() < self.budget.frame_limit,
+            "headless report exceeded its capture budget"
+        );
+        let total_births = self
+            .summary
+            .total_births
+            .checked_add(snapshot.births)
+            .context("headless birth count overflow")?;
+        let total_deaths = self
+            .summary
+            .total_deaths
+            .checked_add(snapshot.deaths)
+            .context("headless death count overflow")?;
+        let total_spike_hits = self
+            .summary
+            .total_spike_hits
+            .checked_add(u64::from(snapshot.spike_hits))
+            .context("headless spike count overflow")?;
+        let energy_sum = self.energy_sum + f64::from(snapshot.avg_energy);
+        ensure!(
+            energy_sum.is_finite(),
+            "headless energy aggregate is not finite"
+        );
+
+        if self.summary.ticks_simulated == 0 {
+            self.summary.avg_energy_min = snapshot.avg_energy;
+            self.summary.avg_energy_max = snapshot.avg_energy;
+        } else {
+            self.summary.avg_energy_min = self.summary.avg_energy_min.min(snapshot.avg_energy);
+            self.summary.avg_energy_max = self.summary.avg_energy_max.max(snapshot.avg_energy);
+        }
+        self.energy_sum = energy_sum;
+        self.summary.ticks_simulated += 1;
+        self.summary.final_tick = snapshot.tick;
+        self.summary.final_epoch = snapshot.epoch;
+        self.summary.final_agent_count = snapshot.agent_count;
+        self.summary.total_births = total_births;
+        self.summary.total_deaths = total_deaths;
+        self.summary.total_spike_hits = total_spike_hits;
+        if snapshot.buffer.is_some() {
+            self.frames.push(snapshot);
+        }
+        self.summary.frame_count = self.frames.len();
+        Ok(())
     }
 
-    fn finalize(&mut self, world_digest: Option<String>) {
-        self.summary = ReportSummary::from(&self.initial, &self.frames, world_digest);
+    fn finalize(&mut self, world_digest: Option<String>) -> Result<()> {
+        ensure!(
+            self.summary.ticks_simulated == self.budget.ticks as u64,
+            "headless run completed {} ticks, requested {}",
+            self.summary.ticks_simulated,
+            self.budget.ticks
+        );
+        ensure!(
+            self.frames.len() == self.budget.frame_limit.min(self.budget.ticks)
+                && self
+                    .frames
+                    .last()
+                    .is_some_and(|frame| frame.tick == self.summary.final_tick),
+            "headless report is missing its requested captures or final frame"
+        );
+        self.summary.avg_energy_mean =
+            (self.energy_sum / self.summary.ticks_simulated as f64) as f32;
+        self.summary.world_digest = world_digest;
         match serde_json::to_string(&self.narrative_events) {
             Ok(events_json) => info!(
                 final_tick = self.summary.final_tick,
@@ -11256,6 +11742,7 @@ impl HeadlessReport {
             ),
             Err(error) => warn!(%error, "headless narrative ring serialization failed"),
         }
+        Ok(())
     }
 
     fn write_json(&self, path: &Path) -> Result<()> {
@@ -11281,6 +11768,20 @@ struct FrameStats {
 }
 
 impl FrameStats {
+    fn from_publication(snapshot: &RenderSnapshot) -> Self {
+        let summary = snapshot.completed_summary.as_ref();
+        Self {
+            tick: summary.map_or(snapshot.world.tick, |summary| summary.tick.0),
+            epoch: snapshot.world.epoch,
+            agent_count: snapshot.world.agents.len(),
+            births: summary.map_or(0, |summary| summary.births),
+            deaths: summary.map_or(0, |summary| summary.deaths),
+            spike_hits: summary.map_or(0, |summary| summary.spike_hits),
+            avg_energy: summary.map_or(0.0, |summary| summary.average_energy),
+            buffer: None,
+        }
+    }
+
     fn from_snapshot(snapshot: &Snapshot, buffer: Option<HeadlessBufferEvidence>) -> Self {
         Self {
             tick: snapshot.tick,
@@ -11809,65 +12310,20 @@ struct ReportSummary {
 }
 
 impl ReportSummary {
-    fn from(initial: &FrameStats, frames: &[FrameStats], world_digest: Option<String>) -> Self {
-        if frames.is_empty() {
-            return Self {
-                frame_count: 0,
-                ticks_simulated: 0,
-                final_tick: initial.tick,
-                final_epoch: initial.epoch,
-                final_agent_count: initial.agent_count,
-                total_births: 0,
-                total_deaths: 0,
-                total_spike_hits: 0,
-                avg_energy_mean: initial.avg_energy,
-                avg_energy_min: initial.avg_energy,
-                avg_energy_max: initial.avg_energy,
-                world_digest,
-            };
-        }
-
-        let frame_count = frames.len();
-        let final_stats = frames.last().expect("frame list not empty");
-        let ticks_simulated = final_stats.tick.saturating_sub(initial.tick);
-
-        let total_births = frames.iter().map(|frame| frame.births).sum();
-        let total_deaths = frames.iter().map(|frame| frame.deaths).sum();
-        let total_spike_hits = frames.iter().map(|frame| u64::from(frame.spike_hits)).sum();
-
-        let mut min_energy = f32::INFINITY;
-        let mut max_energy = f32::NEG_INFINITY;
-        let mut energy_sum = 0.0_f32;
-        for frame in frames {
-            let energy = frame.avg_energy;
-            if energy < min_energy {
-                min_energy = energy;
-            }
-            if energy > max_energy {
-                max_energy = energy;
-            }
-            energy_sum += energy;
-        }
-
-        let avg_energy_mean = if frame_count > 0 {
-            energy_sum / frame_count as f32
-        } else {
-            initial.avg_energy
-        };
-
+    fn from_initial(initial: &FrameStats) -> Self {
         Self {
-            frame_count,
-            ticks_simulated,
-            final_tick: final_stats.tick,
-            final_epoch: final_stats.epoch,
-            final_agent_count: final_stats.agent_count,
-            total_births,
-            total_deaths,
-            total_spike_hits,
-            avg_energy_mean,
-            avg_energy_min: min_energy,
-            avg_energy_max: max_energy,
-            world_digest,
+            frame_count: 0,
+            ticks_simulated: 0,
+            final_tick: initial.tick,
+            final_epoch: initial.epoch,
+            final_agent_count: initial.agent_count,
+            total_births: 0,
+            total_deaths: 0,
+            total_spike_hits: 0,
+            avg_energy_mean: initial.avg_energy,
+            avg_energy_min: initial.avg_energy,
+            avg_energy_max: initial.avg_energy,
+            world_digest: None,
         }
     }
 }
@@ -20199,6 +20655,7 @@ for case in ('panic', 'subscription', 'renderer'):
                 branch_name: "close-during-handoff".into(),
                 ticks: crate::control::MAX_CHECKPOINT_BRANCH_TICKS,
                 intervention: None,
+                intervention_delay_ticks: 0,
             });
             let mut model = LiveTerminalModel::new(app).unwrap();
             model.cancelled_service_route = Some(ShellRoute::Replay);
@@ -22260,6 +22717,284 @@ for case in ('panic', 'subscription', 'renderer'):
         }
     }
 
+    fn terminal_family_fixture(
+        metrics: Vec<LabMetric>,
+    ) -> scriptbots_runtime::lab_workflows::LabComparisonFamily {
+        use scriptbots_runtime::lab_workflows::{LabComparison, LabComparisonFamily};
+
+        let challenger_variants = vec!["treatment-a".to_owned(), "treatment-b".to_owned()];
+        let mut comparisons = Vec::new();
+        for challenger in &challenger_variants {
+            for metric in &metrics {
+                comparisons.push(LabComparison {
+                    experiment_id: "terminal-family".into(),
+                    baseline_variant: "baseline".into(),
+                    challenger_variant: challenger.clone(),
+                    metric: *metric,
+                    endpoint_tick: 2,
+                    matched_seeds: vec![7],
+                    mean_difference: f64::from(u32::try_from(comparisons.len() + 1).unwrap()),
+                    ci_95: None,
+                    standardized_effect: None,
+                    p_value: None,
+                    adjusted_p_value: None,
+                    descriptive_only: true,
+                    underpowered_reason: Some("one observation".into()),
+                    undefined_effect_reason: Some("paired variance unavailable".into()),
+                    plan_digest: "terminal-family-plan".into(),
+                    status_generation: 3,
+                });
+            }
+        }
+        LabComparisonFamily {
+            schema_version: 1,
+            experiment_id: "terminal-family".into(),
+            baseline_variant: "baseline".into(),
+            challenger_variants,
+            metrics,
+            endpoint_tick: 2,
+            matched_seeds: vec![7],
+            plan_digest: "terminal-family-plan".into(),
+            status_generation: 3,
+            correction: "benjamini_hochberg".into(),
+            alpha: 0.05,
+            alternative: "two_sided".into(),
+            bootstrap_iterations: 2000,
+            permutation_iterations: 4000,
+            resampling_seed: 0x7453,
+            recommended_pairs: 10,
+            inference: None,
+            comparisons,
+        }
+    }
+
+    fn terminal_family_lab() -> TerminalExperimentLab {
+        use scriptbots_runtime::lab_workflows::{
+            LabExperiment, LabExperimentSummary, LabVariantProgress, LabWorkflowResponse,
+        };
+
+        let mut lab = TerminalExperimentLab {
+            enabled: true,
+            selected_row: Some("treatment-a".into()),
+            ..TerminalExperimentLab::default()
+        };
+        lab.workflows
+            .synchronize(HostSessionId::new(1), LabPanel::Experiments);
+        lab.workflows.selected_experiment = Some("terminal-family".into());
+        lab.workflows.baseline = Some("baseline".into());
+        lab.workflows.challenger = Some("treatment-a".into());
+        lab.workflows.metric = LabMetric::TotalFood;
+        lab.workflows.batch = Some(LabExperiment {
+            summary: LabExperimentSummary {
+                experiment_id: "terminal-family".into(),
+                status: "completed".into(),
+                total_runs: 3,
+                completed_runs: 3,
+                failed_runs: 0,
+            },
+            plan_digest: "terminal-family-plan".into(),
+            generation: 3,
+            variants: ["baseline", "treatment-a", "treatment-b"]
+                .into_iter()
+                .map(|id| LabVariantProgress {
+                    variant_id: id.into(),
+                    brain_family: "mlp.baseline".into(),
+                    total_runs: 1,
+                    completed_runs: 1,
+                    failed_runs: 0,
+                    running_runs: 0,
+                })
+                .collect(),
+            error_reason: None,
+        });
+        lab.workflows.submit = Some(Arc::new(|request| match request {
+            LabWorkflowRequest::CompareFamily {
+                experiment_id,
+                baseline_variant,
+                challenger_variants,
+                metrics,
+            } => {
+                assert_eq!(experiment_id, "terminal-family");
+                assert_eq!(baseline_variant, "baseline");
+                assert_eq!(challenger_variants, ["treatment-a", "treatment-b"]);
+                Ok(LabWorkflowResponse::ComparisonFamily(terminal_family_fixture(metrics)))
+            }
+            other => panic!("unexpected terminal family fixture request: {other:?}"),
+        }));
+        lab
+    }
+
+    fn finish_terminal_family_request(lab: &mut TerminalExperimentLab) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lab.workflows.is_busy() {
+            let _ = lab.workflows.poll();
+            assert!(Instant::now() < deadline, "terminal family fixture deadline");
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        assert!(
+            lab.workflows.comparison_family.is_some(),
+            "family response was not accepted: {:?}",
+            lab.workflows.notice,
+        );
+    }
+
+    fn render_terminal_family(lab: &TerminalExperimentLab, width: u16, height: u16) -> String {
+        let mut terminal =
+            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                science_screens::render_live_experiments_screen(frame, lab, Style::default());
+            })
+            .unwrap();
+        export::buffer_to_plain_text(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn terminal_comparison_family_keys_route_scope_and_page_without_resubmission() {
+        use ftui::core::event::KeyCode as K;
+        use std::sync::Mutex;
+
+        let session = HostSessionId::new(1);
+        let mut lab = terminal_family_lab();
+        let provider = lab.workflows.submit.take().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&requests);
+        lab.workflows.submit = Some(Arc::new(move |request| {
+            observed.lock().unwrap().push(request.clone());
+            provider(request)
+        }));
+
+        assert!(lab.handle_key(K::Char('g'), session));
+        finish_terminal_family_request(&mut lab);
+        assert_eq!(
+            lab.workflows.comparison_family.as_ref().unwrap().comparisons.len(),
+            2,
+        );
+        assert_eq!(
+            lab.workflows.comparison_family.as_ref().unwrap().metrics,
+            [LabMetric::TotalFood],
+        );
+        assert!(lab.handle_key(K::Escape, session));
+        assert!(lab.workflows.comparison_family.is_none());
+        assert_eq!(lab.workflows.metric, LabMetric::TotalFood);
+        assert_eq!(lab.workflows.baseline.as_deref(), Some("baseline"));
+        assert_eq!(lab.workflows.challenger.as_deref(), Some("treatment-a"));
+
+        assert!(lab.handle_key(K::Char('G'), session));
+        finish_terminal_family_request(&mut lab);
+        let retained = lab.workflows.comparison_family.clone();
+        assert_eq!(retained.as_ref().unwrap().comparisons.len(), 16);
+        for (key, expected) in [
+            (K::Right, COMPARISONS_PER_PAGE),
+            (K::Char('['), 0),
+            (K::End, COMPARISONS_PER_PAGE),
+            (K::Home, 0),
+            (K::Char(']'), COMPARISONS_PER_PAGE),
+            (K::Left, 0),
+        ] {
+            assert!(lab.handle_key(key, session));
+            assert_eq!(lab.workflows.comparison_family_offset, expected);
+            assert_eq!(lab.workflows.comparison_family, retained);
+            assert!(!lab.workflows.is_busy());
+        }
+        assert!(lab.handle_key(K::PageDown, session));
+        assert_eq!(lab.scroll, 6);
+        assert!(lab.handle_key(K::Down, session));
+        assert_eq!(lab.scroll, 7);
+        assert!(lab.handle_key(K::Up, session));
+        assert_eq!(lab.scroll, 6);
+        assert!(lab.handle_key(K::PageUp, session));
+        assert_eq!(lab.scroll, 0);
+        assert!(lab.handle_key(K::Char('B'), session));
+        assert!(lab.workflows.comparison_family.is_none());
+        assert_eq!(lab.workflows.comparison_family_offset, 0);
+        assert_eq!(lab.selected_row.as_deref(), Some("treatment-a"));
+        assert_eq!(lab.workflows.metric, LabMetric::TotalFood);
+        assert_eq!(lab.workflows.baseline.as_deref(), Some("baseline"));
+        assert_eq!(lab.workflows.challenger.as_deref(), Some("treatment-a"));
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "paging, scrolling and back must not rerun analysis");
+        for (request, expected_metrics) in requests
+            .iter()
+            .zip([vec![LabMetric::TotalFood], LabMetric::ALL.to_vec()])
+        {
+            let LabWorkflowRequest::CompareFamily {
+                challenger_variants, metrics, ..
+            } = request else {
+                panic!("expected one complete comparison family request");
+            };
+            assert_eq!(challenger_variants, &["treatment-a", "treatment-b"]);
+            assert_eq!(metrics, &expected_metrics);
+        }
+    }
+
+    #[test]
+    fn terminal_comparison_family_report_scrolls_every_endpoint_in_small_viewports() {
+        use ftui::core::event::KeyCode as K;
+        use std::{collections::BTreeSet, sync::atomic::{AtomicUsize, Ordering}};
+
+        let session = HostSessionId::new(1);
+        let mut lab = terminal_family_lab();
+        let provider = lab.workflows.submit.take().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&requests);
+        lab.workflows.submit = Some(Arc::new(move |request| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            provider(request)
+        }));
+        assert!(lab.handle_key(K::Char('G'), session));
+        finish_terminal_family_request(&mut lab);
+
+        let wide = render_terminal_family(&lab, 180, 60);
+        assert!(wide.contains("JOINT EXPERIMENT COMPARISON"));
+        assert!(wide.contains("2 challengers × 8 endpoints = 16 comparisons"));
+        assert!(wide.contains("benjamini_hochberg correction across all 16 comparisons"));
+        assert!(wide.contains("Descriptive only"));
+        assert!(wide.contains("Verified source generation 3"));
+        assert!(!wide.contains("g all other arms at this endpoint"));
+        for metric in LabMetric::ALL {
+            assert!(wide.contains(&format!("treatment-a · {}:", metric.label())));
+            assert!(!wide.contains(&format!("treatment-b · {}:", metric.label())));
+        }
+
+        // The real 80×24 paragraph wraps, then clamps vertical scrolling.
+        // Every cell and both limitation reasons must remain reachable even
+        // when a single retained eight-cell page is taller than the viewport.
+        let first = render_terminal_family(&lab, 80, 24);
+        assert!(!first.contains("treatment-a · Total food:"));
+        let mut seen = BTreeSet::new();
+        let mut saw_interpretation_limit = false;
+        let mut saw_undefined_effect = false;
+        let mut saw_report_footer = false;
+        for challenger in ["treatment-a", "treatment-b"] {
+            assert_eq!(lab.scroll, 0, "changing report page resets vertical position");
+            for _ in 0..24 {
+                let visible = render_terminal_family(&lab, 80, 24);
+                for metric in LabMetric::ALL {
+                    if visible.contains(&format!("{challenger} · {}:", metric.label())) {
+                        seen.insert((challenger, metric.key()));
+                    }
+                }
+                saw_interpretation_limit |= visible.contains("Interpretation limit:");
+                saw_undefined_effect |= visible.contains("Undefined standardized effect:");
+                saw_report_footer |= visible.contains("Each value describes a final-state endpoint");
+                assert!(lab.handle_key(K::PageDown, session));
+            }
+            assert!(lab.scroll > 0);
+            assert!(lab.handle_key(K::Char(']'), session));
+        }
+        assert_eq!(seen.len(), 16, "a small terminal must reach the complete matrix");
+        assert!(saw_interpretation_limit && saw_undefined_effect && saw_report_footer);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(lab.handle_key(K::Escape, session));
+        let setup = render_terminal_family(&lab, 180, 60);
+        assert!(setup.contains("g all other arms at this endpoint"));
+        assert!(!setup.contains("JOINT EXPERIMENT COMPARISON"));
+        assert_eq!(lab.workflows.metric, LabMetric::TotalFood);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn live_experiment_catalog_pages_and_reaches_every_arm() {
         use frankentui_shell::ShellRoute;
@@ -22524,10 +23259,661 @@ for case in ('panic', 'subscription', 'renderer'):
             status: "completed".into(),
             source_tick: index as u64 + 10,
             target_tick: index as u64 + 12,
+            intervention_tick: Some(index as u64 + 10),
             world_digest: format!("{index:016x}"),
             artifact_id: Some(format!("report-{index:02}")),
             error_reason: None,
         }
+    }
+
+    #[test]
+    fn live_replay_exact_tick_editor_preserves_integer_targets_and_captures_input() {
+        use frankentui_shell::ShellRoute;
+        use ftui::core::event::{Event, KeyCode as K, PasteEvent};
+        use scriptbots_runtime::lab_workflows::{LabCheckpointPage, LabReplayCapabilities};
+
+        let host = TerminalTestHost::take(command_characterization_world());
+        let (runtime, _) = ControlRuntime::dummy();
+        let renderer = TerminalRenderer::default();
+        let mut app = TerminalApp::new(&renderer, host.context(&runtime));
+        app.navigate_route(ShellRoute::Replay);
+        let session = app.client.session_id();
+        let before = host.port().snapshot_hub().latest();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let checkpoint = LabCheckpoint {
+            checkpoint_id: "exact-input-fixture".into(),
+            tick: 0,
+            agent_count: 0,
+            byte_size: 1024,
+            world_digest: "a".repeat(16),
+        };
+        let mut model = LiveTerminalModel::new(app).unwrap();
+        {
+            let mut app = model.app.borrow_mut();
+            let calls = Arc::clone(&calls);
+            let checkpoint = checkpoint.clone();
+            app.replay_lab.enabled = true;
+            app.replay_lab.workflows.submit = Some(Arc::new(move |request| {
+                calls.lock().unwrap().push(request.clone());
+                Ok(match request {
+                    LabWorkflowRequest::ListCheckpoints { .. } => {
+                        LabWorkflowResponse::Checkpoints(LabCheckpointPage {
+                            items: vec![checkpoint.clone()],
+                            total: 1,
+                            offset: 0,
+                            next_cursor: None,
+                            retained_bytes: 1024,
+                            max_bytes: 1024,
+                        })
+                    }
+                    LabWorkflowRequest::ReplayCapabilities => {
+                        LabWorkflowResponse::ReplayCapabilities(LabReplayCapabilities {
+                            session_id: session,
+                            observed_tick: u64::MAX,
+                            max_verification_ticks: u64::MAX,
+                        })
+                    }
+                    LabWorkflowRequest::ReviewReplay { .. } => {
+                        // This fixture proves exact request construction only.
+                        // The real provider journey below proves reconstruction.
+                        return Err("Input fixture does not reconstruct a world".into());
+                    }
+                    _ => panic!("tick input must not submit another Lab operation"),
+                })
+            }));
+        }
+        finish_terminal_replay_read(&mut model);
+        terminal_lab_key(&mut model, K::Char('T'));
+        finish_terminal_replay_read(&mut model);
+        let mut simulator = ftui::runtime::ProgramSimulator::new(model);
+        for (text, value) in [
+            ("9007199254740993", 9_007_199_254_740_993_u64),
+            ("18446744073709551615", u64::MAX),
+        ] {
+            terminal_lab_key(simulator.model_mut(), K::Delete);
+            for digit in text.chars() {
+                terminal_lab_key(simulator.model_mut(), K::Char(digit));
+            }
+            {
+                let app = simulator.model().app.borrow();
+                assert_eq!(app.frankentui.route, ShellRoute::Replay);
+                assert_eq!(app.replay_lab.workflows.parsed_replay_tick(), Some(value));
+                assert_eq!(app.replay_lab.workflows.replay_tick_text, text);
+                assert!(app.replay_lab.workflows.can_seek_replay());
+            }
+            let frame = frankentui_shell::buffer_to_string(simulator.capture_frame(140, 36));
+            assert!(frame.contains("EXACT-TICK CHECKPOINT REPLAY"));
+            assert!(frame.contains(&format!("Target tick: {text}_")));
+            terminal_lab_key(simulator.model_mut(), K::Enter);
+            finish_terminal_replay_read(simulator.model_mut());
+            assert!(calls.lock().unwrap().iter().any(|request| matches!(request,
+                LabWorkflowRequest::ReviewReplay { session_id, checkpoint: source, target_tick }
+                    if *session_id == session && source == &checkpoint && *target_tick == value)));
+            assert!(simulator.model().app.borrow().canvas_review.is_none());
+        }
+        terminal_lab_key(simulator.model_mut(), K::Right);
+        assert_eq!(
+            simulator
+                .model()
+                .app
+                .borrow()
+                .replay_lab
+                .workflows
+                .parsed_replay_tick(),
+            Some(u64::MAX)
+        );
+        terminal_lab_key(simulator.model_mut(), K::Left);
+        assert_eq!(
+            simulator
+                .model()
+                .app
+                .borrow()
+                .replay_lab
+                .workflows
+                .parsed_replay_tick(),
+            Some(u64::MAX - 1)
+        );
+        terminal_lab_key(simulator.model_mut(), K::Home);
+        terminal_lab_key(simulator.model_mut(), K::Left);
+        assert_eq!(
+            simulator
+                .model()
+                .app
+                .borrow()
+                .replay_lab
+                .workflows
+                .parsed_replay_tick(),
+            Some(0)
+        );
+        terminal_lab_key(simulator.model_mut(), K::Up);
+        terminal_lab_key(simulator.model_mut(), K::Right);
+        terminal_lab_key(simulator.model_mut(), K::Down);
+        assert_eq!(
+            simulator
+                .model()
+                .app
+                .borrow()
+                .replay_lab
+                .workflows
+                .parsed_replay_tick(),
+            Some(1)
+        );
+
+        let reads = calls.lock().unwrap().len();
+        for text in [
+            "",
+            "-1",
+            "18446744073709551616",
+            "999999999999999999999",
+            "9007199254740993\n",
+        ] {
+            let _ = simulator
+                .model_mut()
+                .update(LiveTerminalMessage::Event(Event::Paste(
+                    PasteEvent::bracketed(text),
+                )));
+            terminal_lab_key(simulator.model_mut(), K::Enter);
+            let app = simulator.model().app.borrow();
+            assert_eq!(app.replay_lab.workflows.replay_tick_text, text);
+            assert!(app.replay_lab.workflows.parsed_replay_tick().is_none());
+            assert!(!app.replay_lab.workflows.is_busy());
+        }
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            reads,
+            "invalid edits cannot start reconstruction"
+        );
+        let _ = simulator
+            .model_mut()
+            .update(LiveTerminalMessage::Event(Event::Paste(
+                PasteEvent::bracketed("9007199254740993"),
+            )));
+        assert_eq!(
+            simulator
+                .model()
+                .app
+                .borrow()
+                .replay_lab
+                .workflows
+                .parsed_replay_tick(),
+            Some(9_007_199_254_740_993)
+        );
+        terminal_lab_key(simulator.model_mut(), K::Backspace);
+        assert_eq!(
+            simulator
+                .model()
+                .app
+                .borrow()
+                .replay_lab
+                .workflows
+                .replay_tick_text,
+            "900719925474099"
+        );
+        for key in ['s', ' ', 'n', 'k', 'b', 'q'] {
+            terminal_lab_key(simulator.model_mut(), K::Char(key));
+        }
+        {
+            let app = simulator.model().app.borrow();
+            assert_eq!(app.frankentui.route, ShellRoute::Replay);
+            assert!(app.frankentui.branch_draft.is_none());
+            assert!(app.frankentui.receipts.is_empty());
+            assert!(app.replay_lab.workflows.viewing_replay);
+        }
+        let after = host.port().snapshot_hub().latest();
+        assert_eq!(after.revisions, before.revisions);
+        assert_eq!(after.playback, before.playback);
+        terminal_lab_key(simulator.model_mut(), K::Escape);
+        assert!(
+            !simulator
+                .model()
+                .app
+                .borrow()
+                .replay_lab
+                .workflows
+                .viewing_replay
+        );
+        assert_eq!(
+            simulator.model().app.borrow().selected_checkpoint_id(),
+            Some(checkpoint.checkpoint_id.as_str())
+        );
+        terminal_lab_key(simulator.model_mut(), K::Char('N'));
+        assert!(
+            simulator
+                .model()
+                .app
+                .borrow()
+                .frankentui
+                .branch_draft
+                .is_some(),
+            "existing branch shortcut remains available outside tick entry"
+        );
+    }
+
+    #[test]
+    fn live_replay_exact_tick_uses_verified_source_and_returns_live_without_mutation() {
+        use frankentui_shell::ShellRoute;
+        use ftui::core::event::KeyCode as K;
+
+        let (host, runtime, handle, checkpoint, _) = checkpoint_branch_terminal_fixture();
+        let renderer = TerminalRenderer::default();
+        let mut app = TerminalApp::new(&renderer, host.context(&runtime));
+        app.palette = Palette::test_backend_evidence();
+        app.manual_focus.clear();
+        let paint = |app: &mut TerminalApp<'_>| {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|frame| app.draw_map(frame, frame.area()))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let mut cells = Vec::new();
+            for y in 1..buffer.area.height - 1 {
+                for x in 1..buffer.area.width - 1 {
+                    cells.push(buffer[(x, y)].clone());
+                }
+            }
+            cells
+        };
+        apply_terminal_owner_command_without_refresh(&mut app, ControlCommand::Step);
+        app.refresh_snapshot();
+        let target = app.snapshot.tick;
+        let target_cells = paint(&mut app);
+        let target_agents = app.snapshot.agent_count;
+        apply_terminal_owner_command_without_refresh(
+            &mut app,
+            ControlCommand::SpawnAgent {
+                herbivore_tendency: 1.0,
+            },
+        );
+        apply_terminal_owner_command_without_refresh(&mut app, ControlCommand::Step);
+        app.refresh_snapshot();
+        let live_tick = app.snapshot.tick;
+        assert_eq!(app.snapshot.agent_count, target_agents + 1);
+        let live_cells = paint(&mut app);
+        let newer = handle
+            .create_checkpoint(crate::control::CheckpointCreateRequest::default())
+            .unwrap();
+        assert!(newer.tick > target);
+        let before = host.port().scientific_digest_v1().unwrap();
+        let retained = host.port().snapshot_hub().latest();
+        app.navigate_route(ShellRoute::Replay);
+        let mut model = LiveTerminalModel::new(app).unwrap();
+        finish_terminal_replay_read(&mut model);
+        let rows = model
+            .app
+            .borrow()
+            .replay_lab
+            .workflows
+            .checkpoints
+            .as_ref()
+            .unwrap()
+            .items
+            .len();
+        for _ in 0..rows {
+            if model.app.borrow().selected_checkpoint_id()
+                == Some(checkpoint.checkpoint_id.as_str())
+            {
+                break;
+            }
+            terminal_lab_key(&mut model, K::Down);
+        }
+        assert_eq!(
+            model.app.borrow().selected_checkpoint_id(),
+            Some(checkpoint.checkpoint_id.as_str())
+        );
+        terminal_lab_key(&mut model, K::Char('T'));
+        finish_terminal_replay_read(&mut model);
+        {
+            let app = model.app.borrow();
+            let limits = app
+                .replay_lab
+                .workflows
+                .replay_capabilities
+                .as_ref()
+                .unwrap();
+            assert_eq!(limits.session_id, app.client.session_id());
+            assert_eq!(limits.observed_tick, live_tick);
+            assert!(limits.max_verification_ticks >= live_tick - checkpoint.tick);
+        }
+        terminal_lab_key(&mut model, K::Delete);
+        for digit in target.to_string().chars() {
+            terminal_lab_key(&mut model, K::Char(digit));
+        }
+        terminal_lab_key(&mut model, K::Enter);
+        finish_terminal_replay_read(&mut model);
+        let mut simulator = ftui::runtime::ProgramSimulator::new(model);
+        {
+            let mut app = simulator.model().app.borrow_mut();
+            assert_eq!(app.frankentui.route, ShellRoute::WorldCanvas);
+            let frame = app
+                .canvas_review
+                .as_ref()
+                .expect("real provider frame reached the canvas");
+            assert_eq!(frame.snapshot.tick, target);
+            assert_eq!(frame.snapshot.agent_count, target_agents);
+            assert_eq!(
+                frame.source_checkpoint.as_deref(),
+                Some(checkpoint.checkpoint_id.as_str())
+            );
+            assert_eq!(frame.replayed_from_tick, Some(checkpoint.tick));
+            let summary = frame.replay_summary.as_ref().unwrap();
+            assert_eq!(summary.checkpoint.checkpoint_id, checkpoint.checkpoint_id);
+            assert_eq!(summary.checkpoint.world_digest, checkpoint.world_digest_v1);
+            assert_eq!(summary.target_tick, target);
+            assert_eq!(
+                summary.verification,
+                LabReplayVerification::CapturedInterval {
+                    verified_through_tick: live_tick,
+                    captured_current_digest: before.overall.clone(),
+                }
+            );
+            assert_eq!(
+                paint(&mut app),
+                target_cells,
+                "reconstructed terminal cells match the actual historical observation"
+            );
+            assert_eq!(
+                app.snapshot.tick, live_tick,
+                "current controls still observe the live owner"
+            );
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 24)).unwrap();
+            terminal
+                .draw(|frame| app.draw_map(frame, frame.area()))
+                .unwrap();
+            assert!(buffer_text(&terminal).contains(&format!("verified through {live_tick}")));
+        }
+        assert_eq!(host.port().scientific_digest_v1().unwrap(), before);
+        assert!(Arc::ptr_eq(&retained, &host.port().snapshot_hub().latest()));
+        terminal_lab_key(simulator.model_mut(), K::Char('7'));
+        finish_terminal_replay_read(simulator.model_mut());
+        let evidence = frankentui_shell::buffer_to_string(simulator.capture_frame(180, 60));
+        assert!(evidence.contains("Displayed historical frame:"));
+        assert!(evidence.contains(&format!("captured current tick {live_tick}")));
+        assert!(evidence.contains(&before.overall));
+        terminal_lab_key(simulator.model_mut(), K::Char('G'));
+        {
+            let mut app = simulator.model().app.borrow_mut();
+            assert!(app.canvas_review.is_none());
+            assert_eq!(app.frankentui.route, ShellRoute::WorldCanvas);
+            assert_eq!(paint(&mut app), live_cells);
+        }
+        assert_eq!(host.port().scientific_digest_v1().unwrap(), before);
+        assert!(Arc::ptr_eq(&retained, &host.port().snapshot_hub().latest()));
+    }
+
+    #[test]
+    fn live_replay_exact_tick_discards_superseded_reads_and_legacy_frames() {
+        use frankentui_shell::ShellRoute;
+        use ftui::core::event::{KeyCode as K, Modifiers};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (host, runtime, _, checkpoint, _) = checkpoint_branch_terminal_fixture();
+        let renderer = TerminalRenderer::default();
+        let before = host.port().scientific_digest_v1().unwrap();
+        let retained = host.port().snapshot_hub().latest();
+        for change in ["target", "live", "back", "source"] {
+            let mut app = TerminalApp::new(&renderer, host.context(&runtime));
+            app.navigate_route(ShellRoute::Replay);
+            let mut model = LiveTerminalModel::new(app).unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = std::sync::Mutex::new(release_rx);
+            let reads = Arc::new(AtomicUsize::new(0));
+            {
+                let mut app = model.app.borrow_mut();
+                let provider = app.replay_lab.workflows.submit.clone().unwrap();
+                let reads = Arc::clone(&reads);
+                app.replay_lab.workflows.submit = Some(Arc::new(move |request| {
+                    let seek = matches!(&request, LabWorkflowRequest::ReviewReplay { .. });
+                    let response = provider(request)?;
+                    if seek {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        // Hold the real successful reconstruction before delivery.
+                        assert!(matches!(&response, LabWorkflowResponse::ReplayFrame(_)));
+                        entered_tx.send(()).unwrap();
+                        release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(response)
+                }));
+            }
+            finish_terminal_replay_read(&mut model);
+            terminal_lab_key(&mut model, K::Char('T'));
+            finish_terminal_replay_read(&mut model);
+            terminal_lab_key(&mut model, K::Enter);
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(model.app.borrow().replay_lab.workflows.is_busy());
+            assert!(model.app.borrow().canvas_review.is_none());
+            match change {
+                "target" => terminal_lab_key(&mut model, K::Right),
+                "live" => terminal_lab_key(&mut model, K::Char('G')),
+                "back" => {
+                    terminal_lab_key(&mut model, K::Escape);
+                    terminal_lab_key(&mut model, K::Char('T'));
+                }
+                "source" => {
+                    let mut app = model.app.borrow_mut();
+                    let foreign = HostSessionId::new(app.client.session_id().get() + 1);
+                    app.replay_lab
+                        .workflows
+                        .synchronize(foreign, LabPanel::Checkpoints);
+                    app.service_replay_lab(ShellRoute::Replay);
+                }
+                _ => unreachable!(),
+            }
+            if change != "live" {
+                for _ in 0..3 {
+                    terminal_lab_key(&mut model, K::Char('R'));
+                }
+            }
+            assert!(
+                model.app.borrow().replay_lab.workflows.is_busy(),
+                "{change}: discarded work still occupies its slot"
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            release_tx.send(()).unwrap();
+            finish_terminal_replay_read(&mut model);
+            assert!(
+                model.app.borrow().canvas_review.is_none(),
+                "{change}: the old successful frame cannot replace a newer viewing intent"
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            if change == "live" {
+                assert_eq!(model.app.borrow().frankentui.route, ShellRoute::WorldCanvas);
+            }
+        }
+
+        // Enter's existing saved-cut worker also loses its presentation authority
+        // permanently when the user switches to the exact-tick editor.
+        let mut app = TerminalApp::new(&renderer, host.context(&runtime));
+        app.navigate_route(ShellRoute::Replay);
+        let mut model = LiveTerminalModel::new(app).unwrap();
+        finish_terminal_replay_read(&mut model);
+        let work = checkpoint_branch_terminal_task(
+            model.update(checkpoint_branch_terminal_key(K::Enter, Modifiers::NONE)),
+        );
+        assert!(model.checkpoint_review_in_flight.is_some());
+        terminal_lab_key(&mut model, K::Char('T'));
+        assert!(model.checkpoint_review_cancelled);
+        finish_terminal_replay_read(&mut model);
+        terminal_lab_key(&mut model, K::Escape);
+        assert_eq!(
+            model.app.borrow().selected_checkpoint_id(),
+            Some(checkpoint.checkpoint_id.as_str())
+        );
+        assert!(
+            model
+                .checkpoint_review_in_flight
+                .as_ref()
+                .unwrap()
+                .1
+                .matches(&model.app.borrow())
+        );
+        let message = std::thread::spawn(work).join().unwrap();
+        assert!(matches!(
+            &message,
+            LiveTerminalMessage::CheckpointCanvas { result: Ok(_), .. }
+        ));
+        let _ = model.update(message);
+        assert!(model.checkpoint_review_in_flight.is_none());
+        assert!(
+            model.app.borrow().canvas_review.is_none(),
+            "returning to saved cuts cannot revive the earlier Enter request"
+        );
+        assert_eq!(host.port().scientific_digest_v1().unwrap(), before);
+        assert!(Arc::ptr_eq(&retained, &host.port().snapshot_hub().latest()));
+    }
+
+    #[test]
+    fn live_terminal_exports_selected_retained_file_across_pages() {
+        use ftui::core::event::KeyCode as K;
+        use scriptbots_runtime::lab_workflows::{LAB_PAGE_SIZE, LabArtifactExportState};
+
+        let (host, runtime, handle, _, directory) = checkpoint_branch_terminal_fixture();
+        for _ in 0..LAB_PAGE_SIZE {
+            handle.create_checkpoint(Default::default()).unwrap();
+        }
+        let session = handle.session_id();
+        let digest = host.port().scientific_digest_v1().unwrap();
+        let destination = directory.canonicalize().unwrap().join("terminal-exports");
+        let destination_text = destination.to_str().unwrap().to_owned();
+        let renderer = TerminalRenderer::default();
+        let mut app = TerminalApp::new(&renderer, host.context(&runtime));
+        app.navigate_route(frankentui_shell::ShellRoute::Replay);
+        let mut model = LiveTerminalModel::new(app).unwrap();
+        model.app.borrow_mut().replay_lab.workflows.submit =
+            Some(crate::renderer::lab_workflow_submit_with_export_directory(
+                handle.clone(),
+                Ok(destination_text.clone()),
+            ));
+        finish_terminal_replay_read(&mut model);
+        let saved = model
+            .app
+            .borrow()
+            .selected_checkpoint_id()
+            .unwrap()
+            .to_owned();
+        terminal_lab_key(&mut model, K::F(2));
+        finish_terminal_replay_read(&mut model);
+        assert!(model.app.borrow().selected_checkpoint_id().is_none());
+        assert_eq!(
+            model
+                .app
+                .borrow()
+                .replay_lab
+                .workflows
+                .artifacts
+                .as_ref()
+                .unwrap()
+                .total,
+            LAB_PAGE_SIZE + 1
+        );
+        let _ = model.update(checkpoint_branch_terminal_key(
+            K::Char(' '),
+            ftui::core::event::Modifiers::CTRL,
+        ));
+        assert!(
+            model.app.borrow().unpresented_commands.is_empty(),
+            "Modified space cannot queue playback behind Files"
+        );
+        terminal_lab_key(&mut model, K::Down);
+        terminal_lab_key(&mut model, K::Char('E'));
+        assert!(model.app.borrow().replay_lab.export_draft.is_some());
+        terminal_lab_key(&mut model, K::Char('1'));
+        terminal_lab_key(&mut model, K::Char('7'));
+        finish_terminal_replay_read(&mut model);
+        terminal_lab_key(&mut model, K::F(2));
+        finish_terminal_replay_read(&mut model);
+        terminal_lab_key(&mut model, K::Enter);
+        assert!(
+            model
+                .app
+                .borrow()
+                .replay_lab
+                .workflows
+                .latest_artifact_export
+                .is_none()
+        );
+        terminal_lab_key(&mut model, K::Down);
+        terminal_lab_key(&mut model, K::Char('E'));
+        terminal_lab_key(&mut model, K::Char(']'));
+        finish_terminal_replay_read(&mut model);
+        terminal_lab_key(&mut model, K::Enter);
+        assert!(
+            !destination.exists(),
+            "Changing pages discards a staged file export"
+        );
+        terminal_lab_key(&mut model, K::Down);
+        let selected = {
+            let app = model.app.borrow();
+            let workflows = &app.replay_lab.workflows;
+            assert_eq!(workflows.artifacts.as_ref().unwrap().offset, LAB_PAGE_SIZE);
+            workflows.selected_artifact_metadata().unwrap().clone()
+        };
+        let (_, bytes) = handle.read_artifact_bytes(&selected.artifact_id).unwrap();
+        terminal_lab_key(&mut model, K::Char('E'));
+        let mut simulator = ftui::runtime::ProgramSimulator::new(model);
+        let frame = frankentui_shell::buffer_to_string(simulator.capture_frame(160, 30));
+        assert!(frame.contains(&selected.filename));
+        assert!(frame.contains(&destination_text));
+        assert!(frame.contains(&selected.checksum_sha256));
+        // At this size only three wrapped body rows fit. Walk the first visible
+        // row through the confirmation and reconstruct its actual destination.
+        let mut visible = String::new();
+        let expected: String = destination_text
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        for _ in 0..(32 + destination_text.len()) {
+            let frame = frankentui_shell::buffer_to_string(simulator.capture_frame(36, 8));
+            visible.extend(
+                frame
+                    .lines()
+                    .nth(3)
+                    .unwrap()
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace()),
+            );
+            if visible.contains(&expected) {
+                break;
+            }
+            terminal_lab_key(simulator.model_mut(), K::Down);
+        }
+        assert!(
+            visible.contains(&expected),
+            "complete destination in scrolled cells: {visible}"
+        );
+        assert!(!destination.exists(), "Preview reads metadata only");
+        terminal_lab_key(simulator.model_mut(), K::Enter);
+        terminal_lab_key(simulator.model_mut(), K::Escape);
+        finish_terminal_replay_read(simulator.model_mut());
+        {
+            let app = simulator.model().app.borrow();
+            assert_eq!(app.selected_checkpoint_id(), Some(saved.as_str()));
+            let export = app
+                .replay_lab
+                .workflows
+                .latest_artifact_export
+                .as_ref()
+                .unwrap();
+            let LabArtifactExportState::Exported(receipt) = &export.state else {
+                panic!("expected verified filesystem receipt: {:?}", export.state);
+            };
+            assert_eq!(receipt.session_id, session);
+            assert_eq!(receipt.artifact, selected);
+            assert_eq!(receipt.export_directory, destination_text);
+            assert_eq!(fs::read(&receipt.output_path).unwrap(), bytes);
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&receipt.manifest_path).unwrap()).unwrap();
+            assert_eq!(
+                manifest["artifact"]["checksum_sha256"],
+                selected.checksum_sha256
+            );
+        }
+        assert_eq!(fs::read_dir(destination).unwrap().count(), 1);
+        assert_eq!(host.port().scientific_digest_v1().unwrap(), digest);
     }
 
     fn terminal_replay_fixture_report(
@@ -22546,6 +23932,7 @@ for case in ('panic', 'subscription', 'renderer'):
             command_applied_tick: None,
             minimum_population: 2,
             extinction_tick: None,
+            baseline_tick: branch.source_tick,
             baseline_population: 2,
             recovery_ratio: Some(1.0),
             first_divergence: None,
@@ -24633,7 +26020,11 @@ for case in ('panic', 'subscription', 'renderer'):
             let id = world
                 .try_spawn_agent(scriptbots_core::AgentData::default())
                 .unwrap();
-            assert!(world.bind_agent_brain(id, installed.population()[0]).unwrap());
+            assert!(
+                world
+                    .bind_agent_brain(id, installed.population()[0])
+                    .unwrap()
+            );
         }
         let (mut driver, port) = terminal_manual_driver(
             world,
@@ -24668,10 +26059,16 @@ for case in ('panic', 'subscription', 'renderer'):
         let _ = terminal_guide_frame(&app, 100, 32);
         terminal_guide_press(&mut app, K::Enter);
         assert_eq!(app.frankentui.guide.step(), LabGuideStep::Pause);
-        assert!(!app.frankentui.guide.ready(), "a paused snapshot is not a receipt");
+        assert!(
+            !app.frankentui.guide.ready(),
+            "a paused snapshot is not a receipt"
+        );
         terminal_guide_press(&mut app, K::Escape);
         app.execute_palette_action(CommandPaletteAction::Pause);
-        assert!(!app.frankentui.guide.ready(), "submission is not application");
+        assert!(
+            !app.frankentui.guide.ready(),
+            "submission is not application"
+        );
         finish_terminal_guide_command(&mut app, &mut driver, &mut owner_time);
         assert_eq!(app.retained_render.world.tick, initial.world.tick);
 
@@ -24700,7 +26097,13 @@ for case in ('panic', 'subscription', 'renderer'):
         let sequence = app.command_sequence;
         terminal_guide_press(&mut app, K::Enter);
         assert_eq!(app.command_sequence, sequence);
-        assert!(app.frankentui.guide_notice.as_deref().unwrap().contains("finite"));
+        assert!(
+            app.frankentui
+                .guide_notice
+                .as_deref()
+                .unwrap()
+                .contains("finite")
+        );
         assert!(!app.frankentui.guide.ready());
         terminal_guide_press(&mut app, K::Escape);
         terminal_guide_press(&mut app, K::Char('e'));
@@ -24723,9 +26126,18 @@ for case in ('panic', 'subscription', 'renderer'):
         terminal_guide_press(&mut app, K::Enter);
         assert_eq!(app.command_sequence, sequence);
         assert!(app.frankentui.guide_growth_draft.is_none());
-        assert!(app.frankentui.guide_notice.as_deref().unwrap().contains("source changed"));
+        assert!(
+            app.frankentui
+                .guide_notice
+                .as_deref()
+                .unwrap()
+                .contains("source changed")
+        );
         assert_eq!(app.retained_render.config.as_ref(), &external_config);
-        assert!(!app.frankentui.guide.ready(), "another client's edit is not our receipt");
+        assert!(
+            !app.frankentui.guide.ready(),
+            "another client's edit is not our receipt"
+        );
 
         let _ = terminal_guide_frame(&app, 100, 32);
         terminal_guide_press(&mut app, K::Char('e'));
@@ -24741,16 +26153,31 @@ for case in ('panic', 'subscription', 'renderer'):
         terminal_guide_press(&mut app, K::Enter);
         assert!(!app.frankentui.guide.ready());
         let submitted = &app.unresolved_commands.back().unwrap().envelope;
-        assert_eq!(submitted.expected_config_revision, Some(before.revisions.config));
-        assert_eq!(submitted.expected_scientific_revision, Some(before.revisions.scientific));
+        assert_eq!(
+            submitted.expected_config_revision,
+            Some(before.revisions.config)
+        );
+        assert_eq!(
+            submitted.expected_scientific_revision,
+            Some(before.revisions.scientific)
+        );
         terminal_guide_press(&mut app, K::Char('e'));
-        assert!(app.frankentui.guide_growth_draft.is_none(), "pending edit cannot reopen");
+        assert!(
+            app.frankentui.guide_growth_draft.is_none(),
+            "pending edit cannot reopen"
+        );
         finish_terminal_guide_command(&mut app, &mut driver, &mut owner_time);
         assert_eq!(app.retained_render.config.as_ref(), &expected);
         terminal_guide_press(&mut app, K::Char('e'));
-        assert!(app.frankentui.guide_growth_draft.is_none(), "completed edit cannot reopen");
+        assert!(
+            app.frankentui.guide_growth_draft.is_none(),
+            "completed edit cannot reopen"
+        );
         assert_eq!(app.retained_render.world.tick, before.world.tick);
-        assert_eq!(app.retained_render.revisions.scientific, before.revisions.scientific);
+        assert_eq!(
+            app.retained_render.revisions.scientific,
+            before.revisions.scientific
+        );
         let _ = terminal_guide_frame(&app, 100, 32);
         terminal_guide_press(&mut app, K::Enter);
         assert_eq!(app.frankentui.guide.step(), LabGuideStep::Checkpoint);
@@ -24763,7 +26190,13 @@ for case in ('panic', 'subscription', 'renderer'):
         app.frankentui.guide.observe_snapshot(&replacement, None);
         app.frankentui.handle_guide_key(K::Enter);
         assert_eq!(app.frankentui.guide.step(), LabGuideStep::Identify);
-        assert!(app.frankentui.guide_notice.as_deref().unwrap().contains("changed"));
+        assert!(
+            app.frankentui
+                .guide_notice
+                .as_deref()
+                .unwrap()
+                .contains("changed")
+        );
     }
 
     #[test]
@@ -24788,12 +26221,19 @@ for case in ('panic', 'subscription', 'renderer'):
                 app.navigate_route(frankentui_shell::ShellRoute::Replay);
                 let mut key = ftui::core::event::KeyEvent::new(code);
                 key.modifiers = modifiers;
-                app.handle_ftui_event(ftui::core::event::Event::Key(key)).unwrap();
-                assert_eq!(app.frankentui.route, frankentui_shell::ShellRoute::WorldCanvas);
+                app.handle_ftui_event(ftui::core::event::Event::Key(key))
+                    .unwrap();
+                assert_eq!(
+                    app.frankentui.route,
+                    frankentui_shell::ShellRoute::WorldCanvas
+                );
             }
             assert_eq!(app.command_sequence, 0);
             assert_eq!(app.retained_render.world.tick, before.world.tick);
-            assert_eq!(app.retained_render.revisions.scientific, before.revisions.scientific);
+            assert_eq!(
+                app.retained_render.revisions.scientific,
+                before.revisions.scientific
+            );
         });
     }
 
@@ -25862,8 +27302,7 @@ for case in ('panic', 'subscription', 'renderer'):
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 
-        app.focused_agent_cursor = 1;
-        app.refresh_snapshot();
+        app.browse_manual_focus(1);
         let second = app
             .snapshot
             .brain_inspection
@@ -26644,13 +28083,397 @@ for case in ('panic', 'subscription', 'renderer'):
     fn headless_report_format_version_is_independent_of_scenario_version() {
         let mut scenario = ScenarioIdentityV0::caller_seeded("report-format-test");
         scenario.schema_version = 37;
-        let report = HeadlessReport::new(Snapshot::default(), &scenario);
+        let report = HeadlessReport::new(
+            Snapshot::default(),
+            &scenario,
+            HeadlessBudget::new(12, 12).expect("default budget"),
+        );
         let encoded = serde_json::to_value(report).expect("serialize actual report type");
         assert_eq!(encoded["schema"], "scriptbots.terminal-headless.v1");
         assert_eq!(encoded["scenario"]["schema_version"], 37);
         assert!(encoded["initial"].is_object());
         assert!(encoded["summary"].is_object());
         assert!(encoded["frames"].is_array());
+        assert_eq!(encoded["budget"]["ticks"], 12);
+        assert_eq!(encoded["budget"]["frame_limit"], 12);
+        assert!(encoded.get("energy_sum").is_none());
+    }
+
+    #[test]
+    fn headless_budgets_preserve_valid_frame_runs_and_refuse_truncation() {
+        assert_eq!(
+            HeadlessBudget::from_values(None, None).expect("default"),
+            HeadlessBudget::new(DEFAULT_HEADLESS_FRAMES, DEFAULT_HEADLESS_FRAMES).unwrap()
+        );
+        assert_eq!(
+            HeadlessBudget::from_values(Some(OsStr::new(" 24 ")), None).expect("legacy frames"),
+            HeadlessBudget::new(24, 24).unwrap()
+        );
+        assert_eq!(
+            HeadlessBudget::from_values(Some(OsStr::new("360")), Some(OsStr::new("10000")))
+                .expect("explicit long science horizon"),
+            HeadlessBudget::new(10_000, 360).unwrap()
+        );
+        assert_eq!(
+            HeadlessBudget::from_values(None, Some(OsStr::new("10000")))
+                .expect("default capture bound"),
+            HeadlessBudget::new(10_000, DEFAULT_HEADLESS_FRAMES).unwrap()
+        );
+        for bad in ["", "0", "-1", "abc", "1.5", "184467440737095516160"] {
+            assert!(HeadlessBudget::from_values(Some(OsStr::new(bad)), None).is_err());
+            assert!(HeadlessBudget::from_values(None, Some(OsStr::new(bad))).is_err());
+        }
+        let frame_overflow = (MAX_HEADLESS_FRAMES + 1).to_string();
+        let tick_overflow = (MAX_HEADLESS_TICKS + 1).to_string();
+        assert!(
+            HeadlessBudget::from_values(Some(OsStr::new(&frame_overflow)), None).is_err(),
+            "a legacy request above the capture ceiling must not silently run fewer ticks"
+        );
+        assert!(HeadlessBudget::from_values(None, Some(OsStr::new(&tick_overflow))).is_err());
+        assert!(HeadlessBudget::new(0, 1).is_err());
+        assert!(HeadlessBudget::new(1, 0).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headless_budgets_refuse_non_unicode_values() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let invalid = OsStr::from_bytes(&[0xff]);
+        assert!(HeadlessBudget::from_values(Some(invalid), None).is_err());
+        assert!(HeadlessBudget::from_values(None, Some(invalid)).is_err());
+    }
+
+    #[test]
+    fn headless_capture_schedule_is_bounded_and_always_includes_the_endpoint() {
+        for ticks in [1, 2, 360, 361, 10_000, MAX_HEADLESS_TICKS] {
+            for frames in [1, 7, DEFAULT_HEADLESS_FRAMES, MAX_HEADLESS_FRAMES] {
+                let budget = HeadlessBudget::new(ticks, frames).expect("bounded budget");
+                let captures: Vec<_> = (0..ticks)
+                    .filter(|&index| budget.capture_after_tick(index))
+                    .map(|index| index + 1)
+                    .collect();
+                assert_eq!(captures.len(), frames.min(ticks));
+                assert_eq!(captures.last(), Some(&ticks));
+                assert!(captures.windows(2).all(|pair| pair[0] < pair[1]));
+            }
+        }
+        let budget = HeadlessBudget::new(10, 3).unwrap();
+        assert_eq!(
+            (0..10)
+                .filter(|&index| budget.capture_after_tick(index))
+                .map(|index| index + 1)
+                .collect::<Vec<_>>(),
+            [4, 7, 10]
+        );
+    }
+
+    #[test]
+    fn headless_summary_counts_uncaptured_ticks_and_refuses_gaps_and_early_completion() {
+        let scenario = ScenarioIdentityV0::caller_seeded("uncaptured-tick-accounting");
+        let initial = Snapshot {
+            tick: 7,
+            epoch: 3,
+            ..Snapshot::default()
+        };
+        let mut report =
+            HeadlessReport::new(initial, &scenario, HeadlessBudget::new(3, 1).unwrap());
+        let first = Snapshot {
+            tick: 8,
+            epoch: 3,
+            agent_count: 4,
+            births: 5,
+            deaths: 2,
+            spike_hits: 7,
+            avg_energy: 0.25,
+            ..Snapshot::default()
+        };
+        let first = FrameStats::from_snapshot(&first, None);
+        report.record(first.clone()).expect("uncaptured tick");
+        assert!(report.finalize(Some("premature".to_owned())).is_err());
+        let before = serde_json::to_value(&report).unwrap();
+        let mut invalid = first.clone();
+        assert!(report.record(invalid.clone()).is_err(), "repeated tick");
+        invalid.tick = 10;
+        assert!(report.record(invalid.clone()).is_err(), "missing tick");
+        invalid.tick = 9;
+        invalid.avg_energy = f32::NAN;
+        assert!(report.record(invalid).is_err(), "invalid aggregate");
+        assert_eq!(serde_json::to_value(&report).unwrap(), before);
+        assert_eq!(report.energy_sum.to_bits(), 0.25_f64.to_bits());
+
+        let second = Snapshot {
+            tick: 9,
+            epoch: 4,
+            agent_count: 6,
+            births: 3,
+            deaths: 1,
+            spike_hits: 11,
+            avg_energy: 0.75,
+            ..Snapshot::default()
+        };
+        report
+            .record(FrameStats::from_snapshot(&second, None))
+            .expect("second uncaptured tick");
+        assert_eq!(report.summary.ticks_simulated, 2);
+        assert_eq!(report.summary.frame_count, 0);
+        assert_eq!(report.summary.final_tick, 9);
+        assert_eq!(report.summary.final_epoch, 4);
+        assert_eq!(report.summary.final_agent_count, 6);
+        assert_eq!(report.summary.total_births, 8);
+        assert_eq!(report.summary.total_deaths, 3);
+        assert_eq!(report.summary.total_spike_hits, 18);
+        assert_eq!(report.summary.avg_energy_min.to_bits(), 0.25_f32.to_bits());
+        assert_eq!(report.summary.avg_energy_max.to_bits(), 0.75_f32.to_bits());
+        assert_eq!(report.energy_sum.to_bits(), 1.0_f64.to_bits());
+        assert!(report.frames.is_empty());
+    }
+
+    #[test]
+    fn headless_final_completed_scientific_fault_refuses_a_successful_report() {
+        let world = command_characterization_world();
+        {
+            let mut world = world.lock().expect("prepare completed-fault world");
+            let config = ScriptBotsConfig {
+                population_minimum: 0,
+                population_spawn_interval: 2,
+                population_spawn_count: 1,
+                closed: false,
+                ..world.config().clone()
+            };
+            world
+                .apply_config_update(config)
+                .expect("fault on tick two");
+            world
+                .brain_registry_mut()
+                .expect("register deliberate population failure")
+                .register("test.headless-final-fault", |_rng| {
+                    Err(scriptbots_core::BrainSpawnError::new(
+                        "test.headless-final-fault",
+                        std::io::Error::other("deliberate final headless tick failure"),
+                    ))
+                });
+        }
+        let mut host = TerminalTestHost::take(world);
+        let mut port = host.port();
+        let (runtime, _) = ControlRuntime::dummy();
+        let renderer = TerminalRenderer::default();
+        let result = renderer
+            .run_headless_budget(host.context(&runtime), HeadlessBudget::new(2, 2).unwrap());
+        let snapshot = port.snapshot_hub().latest();
+        // Remove the owner before assertions can invoke the ordinary fixture's
+        // successful-shutdown Drop expectation. Faulted owners exit even while
+        // a client retains its readable snapshot and notification boards.
+        let owner = host.owner.take().expect("faulted owner");
+        let fault = snapshot
+            .health
+            .fault()
+            .expect("real owner fault publication");
+        let joined = owner.join();
+        // The driver mirrors protocol notifications after publishing the fault
+        // snapshot, so read them only after its thread has finished.
+        let events = port.events_after(scriptbots_runtime::ProtocolEventSequence::new(0), 64);
+        drop(port);
+
+        let error = result.expect_err("the last completed fault must not produce a report");
+        assert_eq!(snapshot.world.tick, 2);
+        assert!(matches!(
+            fault,
+            scriptbots_runtime::HostFault::Scientific { tick, code, message }
+                if tick.0 == 2
+                    && code == "brain_spawn"
+                    && message.contains("deliberate final headless tick failure")
+        ));
+        assert_eq!(
+            &error
+                .downcast_ref::<TerminalHostFailure>()
+                .expect("typed host fault")
+                .0,
+            fault
+        );
+        assert!(
+            events
+                .expect("retained protocol notifications")
+                .iter()
+                .any(|event| {
+                    let scriptbots_runtime::HostEventKind::CommandStatusChanged(status) =
+                        &event.kind
+                    else {
+                        return false;
+                    };
+                    Some(status.command_id()) == snapshot.last_applied_command
+                        && matches!(
+                            status.application(),
+                            ApplicationState::Applied(applied) if applied.tick.0 == 2
+                        )
+                }),
+            "the faulting Step still completed its application boundary"
+        );
+        let presented = runtime
+            .presented_frame_slot()
+            .load_full()
+            .expect("healthy first capture");
+        assert_eq!(
+            presented.tick, 1,
+            "the failed final tick must not be presented"
+        );
+
+        let join_error = joined.expect_err("the real owner terminates with its scientific fault");
+        let owner_fault = join_error
+            .downcast_ref::<crate::host_thread::HostThreadFaultError>()
+            .expect("typed owner fault receipt");
+        assert_eq!(&owner_fault.fault, fault);
+        assert_eq!(owner_fault.receipt.snapshot.world.tick, 2);
+        assert_eq!(
+            owner_fault.receipt.run.outcome,
+            scriptbots_runtime::channel::ChannelRunOutcome::Faulted
+        );
+    }
+
+    #[test]
+    fn headless_long_horizon_advances_real_owner_independently_of_capture_budget() {
+        let renderer = TerminalRenderer::default();
+        let ticks = MAX_HEADLESS_FRAMES + 7;
+        let mut observed = Vec::new();
+        for frames in [7, MAX_HEADLESS_FRAMES] {
+            let world = command_characterization_world();
+            {
+                let mut world = world.lock().expect("prepare real epoch boundary");
+                for _ in 0..9_999 {
+                    world.step().expect("advance actual pre-owner science");
+                }
+                assert_eq!(world.epoch(), 0);
+                let brains = crate::install_brains(&mut world, crate::BrainPreset::Mlp)
+                    .expect("install the production versioned MLP family");
+                for index in 0..3 {
+                    let mut agent = scriptbots_core::AgentData::default();
+                    agent.position.x = 20.0 + index as f32 * 30.0;
+                    agent.position.y = 50.0;
+                    let id = world
+                        .try_inject_agent(agent)
+                        .expect("real post-bootstrap arrival");
+                    assert!(
+                        world
+                            .bind_agent_brain(id, brains.population()[0])
+                            .expect("bind a real MLP evaluator")
+                    );
+                }
+            }
+            let host = TerminalTestHost::take(world);
+            let initial_digest = host
+                .port()
+                .scientific_digest_v1()
+                .expect("initial populated scientific identity");
+            let (runtime, _) = crate::servers::ControlRuntime::dummy();
+            let report = renderer
+                .run_headless_budget(
+                    host.context(&runtime),
+                    HeadlessBudget::new(ticks, frames).unwrap(),
+                )
+                .expect("real owner completes the full requested horizon");
+            assert_eq!(report.summary.ticks_simulated, ticks as u64);
+            assert_eq!(report.initial.agent_count, 3);
+            assert_eq!(
+                report.summary.final_tick,
+                report.initial.tick + ticks as u64
+            );
+            assert_eq!(report.summary.final_epoch, report.initial.epoch + 1);
+            assert_eq!(report.frames.len(), frames);
+            assert_eq!(report.summary.frame_count, frames);
+            assert_eq!(
+                report.frames.last().unwrap().tick,
+                report.summary.final_tick
+            );
+            let final_digest = host
+                .port()
+                .scientific_digest_v1()
+                .expect("real owner digest");
+            assert_eq!(final_digest.tick.0, report.summary.final_tick);
+            assert_ne!(initial_digest.agents, final_digest.agents);
+            assert_ne!(initial_digest.brains, final_digest.brains);
+            assert_eq!(
+                report.summary.world_digest.as_ref(),
+                Some(&final_digest.overall)
+            );
+            let presented = runtime
+                .presented_frame_slot()
+                .load_full()
+                .expect("final capture");
+            assert!(
+                export::buffer_to_plain_text(&presented.buffer)
+                    .contains(&report.summary.final_tick.to_string())
+            );
+            observed.push(report);
+        }
+        assert_eq!(
+            observed[0].summary.world_digest,
+            observed[1].summary.world_digest
+        );
+        assert_eq!(
+            observed[0].summary.final_agent_count,
+            observed[1].summary.final_agent_count
+        );
+        assert_eq!(
+            observed[0].summary.total_births,
+            observed[1].summary.total_births
+        );
+        assert_eq!(
+            observed[0].summary.total_deaths,
+            observed[1].summary.total_deaths
+        );
+        assert_eq!(
+            observed[0].summary.total_spike_hits,
+            observed[1].summary.total_spike_hits
+        );
+        assert_eq!(
+            observed[0].summary.avg_energy_mean.to_bits(),
+            observed[1].summary.avg_energy_mean.to_bits()
+        );
+    }
+
+    #[test]
+    fn headless_sparse_capture_retains_population_events_between_frames() {
+        let renderer = TerminalRenderer::default();
+        let capture_events = |frames| {
+            let world = command_characterization_world();
+            {
+                let mut world = world.lock().expect("prepare population-change world");
+                let config = ScriptBotsConfig {
+                    closed: false,
+                    population_spawn_interval: 4,
+                    population_spawn_count: 1,
+                    ..world.config().clone()
+                };
+                world
+                    .apply_config_update(config)
+                    .expect("spawn at tick four");
+                crate::install_brains(&mut world, crate::BrainPreset::Mlp)
+                    .expect("install the production MLP family");
+            }
+            let host = TerminalTestHost::take(world);
+            let (runtime, _) = ControlRuntime::dummy();
+            let report = renderer
+                .run_headless_budget(
+                    host.context(&runtime),
+                    HeadlessBudget::new(6, frames).unwrap(),
+                )
+                .expect("run with periodic owner-created population change");
+            assert_eq!(report.summary.final_agent_count, 1);
+            let frame = report.frames.last().expect("capture at tick six");
+            assert_eq!(frame.tick, 6);
+            let evidence = frame.buffer.as_ref().expect("render the final frame");
+            let events = evidence
+                .regions
+                .iter()
+                .find(|region| region.name == "events")
+                .expect("paint the events pane");
+            let presented = runtime.presented_frame_slot().load_full().unwrap();
+            assert!(
+                export::buffer_to_plain_text(&presented.buffer).contains("Population +1"),
+                "the owner-created arrival must appear in the rendered event history"
+            );
+            events.fnv1a64.clone()
+        };
+        assert_eq!(capture_events(2), capture_events(6));
     }
 
     #[test]
@@ -29645,7 +31468,7 @@ for case in ('panic', 'subscription', 'renderer'):
         let renderer = TerminalRenderer::default();
         let mut app = TerminalApp::new(&renderer, host.context(&runtime));
         app.palette = Palette::test_backend_evidence();
-        app.manual_focus_cleared = true;
+        app.manual_focus.clear();
         let checkpoint = handle
             .create_checkpoint(crate::control::CheckpointCreateRequest::default())
             .unwrap();
@@ -29958,7 +31781,7 @@ for case in ('panic', 'subscription', 'renderer'):
         let renderer = TerminalRenderer::default();
         let mut app = TerminalApp::new(&renderer, host.context(&runtime));
         app.palette = Palette::test_backend_evidence();
-        app.manual_focus_cleared = true;
+        app.manual_focus.clear();
         for _ in 0..3 {
             apply_terminal_owner_command_without_refresh(&mut app, ControlCommand::Step);
         }
@@ -30163,7 +31986,7 @@ for case in ('panic', 'subscription', 'renderer'):
     fn narrative_canvas_review_uses_real_frames_and_keeps_owner_and_status_live() {
         let world = narrative_e2e_world(1);
         rail_test_app!(world, app, _backend);
-        app.manual_focus_cleared = true;
+        app.manual_focus.clear();
         app.refresh_snapshot();
         let initial_events = app.snapshot.narrative.len();
         let step = |app: &mut TerminalApp<'_>| {
@@ -30635,7 +32458,6 @@ for case in ('panic', 'subscription', 'renderer'):
         rail_test_app!(world, app, _backend);
 
         app.probe_enabled = true;
-        app.focused_agent_cursor = 0;
         app.refresh_snapshot();
 
         let artifact_dir = std::env::var("SCRIPTBOTS_INSPECTOR_ARTIFACT_DIR")
@@ -31569,9 +33391,16 @@ for case in ('panic', 'subscription', 'renderer'):
     fn test_command_palette_fuzzy_matching() {
         let items = all_command_palette_items();
         let matched = fuzzy_match_command_palette(&items, "pause");
-        assert!(!matched.is_empty(), "query 'pause' must find playback controls");
+        assert!(
+            !matched.is_empty(),
+            "query 'pause' must find playback controls"
+        );
         assert_eq!(matched[0].action, CommandPaletteAction::Pause);
-        assert!(matched.iter().any(|item| item.action == CommandPaletteAction::TogglePause));
+        assert!(
+            matched
+                .iter()
+                .any(|item| item.action == CommandPaletteAction::TogglePause)
+        );
 
         let matched_cat = fuzzy_match_command_palette(&items, "science");
         assert!(

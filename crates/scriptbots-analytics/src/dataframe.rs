@@ -19,7 +19,7 @@
     clippy::format_push_string
 )]
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
@@ -39,16 +39,19 @@ use fp_types::Scalar;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::file::properties::WriterProperties;
+use scriptbots_core::ancestry::AncestryError;
+use scriptbots_core::rng_domains::IslandId;
 use scriptbots_storage::export_pipeline::{
     AGENT_ARROW_SCHEMA, ArrowColumnSpec, ArrowDataType, EVENT_ARROW_SCHEMA, EXPORT_PAGE_ROWS,
-    ExportTablePage, LINEAGE_ARROW_SCHEMA, METRIC_ARROW_SCHEMA, RUN_ARROW_SCHEMA,
+    ExportTablePage, LINEAGE_ARROW_SCHEMA, METRIC_ARROW_SCHEMA, PopulationObservations,
+    RUN_ARROW_SCHEMA,
     export_provenance, export_storage_table_with_provenance, verify_storage_table_export,
     visit_export_pages,
 };
 use scriptbots_storage::{
     AgentExportRow, EventExportRow, ExportFormat as StorageExportFormat, ExportProvenance,
     ExportTable, LineageExportRow, MetricExportRow, RunExportRow, StorageError, StorageReader,
-    export_storage_table,
+    export_storage_table, rebuild_ancestry,
 };
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +61,9 @@ pub enum DataFrameError {
     /// Failure originating in storage reader or SQL queries.
     #[error("Storage error: {0}")]
     Storage(#[from] StorageError),
+    /// Persisted births do not form a complete, temporally ordered ancestry DAG.
+    #[error("Ancestry error: {0}")]
+    Ancestry(#[from] AncestryError),
     /// Arrow record batch or schema failure.
     #[error("Arrow error: {0}")]
     Arrow(#[from] arrow::error::ArrowError),
@@ -1031,7 +1037,7 @@ pub struct EpochDietSummaryRow {
     pub epoch: u64,
     /// Diet category (`Herbivore`, `Carnivore`, `Omnivore`).
     pub diet_class: String,
-    /// Number of agents matching this diet category in this epoch.
+    /// Number of agent snapshots in this diet category across the epoch's recorded ticks.
     pub population: usize,
     /// Mean health value.
     pub mean_health: f64,
@@ -1052,7 +1058,7 @@ pub struct EpochBrainSummaryRow {
     pub epoch: u64,
     /// Brain architecture identifier (e.g. `mlp`, `neuroflow`).
     pub brain_binding: String,
-    /// Number of agents with this brain architecture in this epoch.
+    /// Number of agent snapshots with this brain architecture across the epoch's recorded ticks.
     pub population: usize,
     /// Mean health across this brain group.
     pub mean_health: f64,
@@ -1091,6 +1097,12 @@ pub struct FounderLineageAggregateRow {
 pub struct RunSummaryReport {
     /// Associated simulation run identifier.
     pub run_id: String,
+    /// Explicit selected island. Unqualified summaries require island zero throughout the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub island_id: Option<u32>,
+    /// Why founder counts cannot be established for this island's retained lifecycle history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub founder_lineages_unavailable: Option<String>,
     /// Epoch tick interval used for grouping.
     pub epoch_size: u64,
     /// Number of observations per metric in the trailing smoothing window.
@@ -1176,6 +1188,19 @@ pub fn summarize_run(
     epoch_size: u64,
     rolling_window: usize,
 ) -> Result<RunSummaryReport, DataFrameError> {
+    summarize_population(reader, None, epoch_size, rolling_window)
+}
+
+/// Summarize one population across the finished run's agent and metric pages.
+/// An explicit island permits reporting demographics and metrics after migration, with
+/// the storage reader's reason for unavailable founder contributions included in the report.
+pub fn summarize_population(
+    reader: &StorageReader,
+    island: Option<IslandId>,
+    epoch_size: u64,
+    rolling_window: usize,
+) -> Result<RunSummaryReport, DataFrameError> {
+    let observations = PopulationObservations::new(reader, island)?;
     let epoch_size = if epoch_size == 0 { 100 } else { epoch_size };
     let rolling_window = if rolling_window == 0 {
         10
@@ -1187,12 +1212,7 @@ pub fn summarize_run(
     // whole-table groupby did. Each group's additions follow canonical row order.
     let mut diet_groups: BTreeMap<(u64, &'static str), OrderedSummarySums<3>> = BTreeMap::new();
     let mut brain_groups: BTreeMap<(u64, String), OrderedSummarySums<2>> = BTreeMap::new();
-    visit_export_pages::<DataFrameError>(reader, ExportTable::Agent, |page| {
-        let ExportTablePage::Agent(rows) = page else {
-            return Err(DataFrameError::Verification(
-                "Expected agent export page".into(),
-            ));
-        };
+    observations.visit_agents::<DataFrameError>(|rows| {
         for row in rows {
             // The former JSONL load refused non-finite mandatory floats, even
             // fields that are not aggregated. Keep that refusal without JSON.
@@ -1249,12 +1269,7 @@ pub fn summarize_run(
     // A second immutable-source traversal retains the two-pass sample variance
     // and its addition order, without storing every health/energy observation.
     if !diet_deviations.is_empty() {
-        visit_export_pages::<DataFrameError>(reader, ExportTable::Agent, |page| {
-            let ExportTablePage::Agent(rows) = page else {
-                return Err(DataFrameError::Verification(
-                    "Expected agent export page".into(),
-                ));
-            };
+        observations.visit_agents::<DataFrameError>(|rows| {
             for row in rows {
                 let key = (
                     row.tick / epoch_size,
@@ -1298,12 +1313,7 @@ pub fn summarize_run(
 
     // These are the report's final rows, not a second all-metric input table.
     let mut rolling_metrics = Vec::new();
-    visit_export_pages::<DataFrameError>(reader, ExportTable::Metric, |page| {
-        let ExportTablePage::Metric(rows) = page else {
-            return Err(DataFrameError::Verification(
-                "Expected metric export page".into(),
-            ));
-        };
+    observations.visit_metrics::<DataFrameError>(|rows| {
         for row in rows {
             require_finite_summary_value(row.value, "metrics.value")?;
             rolling_metrics.push(RollingMetricRow {
@@ -1342,102 +1352,73 @@ pub fn summarize_run(
         }
     }
 
-    // 4. Lineage aggregates: join parent-child edges to compute founder contribution
-    let mut parent_to_children: HashMap<u64, Vec<u64>> = HashMap::new();
-    let mut all_children = HashSet::new();
-    let mut all_parents = HashSet::new();
-
-    visit_export_pages::<DataFrameError>(reader, ExportTable::Lineage, |page| {
-        let ExportTablePage::Lineage(rows) = page else {
-            return Err(DataFrameError::Verification(
-                "Expected lineage export page".into(),
-            ));
-        };
-        for edge in rows {
-            parent_to_children
-                .entry(edge.parent_agent_uid)
-                .or_default()
-                .push(edge.child_agent_uid);
-            all_children.insert(edge.child_agent_uid);
-            all_parents.insert(edge.parent_agent_uid);
+    // 4. Complete arrival records identify every founder, including roots with no
+    // offspring. Reuse the canonical DAG and its longest-path calculation: an
+    // edge-only reconstruction omits childless roots, while first-visit BFS gives
+    // shortest depths when sexual ancestry joins paths of different lengths.
+    // Deaths do not affect these lifetime descendant counts or depths.
+    let (births, founder_lineages_unavailable) = if let Some(id) = island {
+        match reader.load_ancestry_ledger(Some(id)) {
+            Ok(ledger) => (ledger.births, None),
+            Err(StorageError::InvalidData {
+                context: "ancestry_ledger.migrations",
+                reason,
+            }) => (Vec::new(), Some(reason)),
+            Err(error) => return Err(error.into()),
         }
-        Ok(())
-    })?;
-
-    // Founders: parents that were never children
-    let mut founders: Vec<u64> = all_parents
-        .iter()
-        .copied()
-        .filter(|p| !all_children.contains(p))
-        .collect();
-    founders.sort_unstable();
-
-    let mut founder_lineages = Vec::new();
-    for &f in &founders {
-        let direct = parent_to_children.get(&f).map_or(0, Vec::len);
-
-        // BFS to find total descendants and depth
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        queue.push_back((f, 0_u32));
-        let mut max_depth = 0_u32;
-
-        while let Some((curr, depth)) = queue.pop_front() {
-            if let Some(children) = parent_to_children.get(&curr) {
-                for &child in children {
-                    if visited.insert(child) {
-                        max_depth = max_depth.max(depth + 1);
-                        queue.push_back((child, depth + 1));
-                    }
-                }
-            }
-        }
-
+    } else {
+        (reader.load_ancestry_births()?, None)
+    };
+    let graph = rebuild_ancestry(&births, &[])?;
+    let founders = graph.roots();
+    let mut founder_lineages = Vec::with_capacity(founders.len());
+    for founder in founders {
+        let depths = graph.descendant_depths(founder)?;
+        let node = graph
+            .node(founder)
+            .ok_or(AncestryError::UnknownAgent(founder))?;
         founder_lineages.push(FounderLineageAggregateRow {
-            founder_uid: f,
-            direct_offspring: direct,
-            total_descendants: visited.len(),
-            max_generation_depth: max_depth,
+            founder_uid: founder.0,
+            direct_offspring: node.children.len(),
+            total_descendants: depths.len().saturating_sub(1),
+            max_generation_depth: depths.values().copied().max().unwrap_or(0),
         });
     }
 
     let run_id_str = reader.run_id().to_string();
-    let markdown_table = render_summary_markdown(
-        &run_id_str,
-        epoch_size,
-        rolling_window,
-        &diet_summaries,
-        &brain_summaries,
-        &founder_lineages,
-    );
-
-    Ok(RunSummaryReport {
+    let mut report = RunSummaryReport {
         run_id: run_id_str,
+        island_id: island.map(|id| id.0),
+        founder_lineages_unavailable,
         epoch_size,
         rolling_window,
         diet_summaries,
         brain_summaries,
         rolling_metrics,
         founder_lineages,
-        markdown_table,
-    })
+        markdown_table: String::new(),
+    };
+    report.markdown_table = render_summary_markdown(&report);
+    Ok(report)
 }
 
-fn render_summary_markdown(
-    run_id: &str,
-    epoch_size: u64,
-    rolling_window: usize,
-    diet: &[EpochDietSummaryRow],
-    brain: &[EpochBrainSummaryRow],
-    lineages: &[FounderLineageAggregateRow],
-) -> String {
+fn render_summary_markdown(report: &RunSummaryReport) -> String {
+    let run_id = &report.run_id;
+    let epoch_size = report.epoch_size;
+    let rolling_window = report.rolling_window;
+    let diet = &report.diet_summaries;
+    let brain = &report.brain_summaries;
+    let lineages = &report.founder_lineages;
     let mut out = String::new();
     out.push_str(&format!(
-        "# Run Summary Report: {run_id}\n\nEpoch size: {epoch_size} ticks | Rolling window: {rolling_window} ticks\n\n"
+        "# Run Summary Report: {run_id}\n\nEpoch size: {epoch_size} ticks | Rolling window: {rolling_window} observations\n\n"
     ));
 
+    if let Some(island) = report.island_id {
+        out.push_str(&format!("Selected island: {island}\n\n"));
+    }
     out.push_str("## Per-Epoch Diet Demographics\n\n");
-    out.push_str("| Epoch | Diet Class | Population | Mean Health (±SD) | Mean Energy (±SD) | Mean Tendency |\n");
+    out.push_str("| Epoch | Diet Class | Agent observations | Mean Health (±SD) | Mean Energy (±SD) | Mean Tendency |\n");
     out.push_str("|------:|:-----------|-----------:|------------------:|------------------:|--------------:|\n");
     if diet.is_empty() {
         out.push_str("| - | (no agents recorded) | 0 | 0.0 ± 0.0 | 0.0 ± 0.0 | 0.00 |\n");
@@ -1459,7 +1440,7 @@ fn render_summary_markdown(
     out.push('\n');
 
     out.push_str("## Per-Epoch Brain Architecture\n\n");
-    out.push_str("| Epoch | Brain Architecture | Population | Mean Health | Mean Energy |\n");
+    out.push_str("| Epoch | Brain Architecture | Agent observations | Mean Health | Mean Energy |\n");
     out.push_str("|------:|:-------------------|-----------:|------------:|------------:|\n");
     if brain.is_empty() {
         out.push_str("| - | (no agents recorded) | 0 | 0.00 | 0.00 |\n");
@@ -1474,6 +1455,10 @@ fn render_summary_markdown(
     out.push('\n');
 
     out.push_str("## Founder Lineage Contributions\n\n");
+    if let Some(reason) = &report.founder_lineages_unavailable {
+        out.push_str(&format!("Founder contributions unavailable: {reason}.\n"));
+        return out;
+    }
     out.push_str("| Founder UID | Direct Offspring | Total Descendants | Max Generation Depth |\n");
     out.push_str("|------------:|-----------------:|------------------:|---------------------:|\n");
     if lineages.is_empty() {

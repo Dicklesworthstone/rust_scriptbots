@@ -11,12 +11,14 @@
 //! the list here cannot drift from the list callers actually see, and cannot be invalidated by a
 //! `#[serde(rename)]` that source-level transcription would miss.
 
-use scriptbots_core::knob_roles::KNOB_ROLES;
+use scriptbots_brain::mlp::{MlpBrain, MlpBrainFamily};
+use scriptbots_core::knob_roles::{KNOB_ROLES, KnobRole};
 use scriptbots_core::{
-    AgentData, BrainRunner, EvolutionSelectionMode, INPUT_SIZE, OUTPUT_SIZE, Position,
-    ScriptBotsConfig, WorldDigestV1, WorldState,
+    AgentData, BrainRunner, EvolutionSelectionMode, INPUT_SIZE, OUTPUT_SIZE, OutputChannel,
+    Position, ScriptBotsConfig, WorldDigestV1, WorldState,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// Flatten a serialized config into dotted leaf paths.
 ///
@@ -114,8 +116,8 @@ fn bd_dorx_flattening_expands_objects_and_stops_at_every_other_node() {
 
 /// The lanes a witness is allowed to count as evidence.
 ///
-/// Everything here is material simulation state. `config`, `overall` and `rng` are deliberately
-/// absent; see the module comment above.
+/// These lanes describe simulation state. Configuration, random streams, and derived configuration
+/// caches cannot establish that an outcome changed.
 fn material_lanes(digest: &WorldDigestV1) -> Vec<(&'static str, String)> {
     vec![
         ("agents", digest.agents.clone()),
@@ -125,7 +127,6 @@ fn material_lanes(digest: &WorldDigestV1) -> Vec<(&'static str, String)> {
         ("hydrology", format!("{:?}", digest.hydrology)),
         ("counters", digest.counters.clone()),
         ("effects", digest.effects.clone()),
-        ("derived_transition", digest.derived_transition.clone()),
         ("origins", digest.origins.clone()),
     ]
 }
@@ -139,10 +140,14 @@ fn material_lanes(digest: &WorldDigestV1) -> Vec<(&'static str, String)> {
 /// THE INVARIANT THAT MAKES THIS SOUND: the baseline is applied to BOTH the reference and
 /// the perturbed world, so the pair still differs in exactly one knob. A prerequisite
 /// applied to only one side would be a second perturbation wearing a disguise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Baseline {
     /// A bare default world.
     Default,
+    /// An empty field with a respawn scheduled each tick.
+    FoodRespawning,
+    /// An already seeded field where density and fertility affect regrowth.
+    FoodGrowing,
     /// A world where age-related decay is switched on.
     ///
     /// `aging_health_decay_max` defaults to 0.0 and the validator requires
@@ -174,6 +179,10 @@ enum Baseline {
     /// values here are chosen to make births happen within the budget WITHOUT compounding,
     /// and the witness budget is short enough that growth cannot run away.
     ReproductionEnabled,
+    /// Grazers build reproduction progress without reaching the birth cooldown.
+    ReproductionAccrual,
+    /// Grazers move through a stocked field where feeding requires stillness.
+    MovingGrazers,
     /// A world where novelty-based reproduction is active so novelty knobs are reachable.
     ///
     /// When `selection_mode` is `Fitness` (default), `novelty_k` is inert by construction
@@ -193,12 +202,16 @@ enum Baseline {
     /// sits behind it, because `distribute_carcass_rewards` early-returns unless the victim
     /// was `spiked`.
     CombatReachable,
+    /// One reachable victim dies of a spike hit, leaving living neighbors for rewards.
+    CarcassReachable,
     /// A world where boost is commanded and wheel outputs are asymmetric (bd-6i23).
     ///
     /// `boost_multiplier` is read only while `OutputChannel::Boost` is above `0.5`,
     /// and `locomotion_model` differential steering produces divergence when wheel speeds
     /// are active.
     BoostEnabled,
+    /// Metabolic age-dependent scaling is active.
+    MetabolismRamp,
     /// A world where a temperature gradient and discomfort penalty are active (bd-6i23).
     ///
     /// `temperature_discomfort_rate` defaults to 0.0, which disables all temperature
@@ -229,7 +242,9 @@ impl BrainRunner for AggressorBrain {
 
     fn tick(&mut self, _inputs: &[f32; INPUT_SIZE]) -> [f32; OUTPUT_SIZE] {
         let mut outputs = [0.0; OUTPUT_SIZE];
-        outputs[5] = 1.0; // OutputChannel::SpikeTarget
+        outputs[OutputChannel::SpikeTarget.index()] = 1.0;
+        outputs[OutputChannel::WheelLeft.index()] = 0.5;
+        outputs[OutputChannel::WheelRight.index()] = 0.5;
         outputs
     }
 
@@ -285,17 +300,29 @@ impl BrainRunner for BoostBrain {
 /// that needed private access would be proving something the real callers cannot do.
 const fn baseline_agent(baseline: Baseline, index: u32, base: AgentData) -> AgentData {
     match (baseline, index) {
-        (Baseline::CombatReachable | Baseline::DietThreshold, 0) => AgentData {
-            // Above stage_combat's 0.5 eligibility floor; decays only 0.005/tick.
-            spike_length: 5.0,
-            heading: 0.0,
-            position: Position::new(40.0, 60.0),
-            ..base
-        },
+        (Baseline::CombatReachable | Baseline::CarcassReachable | Baseline::DietThreshold, 0) => {
+            AgentData {
+                // Above stage_combat's 0.5 eligibility floor; decays only 0.005/tick.
+                spike_length: 5.0,
+                heading: 0.0,
+                position: Position::new(40.0, 60.0),
+                ..base
+            }
+        }
         (Baseline::CombatReachable | Baseline::DietThreshold, 1) => AgentData {
             // Directly ahead of the attacker, with health for the spike to take.
-            position: Position::new(45.0, 60.0),
+            position: Position::new(54.0, 60.0),
             health: 2.0,
+            ..base
+        },
+        (Baseline::CarcassReachable, 1) => AgentData {
+            position: Position::new(54.0, 60.0),
+            health: 0.05,
+            age: 1,
+            ..base
+        },
+        (Baseline::CarcassReachable, _) => AgentData {
+            position: Position::new(20.0, base.position.x),
             ..base
         },
         (Baseline::TemperatureActive, index) => {
@@ -314,13 +341,23 @@ const fn baseline_agent(baseline: Baseline, index: u32, base: AgentData) -> Agen
 }
 
 /// Config prerequisites a baseline needs, applied identically on both sides.
-fn baseline_config(baseline: Baseline, mut config: ScriptBotsConfig) -> ScriptBotsConfig {
+fn baseline_config(baseline: Baseline) -> ScriptBotsConfig {
+    let mut config = ScriptBotsConfig {
+        rng_seed: Some(42),
+        ..ScriptBotsConfig::default()
+    };
+    if baseline == Baseline::FoodRespawning {
+        config.food_respawn_interval = 1;
+    }
+    if baseline == Baseline::FoodGrowing {
+        config.initial_food = 0.25;
+    }
     if baseline == Baseline::AgingEnabled {
         // Both must move: the validator requires max >= rate, and the default start is
         // 12_000 ticks away. Deliberately generous so the family is unambiguously live.
         config.aging_health_decay_max = 0.5;
         config.aging_health_decay_rate = 0.05;
-        config.aging_health_decay_start = 1;
+        config.aging_health_decay_start = 6;
         config.aging_tick_interval = 1;
     }
     if baseline == Baseline::SharingEnabled {
@@ -343,9 +380,23 @@ fn baseline_config(baseline: Baseline, mut config: ScriptBotsConfig) -> ScriptBo
         config.reproduction_attempt_chance = 1.0;
         config.reproduction_energy_threshold = 0.1;
         config.reproduction_partner_chance = 1.0;
+        config.initial_food = 0.2;
     }
     if baseline == Baseline::NoveltyReproductionEnabled {
         config.selection_mode = EvolutionSelectionMode::Novelty;
+    }
+    if baseline == Baseline::ReproductionAccrual {
+        config.initial_food = 0.2;
+        config.bot_speed = 0.0;
+        // The fixed spawn strip is at the water's edge on the default map.
+        // Keep its food fertile enough to exercise the fertility multiplier.
+        config.food_fertility_base = 1.0;
+        config.food_elevation_weight = 0.0;
+        config.food_slope_weight = 0.0;
+    }
+    if baseline == Baseline::MovingGrazers {
+        config.initial_food = 0.2;
+        config.food_requires_stillness = true;
     }
     if baseline == Baseline::PopulationFloorEnabled {
         // A floor above the seeded agent count, checked often enough to fire.
@@ -353,7 +404,10 @@ fn baseline_config(baseline: Baseline, mut config: ScriptBotsConfig) -> ScriptBo
         config.population_spawn_interval = 2;
         config.population_spawn_count = 2;
     }
-    if baseline == Baseline::CombatReachable {
+    if matches!(
+        baseline,
+        Baseline::CombatReachable | Baseline::CarcassReachable
+    ) {
         // Relax the eligibility and aiming thresholds so the hit does not depend on
         // incidental drift. NOT zero for the cosine: the validator requires
         // `spike_alignment_cosine` in the half-open interval (0, 1], so 0.0 is rejected
@@ -361,6 +415,7 @@ fn baseline_config(baseline: Baseline, mut config: ScriptBotsConfig) -> ScriptBo
         // while staying inside the documented domain -- found by running, not by reading.
         config.spike_min_length = 0.0;
         config.spike_alignment_cosine = 0.001;
+        config.bot_speed = 0.0;
     }
     if baseline == Baseline::DietThreshold {
         config.spike_min_length = 0.0;
@@ -372,6 +427,9 @@ fn baseline_config(baseline: Baseline, mut config: ScriptBotsConfig) -> ScriptBo
         config.temperature_comfort_band = 0.1;
         config.temperature_discomfort_exponent = 2.0;
         config.temperature_gradient_exponent = 1.0;
+    }
+    if baseline == Baseline::MetabolismRamp {
+        config.metabolism_ramp_rate = 0.01;
     }
     config
 }
@@ -494,10 +552,22 @@ fn arm_combat(world: &mut WorldState) -> Result<(), String> {
 fn arm_baseline(world: &mut WorldState, baseline: Baseline) -> Result<(), String> {
     match baseline {
         Baseline::SharingEnabled => arm_sharing(world),
-        Baseline::BoostEnabled => arm_boost(world),
+        Baseline::BoostEnabled | Baseline::MovingGrazers => arm_boost(world),
         Baseline::DietThreshold => arm_diet(world),
         Baseline::NoveltyReproductionEnabled => arm_novelty_reproduction(world),
-        Baseline::CombatReachable => arm_combat(world),
+        Baseline::CombatReachable | Baseline::CarcassReachable => arm_combat(world),
+        Baseline::PopulationFloorEnabled => {
+            let key = world
+                .register_brain_family(MlpBrain::KIND.as_str(), Box::new(MlpBrainFamily::new()))
+                .map_err(|error| format!("crossover registry: {error:?}"))?;
+            let handles: Vec<_> = world.agents().iter_handles().collect();
+            for handle in handles {
+                world
+                    .bind_agent_brain(handle, key)
+                    .map_err(|error| format!("bind crossover parent: {error:?}"))?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -514,13 +584,12 @@ fn arm_baseline(world: &mut WorldState, baseline: Baseline) -> Result<(), String
 /// That sent me looking at world construction when the real cause was a config validator
 /// (`world_width must be divisible by food_cell_size`). A witness harness whose own diagnostics
 /// mislead is not much better than no harness.
-fn run_material(
+fn run_witness_world(
     config: ScriptBotsConfig,
     ticks: u64,
     baseline: Baseline,
-) -> Result<Vec<(&'static str, String)>, String> {
-    let mut world = WorldState::new(baseline_config(baseline, config))
-        .map_err(|e| format!("config rejected: {e:?}"))?;
+) -> Result<WorldState, String> {
+    let mut world = WorldState::new(config).map_err(|e| format!("config rejected: {e:?}"))?;
     for index in 0..6_u16 {
         #[expect(
             clippy::suboptimal_flops,
@@ -549,10 +618,53 @@ fn run_material(
             .step()
             .map_err(|e| format!("step {tick} errored: {e:?}"))?;
     }
+    Ok(world)
+}
+
+fn run_material(
+    config: ScriptBotsConfig,
+    ticks: u64,
+    baseline: Baseline,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let world = run_witness_world(config, ticks, baseline)?;
     let digest = world
         .world_digest_v1()
         .map_err(|e| format!("digest unavailable: {e:?}"))?;
     Ok(material_lanes(&digest))
+}
+
+#[test]
+fn carcass_indicator_scale_changes_the_reward_flash() {
+    let path = "carcass_indicator_scale";
+    assert!(
+        KNOB_ROLES
+            .iter()
+            .any(|spec| spec.path == path && spec.role == KnobRole::Presentation)
+    );
+    let baseline = Baseline::CarcassReachable;
+    let config = baseline_config(baseline);
+    let silent = perturbed_config(&config, path, Value::from(0.0)).expect("disable reward flash");
+    let reference = run_witness_world(config, 1, baseline).expect("default reward flash");
+    let silent = run_witness_world(silent, 1, baseline).expect("disabled reward flash");
+    assert_eq!(reference.agents().len(), 5, "the spike victim must die");
+    assert_eq!(
+        material_lanes(&reference.world_digest_v1().expect("reference digest")),
+        material_lanes(&silent.world_digest_v1().expect("silent digest")),
+    );
+    let max_intensity = |world: &WorldState| {
+        world
+            .agents()
+            .iter_handles()
+            .map(|handle| {
+                world
+                    .agent_runtime(handle)
+                    .expect("living agent")
+                    .indicator
+                    .intensity
+            })
+            .fold(0.0, f32::max)
+    };
+    assert!(max_intensity(&reference) > max_intensity(&silent));
 }
 
 /// Apply a dotted-path override to the serialized config, exactly as `apply_patch` addresses it.
@@ -560,14 +672,18 @@ fn run_material(
 /// Going through JSON rather than the struct is the point: it witnesses the knob at the SAME
 /// address the control plane publishes, so a witness cannot accidentally prove that some
 /// adjacent Rust field is live while the published path is a ghost.
-fn perturbed_config(path: &str, value: Value) -> Option<ScriptBotsConfig> {
-    let mut root = serde_json::to_value(ScriptBotsConfig::default()).ok()?;
+fn perturbed_config(
+    config: &ScriptBotsConfig,
+    path: &str,
+    value: Value,
+) -> Option<ScriptBotsConfig> {
+    let mut root = serde_json::to_value(config).ok()?;
     let mut cursor = &mut root;
     let mut segments = path.split('.').peekable();
     while let Some(segment) = segments.next() {
         let map = cursor.as_object_mut()?;
         if segments.peek().is_none() {
-            map.insert(segment.to_owned(), value);
+            *map.get_mut(segment)? = value;
             return serde_json::from_value(root).ok();
         }
         cursor = map.get_mut(segment)?;
@@ -704,9 +820,9 @@ static WITNESSES: &[Witness] = &[
     },
     Witness {
         path: "food_respawn_amount",
-        value: || Value::from(0.3),
+        value: || Value::from(0.0),
         ticks: 8,
-        baseline: Baseline::Default,
+        baseline: Baseline::FoodRespawning,
     },
     Witness {
         path: "food_respawn_interval",
@@ -724,7 +840,7 @@ static WITNESSES: &[Witness] = &[
         path: "food_capacity_base",
         value: || Value::from(0.4),
         ticks: 8,
-        baseline: Baseline::Default,
+        baseline: Baseline::FoodGrowing,
     },
     // Third batch (bd-dorx). Terrain-coupled and reproduction knobs. carcass_* is deliberately
     // absent: distribute_carcass_rewards early-returns unless a victim was `spiked`, and combat is
@@ -753,13 +869,13 @@ static WITNESSES: &[Witness] = &[
         path: "food_capacity_fertility",
         value: || Value::from(0.7),
         ticks: 8,
-        baseline: Baseline::Default,
+        baseline: Baseline::FoodGrowing,
     },
     Witness {
         path: "food_growth_fertility",
-        value: || Value::from(0.7),
+        value: || Value::from(0.2),
         ticks: 8,
-        baseline: Baseline::Default,
+        baseline: Baseline::FoodGrowing,
     },
     Witness {
         path: "food_decay_infertility",
@@ -773,32 +889,44 @@ static WITNESSES: &[Witness] = &[
     Witness {
         path: "aging_health_decay_rate",
         value: || Value::from(0.2),
-        ticks: 16,
+        ticks: 8,
         baseline: Baseline::AgingEnabled,
     },
     Witness {
         path: "aging_health_decay_max",
-        value: || Value::from(0.9),
-        ticks: 16,
+        value: || Value::from(0.05),
+        ticks: 8,
         baseline: Baseline::AgingEnabled,
     },
     Witness {
         path: "aging_health_decay_start",
         value: || Value::from(4),
-        ticks: 16,
+        ticks: 8,
         baseline: Baseline::AgingEnabled,
     },
     Witness {
         path: "aging_energy_penalty_rate",
         value: || Value::from(0.4),
-        ticks: 16,
+        ticks: 8,
         baseline: Baseline::AgingEnabled,
     },
     Witness {
         path: "food_sharing_rate",
-        value: || Value::from(0.9),
+        value: || Value::from(0.0),
         ticks: 16,
         baseline: Baseline::SharingEnabled,
+    },
+    Witness {
+        path: "food_requires_stillness",
+        value: || Value::from(false),
+        ticks: 8,
+        baseline: Baseline::MovingGrazers,
+    },
+    Witness {
+        path: "stillness_speed_threshold",
+        value: || Value::from(20.0),
+        ticks: 8,
+        baseline: Baseline::MovingGrazers,
     },
     Witness {
         path: "food_sharing_distance",
@@ -834,7 +962,7 @@ static WITNESSES: &[Witness] = &[
     // CombatReachable baseline already built for the first carcass slice reaches them all.
     Witness {
         path: "spike_radius",
-        value: || Value::from(55.0),
+        value: || Value::from(5.0),
         ticks: 16,
         baseline: Baseline::CombatReachable,
     },
@@ -846,7 +974,7 @@ static WITNESSES: &[Witness] = &[
     },
     Witness {
         path: "spike_min_length",
-        value: || Value::from(0.2),
+        value: || Value::from(6.0),
         ticks: 16,
         baseline: Baseline::CombatReachable,
     },
@@ -878,30 +1006,24 @@ static WITNESSES: &[Witness] = &[
         path: "carcass_maturity_age",
         value: || Value::from(2),
         ticks: 16,
-        baseline: Baseline::CombatReachable,
+        baseline: Baseline::CarcassReachable,
     },
     Witness {
         path: "carcass_neighbor_exponent",
         value: || Value::from(2.0),
         ticks: 16,
-        baseline: Baseline::CombatReachable,
+        baseline: Baseline::CarcassReachable,
     },
     Witness {
         path: "carcass_reproduction_reward",
         value: || Value::from(9.0),
         ticks: 16,
-        baseline: Baseline::CombatReachable,
-    },
-    Witness {
-        path: "carcass_indicator_scale",
-        value: || Value::from(2.0),
-        ticks: 16,
-        baseline: Baseline::CombatReachable,
+        baseline: Baseline::CarcassReachable,
     },
     // The reproduction family: seventeen knobs behind one prerequisite.
     Witness {
         path: "reproduction_energy_threshold",
-        value: || Value::from(0.4),
+        value: || Value::from(1.8),
         ticks: 16,
         baseline: Baseline::ReproductionEnabled,
     },
@@ -946,13 +1068,13 @@ static WITNESSES: &[Witness] = &[
     },
     Witness {
         path: "reproduction_rate_carnivore",
-        value: || Value::from(2.0),
+        value: || Value::from(0.25),
         ticks: 16,
         baseline: Baseline::ReproductionEnabled,
     },
     Witness {
         path: "reproduction_rate_herbivore",
-        value: || Value::from(2.0),
+        value: || Value::from(0.25),
         ticks: 16,
         baseline: Baseline::ReproductionEnabled,
     },
@@ -970,7 +1092,7 @@ static WITNESSES: &[Witness] = &[
     },
     Witness {
         path: "reproduction_meta_mutation_scale",
-        value: || Value::from(0.5),
+        value: || Value::from(0.8),
         ticks: 16,
         baseline: Baseline::ReproductionEnabled,
     },
@@ -994,15 +1116,15 @@ static WITNESSES: &[Witness] = &[
     },
     Witness {
         path: "reproduction_fertility_bonus",
-        value: || Value::from(0.5),
+        value: || Value::from(0.8),
         ticks: 16,
-        baseline: Baseline::ReproductionEnabled,
+        baseline: Baseline::ReproductionAccrual,
     },
     Witness {
         path: "reproduction_food_bonus",
         value: || Value::from(0.5),
         ticks: 16,
-        baseline: Baseline::ReproductionEnabled,
+        baseline: Baseline::ReproductionAccrual,
     },
     Witness {
         path: "selection_mode",
@@ -1041,12 +1163,11 @@ static WITNESSES: &[Witness] = &[
         ticks: 16,
         baseline: Baseline::PopulationFloorEnabled,
     },
-    // These three need no prerequisite; they are read on every tick.
     Witness {
         path: "metabolism_ramp_floor",
         value: || Value::from(0.5),
         ticks: 16,
-        baseline: Baseline::Default,
+        baseline: Baseline::MetabolismRamp,
     },
     Witness {
         path: "metabolism_ramp_rate",
@@ -1058,7 +1179,7 @@ static WITNESSES: &[Witness] = &[
         path: "metabolism_boost_penalty",
         value: || Value::from(0.05),
         ticks: 16,
-        baseline: Baseline::Default,
+        baseline: Baseline::BoostEnabled,
     },
     // bd-3mul item 3: the carcass family, now reachable.
     //
@@ -1072,19 +1193,19 @@ static WITNESSES: &[Witness] = &[
         path: "carcass_health_reward",
         value: || Value::from(9.0),
         ticks: 16,
-        baseline: Baseline::CombatReachable,
+        baseline: Baseline::CarcassReachable,
     },
     Witness {
         path: "carcass_energy_share_rate",
         value: || Value::from(0.9),
         ticks: 16,
-        baseline: Baseline::CombatReachable,
+        baseline: Baseline::CarcassReachable,
     },
     Witness {
         path: "carcass_distribution_radius",
         value: || Value::from(20.0),
         ticks: 16,
-        baseline: Baseline::CombatReachable,
+        baseline: Baseline::CarcassReachable,
     },
     Witness {
         path: "spike_damage",
@@ -1131,7 +1252,7 @@ static WITNESSES: &[Witness] = &[
     },
     Witness {
         path: "food_transfer_rate",
-        value: || Value::from(0.8),
+        value: || Value::from(0.1),
         ticks: 8,
         baseline: Baseline::SharingEnabled,
     },
@@ -1163,70 +1284,36 @@ static WITNESSES: &[Witness] = &[
 /// spent its entire life reporting coverage it did not have.
 #[test]
 fn bd_dorx_every_witnessed_knob_moves_material_world_state() {
-    // One reference world PER BASELINE, so a witness is always compared against a world
-    // that had the same prerequisite applied. Comparing a combat-enabled perturbation
-    // against a default reference would attribute the baseline's own effect to the knob.
-    let default_reference = run_material(ScriptBotsConfig::default(), 8, Baseline::Default)
-        .expect("the default config must build and step a world");
-    let combat_reference = run_material(ScriptBotsConfig::default(), 16, Baseline::CombatReachable)
-        .expect("the combat baseline must build and step a world");
-    let aging_reference = run_material(ScriptBotsConfig::default(), 16, Baseline::AgingEnabled)
-        .expect("the aging baseline must build and step a world");
-    let sharing_reference = run_material(ScriptBotsConfig::default(), 16, Baseline::SharingEnabled)
-        .expect("the sharing baseline must build and step a world");
-    let topography_reference =
-        run_material(ScriptBotsConfig::default(), 16, Baseline::TopographyEnabled)
-            .expect("the topography baseline must build and step a world");
-    let reproduction_reference = run_material(
-        ScriptBotsConfig::default(),
-        16,
-        Baseline::ReproductionEnabled,
-    )
-    .expect("the reproduction baseline must build and step a world");
-    let novelty_reproduction_reference = run_material(
-        ScriptBotsConfig::default(),
-        16,
-        Baseline::NoveltyReproductionEnabled,
-    )
-    .expect("the novelty reproduction baseline must build and step a world");
-    let population_reference = run_material(
-        ScriptBotsConfig::default(),
-        16,
-        Baseline::PopulationFloorEnabled,
-    )
-    .expect("the population-floor baseline must build and step a world");
-    let boost_reference = run_material(ScriptBotsConfig::default(), 16, Baseline::BoostEnabled)
-        .expect("the boost baseline must build and step a world");
-    let temperature_reference =
-        run_material(ScriptBotsConfig::default(), 16, Baseline::TemperatureActive)
-            .expect("the temperature baseline must build and step a world");
-    let diet_reference = run_material(ScriptBotsConfig::default(), 16, Baseline::DietThreshold)
-        .expect("the diet threshold baseline must build and step a world");
-
-    // Collect every failure rather than panicking on the first. One run then tells you about all
-    // 17 witnesses instead of one per run, which matters when a verification cycle is minutes long
-    // and the lane is contended.
+    // Cache references precisely by fixture and tick horizon. Apply the knob override after all
+    // fixture prerequisites so they cannot overwrite the value being tested.
+    let mut references = HashMap::new();
     let mut ghosts = Vec::new();
     let mut broken = Vec::new();
     for witness in WITNESSES {
-        let Some(config) = perturbed_config(witness.path, (witness.value)()) else {
+        let baseline = witness.baseline;
+        let ticks = witness.ticks.max(8);
+        let base = baseline_config(baseline);
+        let Some(config) = perturbed_config(&base, witness.path, (witness.value)()) else {
             broken.push(format!("{}: not a published path", witness.path));
             continue;
         };
-        let reference = match witness.baseline {
-            Baseline::Default => &default_reference,
-            Baseline::CombatReachable => &combat_reference,
-            Baseline::AgingEnabled => &aging_reference,
-            Baseline::SharingEnabled => &sharing_reference,
-            Baseline::TopographyEnabled => &topography_reference,
-            Baseline::ReproductionEnabled => &reproduction_reference,
-            Baseline::NoveltyReproductionEnabled => &novelty_reproduction_reference,
-            Baseline::PopulationFloorEnabled => &population_reference,
-            Baseline::BoostEnabled => &boost_reference,
-            Baseline::TemperatureActive => &temperature_reference,
-            Baseline::DietThreshold => &diet_reference,
-        };
-        match run_material(config, witness.ticks.max(8), witness.baseline) {
+        if serde_json::to_value(&config).unwrap() == serde_json::to_value(&base).unwrap() {
+            broken.push(format!(
+                "{}: override leaves the configuration unchanged",
+                witness.path
+            ));
+            continue;
+        }
+        let reference = references.entry((baseline, ticks)).or_insert_with(|| {
+            let first = run_material(base.clone(), ticks, baseline).expect("reference run");
+            let repeat = run_material(base, ticks, baseline).expect("reference repeat");
+            assert_eq!(
+                first, repeat,
+                "{baseline:?} diverged across two runs at {ticks} ticks"
+            );
+            first
+        });
+        match run_material(config, ticks, baseline) {
             Err(reason) => broken.push(format!("{}: {reason}", witness.path)),
             Ok(perturbed) => {
                 let moved: Vec<&str> = reference
@@ -1295,10 +1382,6 @@ static BLOCKED_SCIENTIFIC_KNOBS: &[BlockedKnob] = &[
         reason: "Ablation arm knob for bd-16g.7.3; requires emergent communication scenario with sound-emitting agents and active communication_scramble",
     },
     BlockedKnob {
-        path: "food_requires_stillness",
-        reason: "Ablation arm knob for bd-16g.7.3; requires moving agents in food cells to diverge from still feeding baseline",
-    },
-    BlockedKnob {
         path: "neuroflow.activation",
         reason: "Consumer is application-level brain installer in scriptbots-app behind cfg(feature = \"neuro\"); core WorldState has no built-in neuroflow dependency or evaluation",
     },
@@ -1309,10 +1392,6 @@ static BLOCKED_SCIENTIFIC_KNOBS: &[BlockedKnob] = &[
     BlockedKnob {
         path: "neuroflow.hidden_layers",
         reason: "Consumer is application-level brain installer in scriptbots-app behind cfg(feature = \"neuro\"); core WorldState has no built-in neuroflow dependency or evaluation",
-    },
-    BlockedKnob {
-        path: "stillness_speed_threshold",
-        reason: "Ablation arm knob for bd-16g.7.3; requires food_requires_stillness enabled and agents moving near the velocity threshold",
     },
 ];
 
@@ -1382,8 +1461,8 @@ fn bd_dorx_scientific_witness_coverage_does_not_regress() {
     );
     assert_eq!(
         witnessed.len(),
-        87,
-        "exact observed count of active witnesses (87 of 90 scientific knobs)"
+        88,
+        "exact observed count of active scientific witnesses"
     );
 }
 

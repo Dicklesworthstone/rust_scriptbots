@@ -188,15 +188,15 @@ function row(document, values) {
   return element;
 }
 
-export function renderGenomeSource(panel, state, frame) {
-  if (panel && state.status === "ready") panel.querySelector("#genome-source").textContent = inspectionStatus(state.detail, frame);
+export function renderGenomeSource(panel, state, frame, prefix = "genome-") {
+  if (panel && state.status === "ready") panel.querySelector(`#${prefix}source`).textContent = inspectionStatus(state.detail, frame);
 }
 
 /** Render exact scientific values with text nodes, including operator/target loci. */
-export function renderGenomeInspector(panel, state, frame) {
+export function renderGenomeInspector(panel, state, frame, prefix = "genome-") {
   if (!panel) return;
   panel.dataset.state = state.status;
-  const query = (id) => panel.querySelector(`#genome-${id}`);
+  const query = (id) => panel.querySelector(`#${prefix}${id}`);
   query("refresh").disabled = !state.uid || state.status === "loading" || state.status === "inactive";
   query("content").hidden = true;
   query("source").textContent = "";
@@ -208,7 +208,7 @@ export function renderGenomeInspector(panel, state, frame) {
     missing: "The selected creature is no longer present in the displayed world.", error: state.message };
   if (state.status !== "ready") { query("status").textContent = messages[state.status] || "Genome unavailable."; return; }
   const detail = state.detail;
-  renderGenomeSource(panel, state, frame);
+  renderGenomeSource(panel, state, frame, prefix);
   if (detail.status !== "ready") {
     query("status").textContent = `Genome unavailable: ${detail.reason.replaceAll("_", " ")}.`;
     return;

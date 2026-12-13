@@ -112,7 +112,7 @@ pub static KNOB_ROLES: &[KnobSpec] = &[
     spec("carcass_distribution_radius", ScientificTransition),
     spec("carcass_energy_share_rate", ScientificTransition),
     spec("carcass_health_reward", ScientificTransition),
-    spec("carcass_indicator_scale", ScientificTransition),
+    spec("carcass_indicator_scale", Presentation),
     spec("carcass_maturity_age", ScientificTransition),
     spec("carcass_neighbor_exponent", ScientificTransition),
     spec("carcass_reproduction_reward", ScientificTransition),

@@ -333,3 +333,100 @@ fn test_negative_invalid_range_refuses_render_and_leaves_zero_partial_files() {
     assert!(!bad_wav.exists(), "no partial WAV file must remain");
     assert!(!bad_csv.exists(), "no partial CSV file must remain");
 }
+
+#[test]
+fn scoped_cli_uses_selected_run_island_and_preserves_evidence()
+-> Result<(), Box<dyn std::error::Error>> {
+    use scriptbots_runtime::RunId;
+    use scriptbots_storage::RunManifestRecord;
+
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("scoped.sqlite");
+    let db_name = db.to_str().expect("UTF-8 test database");
+    let chosen = RunId::new(0xA011);
+    let foreign = RunId::new(0xA012);
+    let mut manifest = RunManifestRecord::unattributed(chosen);
+    manifest.root_seed = 712;
+    manifest.normalized_config_json = r#"{"simulation":{"target_ticks_per_second":30}}"#.to_owned();
+    Storage::create_new_file_for_run(db_name, manifest)?.close()?;
+    Storage::append_run(db_name, RunManifestRecord::unattributed(foreign))?.close()?;
+    let conn = Connection::open(db_name)?;
+    for (run, island, population) in [(chosen, 0_i64, 0_i64), (chosen, 7, 20), (foreign, 7, 0)] {
+        conn.execute_with_params(
+            "INSERT INTO tick_summaries (run_id,tick,epoch,closed,agent_count,births,deaths,total_energy,average_energy,average_health,island_id)
+             VALUES (?1, 1, 0, 1, ?2, 0, 0, 0.0, 0.0, 0.0, ?3)",
+            &[run.to_string().as_str().into(), population.into(), island.into()],
+        )?;
+    }
+    conn.execute_with_params(
+        "INSERT INTO events (run_id,tick,kind,count,island_id) VALUES (?1,1,'spike_hits',3,7)",
+        &[chosen.to_string().as_str().into()],
+    )?;
+    conn.close()?;
+
+    let wav = dir.path().join("render.wav");
+    let csv = dir.path().join("render.csv");
+    let render = |run: Option<RunId>,
+                  island: Option<u32>,
+                  output: &std::path::Path,
+                  stats: &std::path::Path| {
+        let mut command = app_binary();
+        command
+            .arg("render-audio")
+            .arg("--run")
+            .arg(&db)
+            .args(["--from", "1", "--to", "2"]);
+        if let Some(run) = run {
+            command.arg("--run-id").arg(run.to_string());
+        }
+        if let Some(island) = island {
+            command.arg("--island-id").arg(island.to_string());
+        }
+        command
+            .arg("--out")
+            .arg(output)
+            .arg("--stats")
+            .arg(stats)
+            .output()
+    };
+    assert!(!render(None, Some(7), &wav, &csv)?.status.success());
+    assert!(!render(Some(chosen), None, &wav, &csv)?.status.success());
+    assert!(!render(Some(chosen), Some(99), &wav, &csv)?.status.success());
+    assert!(!wav.exists() && !csv.exists());
+
+    let audible = render(Some(chosen), Some(7), &wav, &csv)?;
+    assert!(
+        audible.status.success(),
+        "{}",
+        String::from_utf8_lossy(&audible.stderr)
+    );
+    let pcm = read_canonical_wav(&wav)?;
+    assert_eq!(pcm.samples.len(), 1600);
+    assert!(pcm.samples.iter().any(|sample| *sample != 0.0));
+    let original = fs::read(&wav)?;
+    for output in [
+        &wav,
+        &db,
+        &db.with_extension("manifest.json"),
+        &dir.path().join("scoped.sqlite-wal"),
+    ] {
+        assert!(
+            !render(Some(chosen), Some(7), &wav, output)?
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(&wav)?, original);
+    }
+    assert!(render(Some(chosen), Some(0), &wav, &csv)?.status.success());
+    assert!(
+        read_canonical_wav(&wav)?
+            .samples
+            .iter()
+            .all(|sample| *sample == 0.0)
+    );
+    assert!(render(Some(foreign), Some(7), &wav, &csv)?.status.success());
+    let foreign_pcm = read_canonical_wav(&wav)?;
+    assert_eq!(foreign_pcm.samples.len(), 800);
+    assert!(foreign_pcm.samples.iter().all(|sample| *sample == 0.0));
+    Ok(())
+}

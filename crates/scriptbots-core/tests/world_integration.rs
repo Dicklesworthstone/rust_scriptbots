@@ -653,7 +653,7 @@ fn movement_noise_for_model(model: LocomotionModel, seed: u64) -> (f32, f32) {
         .expect("emitter is finite");
     bind_zero_brain(&mut world, &[observer]);
     let kind = match model {
-        LocomotionModel::Legacy => "test.oracle.model-sound.legacy",
+        LocomotionModel::Legacy | LocomotionModel::Solid => "test.oracle.model-sound.legacy",
         LocomotionModel::Differential => "test.oracle.model-sound.differential",
     };
     bind_fixed_outputs_brain(&mut world, emitter, kind, wheel_outputs(0.4, 0.4));
@@ -720,7 +720,7 @@ fn combat_damage_for_model(model: LocomotionModel, seed: u64) -> (f32, f32) {
     attacker_outputs[OutputChannel::SpikeTarget.index()] = 1.0;
     attacker_outputs[OutputChannel::Boost.index()] = 1.0;
     let kind = match model {
-        LocomotionModel::Legacy => "test.oracle.model-combat.legacy",
+        LocomotionModel::Legacy | LocomotionModel::Solid => "test.oracle.model-combat.legacy",
         LocomotionModel::Differential => "test.oracle.model-combat.differential",
     };
     bind_fixed_outputs_brain(&mut world, attacker, kind, attacker_outputs);

@@ -474,7 +474,9 @@ impl WorldState {
             .runtime
             .validate_at("migration.arrival.agent.runtime")?;
 
-        Ok(position)
+        let placed =
+            self.position_for_arrival(candidate.position, "migration.arrival.agent.position")?;
+        Ok([placed.x, placed.y])
     }
 }
 

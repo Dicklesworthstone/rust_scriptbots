@@ -11,6 +11,8 @@
 mod launch;
 
 pub use launch::LaunchInfo;
+#[cfg(all(target_arch = "wasm32", feature = "wasm-threads"))]
+pub use wasm_bindgen_rayon::init_thread_pool;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -37,10 +39,14 @@ use scriptbots_core::gallery::{
 };
 use scriptbots_core::permalink::{BuildMatch, Permalink, config_digest_with_diff};
 use scriptbots_core::rng_domains::RngDomain;
+use scriptbots_core::visual::{
+    AgentVisualInput, CreatureSenses, DAYLIGHT_NIGHT_FLOOR, WorldVisualEvent, agent_visual_params,
+    daylight_factor, senior_appearance,
+};
 use scriptbots_core::{
     AgentData, AgentId, BrainBinding, BrainRunner, DynamicWorldSnapshot as SimulationSnapshot,
-    Generation, INPUT_SIZE, OUTPUT_SIZE, Position, ScriptBotsConfig, SmallRngStream, Velocity,
-    WorldState, to_canonical_value,
+    Generation, INPUT_SIZE, NUM_EYES, OUTPUT_SIZE, Position, ScriptBotsConfig, SmallRngStream,
+    Velocity, WorldState, to_canonical_value,
 };
 #[cfg(test)]
 use scriptbots_core::{
@@ -52,6 +58,9 @@ use serde::{Deserialize, Serialize};
 use serde_wasm_bindgen::{from_value, to_value};
 use wasm_bindgen::prelude::*;
 
+use scriptbots_runtime::portable_replay::{
+    CheckpointDescriptor, MAX_EVENT_REVIEW_TICKS, PortableReplay, PortableReplayError,
+};
 use scriptbots_runtime::remote::{
     BrowserInterventionHistory, BrowserInterventionReceipt, BrowserInterventionRequest,
     RemoteEnvironmentCache, RemoteEnvironmentCell, RemoteEnvironmentSnapshot, RemoteEventPage,
@@ -64,8 +73,8 @@ use scriptbots_runtime::remote_subscription::{
 };
 use scriptbots_runtime::{
     ApplicationState, CommandStatus, DriveReceipt, HostCommand, HostCore, HostCoreOptions,
-    HostSessionId, LocalHostPort, ManualHostDriver, ManualInstant, NullFrontend, PlaybackSnapshot,
-    RenderSnapshot,
+    HostDriveInterest, HostFault, HostHealth, HostLifecycle, HostSessionId, LocalHostPort,
+    ManualHostDriver, ManualInstant, NullFrontend, PlaybackSnapshot, RenderSnapshot,
 };
 
 /// Browser files obey the canonical paired-owner codec's byte bound.
@@ -74,6 +83,14 @@ pub const MAX_BROWSER_CHECKPOINT_BYTES: usize =
 
 /// Scientific interchange uses the core codec's independent byte bound.
 pub const MAX_BROWSER_WORLD_CHECKPOINT_BYTES: usize = scriptbots_core::MAX_WORLD_CHECKPOINT_BYTES;
+
+/// Native replay packages share the canonical bounded transport with offline browser review.
+pub const MAX_BROWSER_PORTABLE_REPLAY_BYTES: usize =
+    scriptbots_runtime::portable_replay::MAX_PORTABLE_REPLAY_BYTES;
+
+// Snapshot ticks remain Numbers in the existing drawing protocol. Source/session identities
+// and interval endpoints are decimal strings, but a drawn tick must also fit that protocol.
+const MAX_EXACT_BROWSER_TICK: u64 = (1_u64 << f64::MANTISSA_DIGITS) - 1;
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
@@ -133,6 +150,194 @@ pub struct SimHandle {
     inner: Rc<RefCell<Simulation>>,
 }
 
+/// An immutable native recording, reconstructed independently of every live browser owner.
+///
+/// Import and seeking are synchronous bounded scientific jobs. Browser clients run them in
+/// a dedicated worker and cancel by terminating that worker, never by touching a live owner.
+#[wasm_bindgen]
+pub struct PortableReplayHandle {
+    replay: PortableReplay,
+}
+
+struct BrowserPortableReplayCut {
+    publication: Arc<RenderSnapshot>,
+    environment: Arc<RemoteEnvironmentSnapshot>,
+    world_digest: Option<String>,
+    world_digest_status: PortableReplayTargetDigestStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PortableReplayTargetDigestStatus {
+    Computed,
+    PendingInputs,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserPortableReplayMetadata<'a> {
+    source_session_id: String,
+    checkpoint: &'a CheckpointDescriptor,
+    captured_through_tick: String,
+    captured_current_digest: &'a str,
+    max_verification_ticks: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserPortableReplayReview<'a> {
+    schema: &'static str,
+    source_session_id: String,
+    checkpoint: &'a CheckpointDescriptor,
+    verified_through_tick: String,
+    captured_current_digest: &'a str,
+    max_verification_ticks: String,
+    target_tick: String,
+    world_digest: &'a Option<String>,
+    world_digest_status: PortableReplayTargetDigestStatus,
+    frame: BrowserFrame<'a>,
+}
+
+impl PortableReplayHandle {
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= MAX_BROWSER_PORTABLE_REPLAY_BYTES,
+            "portable replay must contain 1..={MAX_BROWSER_PORTABLE_REPLAY_BYTES} bytes"
+        );
+        let replay = PortableReplay::decode(bytes).context("invalid native replay package")?;
+        ensure!(
+            replay.metadata().tick <= MAX_EXACT_BROWSER_TICK,
+            "the saved tick exceeds the browser's exact snapshot range"
+        );
+        // Reject unsupported registries/configurations before a browser worker starts science.
+        // Import validates the recording; only a successful seek claims endpoint verification.
+        Simulation::checkpoint_registry(replay.checkpoint())?;
+        Ok(Self { replay })
+    }
+
+    fn source_metadata(&self) -> BrowserPortableReplayMetadata<'_> {
+        BrowserPortableReplayMetadata {
+            source_session_id: self.replay.source_session_id().get().to_string(),
+            checkpoint: self.replay.metadata(),
+            captured_through_tick: self.replay.endpoint().tick.0.to_string(),
+            captured_current_digest: &self.replay.endpoint().overall,
+            max_verification_ticks: MAX_EVENT_REVIEW_TICKS.to_string(),
+        }
+    }
+
+    fn seek_cut(&self, target_tick: &str) -> Result<BrowserPortableReplayCut> {
+        if target_tick.is_empty() {
+            return Self::reconstruct(&self.replay, self.replay.metadata().tick);
+        }
+        ensure!(
+            target_tick.len() <= 20,
+            "target tick must be a canonical decimal u64"
+        );
+        let tick = target_tick
+            .parse::<u64>()
+            .context("target tick must be a canonical decimal u64")?;
+        ensure!(
+            tick.to_string() == target_tick,
+            "target tick must be a canonical decimal u64"
+        );
+        ensure!(
+            tick <= MAX_EXACT_BROWSER_TICK,
+            "target tick exceeds the browser's exact snapshot range"
+        );
+        Self::reconstruct(&self.replay, tick)
+    }
+
+    fn reconstruct(replay: &PortableReplay, tick: u64) -> Result<BrowserPortableReplayCut> {
+        let world = replay.seek_with_policy(
+            tick,
+            |checkpoint| {
+                Simulation::checkpoint_registry(checkpoint)
+                    .map(|(registry, _)| registry)
+                    .map_err(|error| PortableReplayError::BadRequest(error.to_string()))
+            },
+            |config, population| {
+                launch::validate_config(config, population).map_err(PortableReplayError::BadRequest)
+            },
+        )?;
+        let (world_digest, world_digest_status) = match world.world_digest_v1() {
+            Ok(digest) => (
+                Some(digest.overall),
+                PortableReplayTargetDigestStatus::Computed,
+            ),
+            // Exact historical targets can contain admitted ecological inputs that take
+            // effect on the next tick. Preserve them instead of inventing a settled digest.
+            Err(scriptbots_core::CharacterizationError::NonQuiescent {
+                pending_deaths: 0,
+                pending_spawns: 0,
+                simulation_commands,
+            }) if simulation_commands > 0 => (None, PortableReplayTargetDigestStatus::PendingInputs),
+            Err(error) => return Err(error.into()),
+        };
+        let core = HostCore::new(
+            replay.source_session_id(),
+            world,
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                capture_agent_visuals: true,
+                ..Default::default()
+            },
+        )
+        .context("could not project the reconstructed native cut")?;
+        // This is a new, read-only presentation. Never drive it, retain its port, or make
+        // its projection revisions usable as command authority for the recorded owner.
+        let publication = core.latest_snapshot();
+        let environment = RemoteEnvironmentCache::default().snapshot(&publication)?;
+        Ok(BrowserPortableReplayCut {
+            publication,
+            environment,
+            world_digest,
+            world_digest_status,
+        })
+    }
+
+    fn review<'a>(&'a self, cut: &'a BrowserPortableReplayCut) -> BrowserPortableReplayReview<'a> {
+        let mut frame = BrowserFrame::new(&cut.publication);
+        frame.environment = Some(BrowserEnvironment::from(cut.environment.as_ref()));
+        BrowserPortableReplayReview {
+            schema: "scriptbots.portable-replay-review.v1",
+            source_session_id: self.replay.source_session_id().get().to_string(),
+            checkpoint: self.replay.metadata(),
+            verified_through_tick: self.replay.endpoint().tick.0.to_string(),
+            captured_current_digest: &self.replay.endpoint().overall,
+            max_verification_ticks: MAX_EVENT_REVIEW_TICKS.to_string(),
+            target_tick: cut.publication.world.tick.to_string(),
+            world_digest: &cut.world_digest,
+            world_digest_status: cut.world_digest_status,
+            frame,
+        }
+    }
+}
+
+#[wasm_bindgen]
+impl PortableReplayHandle {
+    /// Read checksum-validated source metadata without claiming scientific verification.
+    #[wasm_bindgen(js_name = metadata)]
+    pub fn metadata_js(&self) -> Result<JsValue, JsValue> {
+        self.source_metadata()
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_error)
+    }
+
+    /// Reconstruct one exact historical tick without changing any live simulation.
+    /// The empty string selects the saved cut; other targets must be canonical decimal u64s.
+    /// The complete captured endpoint is checked before any frame, including that cut, returns.
+    #[wasm_bindgen(js_name = seek)]
+    pub fn seek_js(&self, target_tick: &str) -> Result<JsValue, JsValue> {
+        let cut = self.seek_cut(target_tick).map_err(js_error)?;
+        self.review(&cut)
+            .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+            .map_err(js_error)
+    }
+}
+
 struct Simulation {
     core: HostCore,
     controls: NullFrontend<LocalHostPort>,
@@ -141,6 +346,17 @@ struct Simulation {
     environment_cache: RemoteEnvironmentCache,
     environment_js: Option<(Arc<RemoteEnvironmentSnapshot>, JsValue)>,
 }
+
+#[derive(Debug)]
+struct BrowserHostFailure(scriptbots_runtime::HostFault);
+
+impl std::fmt::Display for BrowserHostFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "browser owner faulted: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for BrowserHostFailure {}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -228,9 +444,156 @@ struct BrowserFrame<'a> {
     schema: &'static str,
     identity: BrowserFrameIdentity,
     playback: BrowserRemotePlayback,
+    pause_rules: &'a scriptbots_core::ControlSettings,
+    auto_pause_reason: Option<String>,
     #[serde(serialize_with = "serialize_browser_snapshot")]
     snapshot: &'a SimulationSnapshot,
+    body_radius: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spike_tip_limits: Option<Vec<Option<f32>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    creature_cues: Option<BrowserCreatureCues>,
     environment: Option<BrowserEnvironment<'a>>,
+}
+
+#[derive(Serialize)]
+struct BrowserCreatureCues {
+    signals: CreatureBytes,
+    paint: CreatureBytes,
+    daylight: f32,
+    ambient: f32,
+    events: Vec<BrowserCreatureCue>,
+}
+
+// Eye densities, scent, beard progress, eye bearings as turns, then hearing.
+// The browser receives a packed byte row rather than per-creature objects.
+const CREATURE_SIGNAL_BYTES: usize = 2 * NUM_EYES + 3;
+struct CreatureBytes(Vec<u8>);
+
+impl Serialize for CreatureBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+#[derive(Serialize)]
+struct BrowserCreatureCue {
+    kind: &'static str,
+    tick: String,
+    ordinal: u32,
+    uid: String,
+    position: [f32; 2],
+    direction: [f32; 2],
+    amount: f32,
+}
+
+impl BrowserCreatureCues {
+    fn capture(core: &HostCore, publication: &RenderSnapshot) -> Option<Self> {
+        let history = core.creature_cues()?;
+        let world = core.world();
+        if world.tick().0 != publication.world.tick || world.scientific_fault().is_some() {
+            return None;
+        }
+        let agents = &publication.world.agents;
+        if world.agents().len() != agents.len() {
+            return None;
+        }
+        let mut signals = Vec::with_capacity(agents.len().saturating_mul(CREATURE_SIGNAL_BYTES));
+        let mut paint = Vec::with_capacity(agents.len().saturating_mul(6));
+        let config = &publication.config;
+        for (handle, agent) in world.agents().iter_handles().zip(agents) {
+            if world.agent_uid(handle) != Some(agent.uid) {
+                return None;
+            }
+            let runtime = world.agent_runtime(handle);
+            let senses = runtime.map_or_else(CreatureSenses::default, |runtime| {
+                CreatureSenses::capture(&runtime.sensors)
+            });
+            signals.extend(senses.eye_density.map(creature_signal_byte));
+            signals.push(creature_signal_byte(senses.smell));
+            signals.push(creature_signal_byte(senior_appearance(
+                agent.age,
+                &publication.config,
+            )));
+            signals.extend(runtime.map_or([0; NUM_EYES], |row| {
+                row.eye_direction.map(|bearing| {
+                    let turns = bearing / std::f32::consts::TAU;
+                    creature_signal_byte(turns - turns.floor())
+                })
+            }));
+            signals.push(creature_signal_byte(senses.hearing));
+            // The same diet, age and health mapping used by the desktop.
+            // Only transfer the two colors this renderer consumes.
+            let appearance = agent_visual_params(&AgentVisualInput {
+                genome_color: agent.color,
+                health: agent.health,
+                age_ticks: u64::from(agent.age),
+                reference_age_ticks: u64::from(config.aging_health_decay_start.max(1)),
+                herbivore_tendency: agent.herbivore_tendency,
+                ..Default::default()
+            });
+            paint.extend(appearance.body_color.map(creature_signal_byte));
+            paint.extend(appearance.stripe_color.map(creature_signal_byte));
+        }
+        let render = &config.render;
+        let daylight = if render.day_night_active() {
+            let (period, start) = render.resolved_day_night();
+            ((daylight_factor(publication.world.tick, period, start) - DAYLIGHT_NIGHT_FLOOR)
+                / (1.0 - DAYLIGHT_NIGHT_FLOOR))
+                .clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let night_ambient = render
+            .day_night
+            .as_ref()
+            .and_then(|settings| settings.night_ambient)
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.55)
+            .clamp(0.0, 1.0);
+        let events = history
+            .filter(|event| event.tick.0 <= publication.world.tick)
+            .filter_map(|event| {
+                let (kind, uid, amount) = match event.event {
+                    WorldVisualEvent::CombatHit { damage } => ("hit", event.target, damage),
+                    WorldVisualEvent::Death {
+                        cause:
+                            scriptbots_core::DeathCause::CombatCarnivore
+                            | scriptbots_core::DeathCause::CombatHerbivore,
+                    } => ("kill", event.source, 1.0),
+                    WorldVisualEvent::CarcassFeed { amount } => ("carcass", event.source, amount),
+                    WorldVisualEvent::Eat { amount } => ("graze", event.source, amount),
+                    _ => return None,
+                };
+                (amount.is_finite() && amount > 0.0).then_some(())?;
+                Some(BrowserCreatureCue {
+                    kind,
+                    tick: event.tick.0.to_string(),
+                    ordinal: event.ordinal,
+                    uid: uid?.to_string(),
+                    position: [event.position.x, event.position.y],
+                    direction: event.direction,
+                    amount,
+                })
+            })
+            .collect();
+        Some(Self {
+            signals: CreatureBytes(signals),
+            paint: CreatureBytes(paint),
+            daylight,
+            ambient: (1.0 - night_ambient).mul_add(daylight, night_ambient),
+            events,
+        })
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "bounded display-only quantization to an unsigned byte"
+)]
+fn creature_signal_byte(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 /// Browser views retain exact creature/brain identities without changing the core codecs.
@@ -325,6 +688,89 @@ struct BrowserFrameIdentity {
     tick: String,
 }
 
+/// Read-only owner state is separate from paint and from command application receipts.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserOwnerStatus<'a> {
+    schema: &'static str,
+    identity: BrowserFrameIdentity,
+    paused: bool,
+    pause_rules: &'a scriptbots_core::ControlSettings,
+    auto_pause_reason: Option<String>,
+    lifecycle: HostLifecycle,
+    drive_interest: HostDriveInterest,
+    health: &'static str,
+    blocker: Option<String>,
+    fault: Option<BrowserOwnerFault<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum BrowserOwnerFault<'a> {
+    Scientific {
+        tick: String,
+        code: &'a str,
+        message: &'a str,
+    },
+    Journal {
+        session_id: String,
+        batch_sequence: String,
+        code: &'a str,
+        message: &'a str,
+    },
+    Protocol {
+        code: &'a str,
+        message: &'a str,
+    },
+}
+
+impl<'a> BrowserOwnerStatus<'a> {
+    fn new(
+        publication: &'a RenderSnapshot,
+        drive_interest: HostDriveInterest,
+        auto_pause_reason: Option<String>,
+    ) -> Self {
+        let health = match &publication.health {
+            HostHealth::Healthy => "healthy",
+            HostHealth::Blocked(_) => "blocked",
+            HostHealth::Faulted(_) => "faulted",
+        };
+        let fault = publication.health.fault().map(|fault| match fault {
+            HostFault::Scientific {
+                tick,
+                code,
+                message,
+            } => BrowserOwnerFault::Scientific {
+                tick: tick.0.to_string(),
+                code,
+                message,
+            },
+            HostFault::Journal { batch_id, failure } => BrowserOwnerFault::Journal {
+                session_id: batch_id.session_id().get().to_string(),
+                batch_sequence: batch_id.sequence().to_string(),
+                code: &failure.code,
+                message: &failure.message,
+            },
+            HostFault::Protocol { code, message } => BrowserOwnerFault::Protocol { code, message },
+        });
+        Self {
+            schema: "scriptbots.browser-owner-status.v1",
+            identity: RemoteFrameIdentity::from(publication).into(),
+            lifecycle: publication.lifecycle,
+            paused: publication.playback.paused,
+            pause_rules: &publication.config.control,
+            auto_pause_reason,
+            drive_interest,
+            health,
+            blocker: publication
+                .health
+                .blocker()
+                .map(|blocker| format!("{blocker:?}")),
+            fault,
+        }
+    }
+}
+
 impl<'a> BrowserFrame<'a> {
     fn new(publication: &'a RenderSnapshot) -> Self {
         Self {
@@ -334,7 +780,20 @@ impl<'a> BrowserFrame<'a> {
                 paused: publication.playback.paused,
                 speed_multiplier: publication.playback.speed_multiplier,
             },
+            pause_rules: &publication.config.control,
+            auto_pause_reason: None,
             snapshot: &publication.world,
+            body_radius: publication.config.bot_radius.max(1.0),
+            spike_tip_limits: scriptbots_core::solid_spike_tip_limits(
+                &publication.config,
+                publication.world.agents.iter().map(|agent| {
+                    (
+                        scriptbots_core::Position::new(agent.position[0], agent.position[1]),
+                        agent.spike_length,
+                    )
+                }),
+            ),
+            creature_cues: None,
             environment: None,
         }
     }
@@ -823,15 +1282,13 @@ impl Simulation {
             None,
             ManualInstant::from_nanos(0),
         )?;
-        // Every browser continuation gets a new command namespace. Starting the
-        // old namespace at sequence one would replay an old Step or collide.
-        let namespace = core
-            .latest_snapshot()
-            .last_applied_command
-            .map_or(1, |id| {
-                u64::try_from(id.get() >> u64::BITS).expect("upper half fits u64")
-            })
-            .checked_add(1)
+        // Retained rejected and archived commands still own their identities,
+        // even when the last applied command came from another client or the
+        // host's reserved lifecycle namespace. The complete volatile owner has
+        // no additional durable command history outside this captured authority.
+        let namespace = checkpoint
+            .host_checkpoint()
+            .available_client_namespace()
             .context("browser checkpoint command namespace is exhausted")?;
         let controls = NullFrontend::new(core.local_port(), namespace);
         Ok(Self {
@@ -1030,8 +1487,13 @@ impl Simulation {
     fn tick(&mut self, steps: u32) -> Result<SimulationSnapshot> {
         let resume = !self.core.latest_snapshot().playback.paused;
         for step_index in 0..steps {
+            self.require_healthy_owner()?;
             let before = self.core.world_tick();
-            self.apply_command(HostCommand::Step).with_context(|| {
+            let applied = self.apply_command(HostCommand::Step);
+            // A completed tick may carry a scientific fault even though its Step
+            // receipt is Applied. Preserve that exact outcome before any later
+            // step or Resume can replace it with a secondary command refusal.
+            self.require_healthy_owner().and(applied).with_context(|| {
                 format!(
                     "HostCore failed during WASM step {} of {steps}",
                     step_index + 1
@@ -1050,31 +1512,75 @@ impl Simulation {
         Ok(self.core.latest_snapshot().world.clone())
     }
 
+    fn require_healthy_owner(&self) -> Result<()> {
+        if let Some(fault) = self.core.health().fault() {
+            return Err(BrowserHostFailure(fault.clone()).into());
+        }
+        Ok(())
+    }
+
     fn snapshot(&self) -> SimulationSnapshot {
         self.core.latest_snapshot().world.clone()
     }
 
     fn drive(&mut self, elapsed_ms: f64) -> Result<DriveReceipt> {
-        let duration = std::time::Duration::try_from_secs_f64(elapsed_ms / 1000.0)
-            .context("browser elapsed milliseconds must be finite and nonnegative")?;
-        let now_nanos = u64::try_from(duration.as_nanos())
-            .context("browser elapsed milliseconds exceed the host clock range")?;
-        let max_safe_nanos = (1_u64 << f64::MANTISSA_DIGITS) - 1;
-        ensure!(
-            now_nanos <= max_safe_nanos,
-            "browser elapsed time exceeds JavaScript's exact nanosecond range ({max_safe_nanos}ns)"
-        );
-        ensure!(
-            now_nanos >= self.now_nanos,
-            "browser elapsed time moved backwards: {now_nanos}ns before {}ns",
-            self.now_nanos
-        );
-        // The host may complete work before returning a fault. Keep its observed
-        // monotonic boundary even on failure; never retry against an older clock.
-        self.now_nanos = now_nanos;
-        self.core
-            .drive(ManualInstant::from_nanos(now_nanos))
-            .context("HostCore failed at the browser time boundary")
+        self.drive_with_automatic_step_limit(elapsed_ms, self.core.max_automatic_steps_per_drive())
+    }
+
+    fn drive_with_automatic_step_limit(
+        &mut self,
+        elapsed_ms: f64,
+        step_limit: usize,
+    ) -> Result<DriveReceipt> {
+        let retry_retained = self.core.journal_full_retry_needed();
+        if self.core.health().fault().is_some() {
+            if self.core.drive_interest() != HostDriveInterest::Draining {
+                // A terminal retry must preserve the first diagnosis and clock, even
+                // if its caller supplies a later or otherwise invalid timestamp.
+                self.require_healthy_owner()?;
+            }
+        } else {
+            let duration = std::time::Duration::try_from_secs_f64(elapsed_ms / 1000.0)
+                .context("browser elapsed milliseconds must be finite and nonnegative")?;
+            let now_nanos = u64::try_from(duration.as_nanos())
+                .context("browser elapsed milliseconds exceed the host clock range")?;
+            let max_safe_nanos = (1_u64 << f64::MANTISSA_DIGITS) - 1;
+            ensure!(
+                now_nanos <= max_safe_nanos,
+                "browser elapsed time exceeds JavaScript's exact nanosecond range ({max_safe_nanos}ns)"
+            );
+            ensure!(
+                now_nanos >= self.now_nanos,
+                "browser elapsed time moved backwards: {now_nanos}ns before {}ns",
+                self.now_nanos
+            );
+            // Keep the observed monotonic boundary even if this drive completes a
+            // faulting tick. Later fault maintenance reuses it without accruing time.
+            self.now_nanos = now_nanos;
+        }
+        let receipt = self
+            .core
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(self.now_nanos), step_limit)
+            .context("HostCore failed at the browser time boundary")?;
+        // Polling above releases the live-memory journal's outstanding capacity.
+        // A restored owner may have a smaller archive than one catch-up batch.
+        // Reoffer its exact retained allocation once, never Closed or failed work.
+        if retry_retained && self.core.journal_full_retry_needed() {
+            self.core
+                .retry_retained_journal()
+                .context("browser journal could not retry its retained allocation")?;
+        }
+        if self.core.drive_interest() != HostDriveInterest::Draining {
+            self.require_healthy_owner()?;
+        }
+        Ok(receipt)
+    }
+
+    fn set_pause_rules(&mut self, rules: scriptbots_core::ControlSettings) -> Result<()> {
+        let mut config = self.core.world().config().clone();
+        config.control = rules;
+        self.apply_command(HostCommand::UpdateConfig(Box::new(config)))?;
+        Ok(())
     }
 
     fn set_speed(&mut self, multiplier: f32) -> Result<CommandStatus> {
@@ -1140,10 +1646,12 @@ impl Simulation {
             .context("browser control revision is exhausted")?;
         let admitted = self
             .controls
-            .submit(command, None)
+            .submit(command, Some(before))
             .context("browser host command was not admitted")?;
+        // A command boundary can clear journal backpressure at this timestamp.
+        // Keep any resulting automatic catch-up out of the command turn.
         self.core
-            .drive(ManualInstant::from_nanos(self.now_nanos))
+            .drive_with_automatic_step_limit(ManualInstant::from_nanos(self.now_nanos), 0)
             .context("HostCore failed while applying the browser host command")?;
         let status = self
             .controls
@@ -1180,6 +1688,8 @@ struct InitOptions {
     default_brain: Option<BrainPreset>,
     #[serde(default)]
     mixed_brains: bool,
+    /// Opt in to the supplied scenario's scheduled population replenishment.
+    preserve_population_config: bool,
 }
 
 impl Default for InitOptions {
@@ -1194,6 +1704,7 @@ impl Default for InitOptions {
             seed_strategy: None,
             default_brain: None,
             mixed_brains: false,
+            preserve_population_config: false,
         }
     }
 }
@@ -1207,15 +1718,17 @@ impl InitOptions {
         if let Some(height) = self.world_height {
             config.world_height = height;
         }
-        config.population_minimum = 0;
-        config.population_spawn_interval = 0;
+        if !self.preserve_population_config {
+            config.population_minimum = 0;
+            config.population_spawn_interval = 0;
+        }
 
         // Omitting both choices starts an evolvable, checkpointable world.
         // Explicit legacy `wander` and unbound `none` strategies retain their
         // existing meaning for callers and the named native/WASM parity cases.
-        let default_brain = self
-            .default_brain
-            .or((!self.mixed_brains && self.seed_strategy.is_none()).then_some(BrainPreset::Mlp));
+        let default_brain = self.default_brain.or_else(|| {
+            (!self.mixed_brains && self.seed_strategy.is_none()).then_some(BrainPreset::Mlp)
+        });
 
         let mut spec = SimSpec::new(
             config,
@@ -1226,12 +1739,25 @@ impl InitOptions {
             default_brain,
         );
         spec.mixed_brains = self.mixed_brains;
+        spec.preserve_population_config = self.preserve_population_config;
         spec
     }
 }
 
 #[wasm_bindgen]
 impl SimHandle {
+    /// Read the core scientific digest without driving or flushing the owner.
+    #[wasm_bindgen(js_name = scientificDigest)]
+    pub fn scientific_digest_js(&self) -> Result<JsValue, JsValue> {
+        let digest = self
+            .inner
+            .borrow()
+            .core
+            .scientific_digest_v1()
+            .map_err(js_error)?;
+        to_value(&digest).map_err(js_error)
+    }
+
     /// Export a canonical scientific cut for native checkpoint tools.
     ///
     /// This excludes the owner session, commands, history, schedule and journal.
@@ -1320,6 +1846,84 @@ impl SimHandle {
         to_value(&receipt).map_err(js_error)
     }
 
+    /// Drive the same monotonic clock with a per-call automatic step limit.
+    /// The receipt reports discarded wall-clock opportunities. A zero limit
+    /// allows a control to observe elapsed time without advancing automatic science.
+    #[wasm_bindgen(js_name = driveBounded)]
+    pub fn drive_bounded_js(&self, elapsed_ms: f64, step_limit: usize) -> Result<JsValue, JsValue> {
+        let receipt = self
+            .inner
+            .borrow_mut()
+            .drive_with_automatic_step_limit(elapsed_ms, step_limit)
+            .map_err(js_error)?;
+        to_value(&receipt).map_err(js_error)
+    }
+
+    /// Nominal elapsed milliseconds per automatic step at normal playback speed.
+    #[must_use]
+    #[wasm_bindgen(js_name = automaticTickPeriodMs)]
+    pub fn automatic_tick_period_ms_js(&self) -> f64 {
+        std::time::Duration::from_nanos(self.inner.borrow().core.tick_period_nanos()).as_secs_f64()
+            * 1_000.0
+    }
+
+    /// Configured ceiling for automatic catch-up at one drive boundary.
+    #[must_use]
+    #[wasm_bindgen(js_name = maxAutomaticStepsPerDrive)]
+    pub fn max_automatic_steps_per_drive_js(&self) -> usize {
+        self.inner.borrow().core.max_automatic_steps_per_drive()
+    }
+
+    /// Read canonical owner health and lifecycle without driving time or polling receipts.
+    /// Fault ticks, journal identities and publication revisions remain exact decimal strings.
+    #[wasm_bindgen(js_name = ownerStatus)]
+    pub fn owner_status_js(&self) -> Result<JsValue, JsValue> {
+        let simulation = self.inner.borrow();
+        let publication = simulation.core.latest_snapshot();
+        BrowserOwnerStatus::new(
+            &publication,
+            simulation.core.drive_interest(),
+            simulation.core.auto_pause_reason(),
+        )
+        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(js_error)
+    }
+
+    /// Replace the live owner's three automatic pause settings at its current boundary.
+    /// All three fields are required; null explicitly disables an age/population rule.
+    #[wasm_bindgen(js_name = setPauseRules)]
+    pub fn set_pause_rules_js(&self, rules: JsValue) -> Result<(), JsValue> {
+        const FIELDS: [&str; 3] = [
+            "auto_pause_on_spike_hit",
+            "auto_pause_age_above",
+            "auto_pause_population_below",
+        ];
+        let keys = js_sys::Reflect::own_keys(&rules)?;
+        if usize::try_from(keys.length()).map_err(js_error)? != FIELDS.len()
+            || keys.iter().any(|key| {
+                !key.as_string()
+                    .is_some_and(|name| FIELDS.contains(&name.as_str()))
+            })
+        {
+            return Err(js_error(
+                "pause rules require exactly the three control fields",
+            ));
+        }
+        // JS undefined must not silently disable a previously enabled rule.
+        for field in FIELDS {
+            if js_sys::Reflect::get(&rules, &JsValue::from_str(field))?.is_undefined() {
+                return Err(js_error(format!(
+                    "pause rule {field} requires an explicit value or null"
+                )));
+            }
+        }
+        let rules = from_value(rules).map_err(js_error)?;
+        self.inner
+            .borrow_mut()
+            .set_pause_rules(rules)
+            .map_err(js_error)
+    }
+
     /// Atomically apply speed and pause state through the canonical host command.
     /// The returned status preserves separate application and journal outcomes.
     #[wasm_bindgen(js_name = setSpeed)]
@@ -1391,6 +1995,15 @@ impl SimHandle {
         encode_snapshot(&snapshot, simulation.spec.snapshot_format)
     }
 
+    /// Retain transient creature effects while a browser field is attached.
+    #[wasm_bindgen(js_name = setCreatureCuesEnabled)]
+    pub fn set_creature_cues_enabled_js(&self, enabled: bool) {
+        self.inner
+            .borrow_mut()
+            .core
+            .set_creature_cues_enabled(enabled);
+    }
+
     /// Read one immutable host publication as a JSON frame with exact identities.
     /// This does not advance science and is independent of the snapshot codec option.
     #[wasm_bindgen(js_name = frame)]
@@ -1419,9 +2032,72 @@ impl SimHandle {
             simulation.environment_js = Some((environment, value.clone()));
             value
         };
-        let frame = to_value(&BrowserFrame::new(&publication)).map_err(js_error)?;
+        let mut frame = BrowserFrame::new(&publication);
+        frame.auto_pause_reason = simulation.core.auto_pause_reason();
+        frame.creature_cues = BrowserCreatureCues::capture(&simulation.core, &publication);
+        let frame = to_value(&frame).map_err(js_error)?;
         js_sys::Reflect::set(&frame, &JsValue::from_str("environment"), &environment_js)?;
         Ok(frame)
+    }
+
+    /// Read the same live publication without projecting or refreshing environment cells.
+    /// A client that already has its terrain can use this for each animation update.
+    #[wasm_bindgen(js_name = canvasFrame)]
+    pub fn canvas_frame_js(&self) -> Result<JsValue, JsValue> {
+        let simulation = self.inner.borrow();
+        let publication = simulation.core.latest_snapshot();
+        let mut frame = BrowserFrame::new(&publication);
+        frame.auto_pause_reason = simulation.core.auto_pause_reason();
+        frame.creature_cues = BrowserCreatureCues::capture(&simulation.core, &publication);
+        to_value(&frame).map_err(js_error)
+    }
+
+    /// Identify the unedited terrain behind a compatible desktop mesh.
+    #[wasm_bindgen(js_name = terrainSceneKey)]
+    #[must_use]
+    pub fn terrain_scene_key(&self) -> Option<String> {
+        let publication = self.inner.borrow().core.latest_snapshot();
+        if publication.layers.hydrology.is_some() {
+            return None;
+        }
+        let tiles = &publication.layers.terrain;
+        let config = &publication.config;
+        Some(scriptbots_core::visual::terrain_scene_key(
+            publication.visual_seed,
+            [config.world_width, config.world_height],
+            [tiles.width, tiles.height, tiles.cell_size],
+            tiles.tiles.iter().map(|tile| {
+                (
+                    tile.kind,
+                    [
+                        tile.elevation,
+                        tile.moisture,
+                        tile.accent,
+                        tile.fertility_bias,
+                        tile.temperature_bias,
+                    ],
+                )
+            }),
+        ))
+    }
+
+    /// Read the same bounded census and completed-tick analysis as the native Observatory.
+    /// The browser worker requests this independently of presentation frames.
+    #[wasm_bindgen(js_name = observatory)]
+    pub fn observatory_js(&self, window: u32) -> Result<JsValue, JsValue> {
+        let simulation = self.inner.borrow();
+        let publication = simulation.core.latest_snapshot();
+        let events = simulation.core.event_hub();
+        scriptbots_runtime::observatory::Observatory::read_with_events(
+            &publication,
+            window as usize,
+            &events,
+        )
+        .serialize(
+            &serde_wasm_bindgen::Serializer::json_compatible()
+                .serialize_large_number_types_as_bigints(true),
+        )
+        .map_err(js_error)
     }
 
     /// Inspect one stable creature UID without advancing science or changing selection state.
@@ -1505,17 +2181,13 @@ impl SimHandle {
                 });
                 spec.seed_strategy = SeedStrategy::None;
             }
-            "mixed" => {
+            "mixed" | "none" => {
                 spec.default_brain = None;
                 spec.seed_strategy = SeedStrategy::None;
             }
             "wander" => {
                 spec.default_brain = None;
                 spec.seed_strategy = SeedStrategy::Wander;
-            }
-            "none" => {
-                spec.default_brain = None;
-                spec.seed_strategy = SeedStrategy::None;
             }
             other => return Err(js_error(format!("unknown brain preset: {other}"))),
         }
@@ -1857,6 +2529,26 @@ pub fn world_checkpoint_byte_limit() -> usize {
     MAX_BROWSER_WORLD_CHECKPOINT_BYTES
 }
 
+/// Maximum portable native recording size, for checking a file before reading its bytes.
+#[must_use]
+#[wasm_bindgen]
+#[expect(
+    clippy::missing_const_for_fn,
+    reason = "wasm_bindgen rejects const exports; the bound itself is a canonical constant"
+)]
+pub fn portable_replay_byte_limit() -> usize {
+    MAX_BROWSER_PORTABLE_REPLAY_BYTES
+}
+
+/// Decode a bounded native replay package without replacing or driving any live owner.
+/// Scientific verification occurs on [`PortableReplayHandle::seek_js`], including when
+/// requesting the saved cut. Run import and seek in a disposable worker for cancellation.
+#[wasm_bindgen]
+pub fn import_portable_replay(bytes: &[u8]) -> Result<PortableReplayHandle, JsValue> {
+    ensure_panic_hook_installed();
+    PortableReplayHandle::from_bytes(bytes).map_err(js_error)
+}
+
 /// Import a native scientific checkpoint as a separate, paused browser owner.
 ///
 /// This is distinct from [`restore_checkpoint`]: the previous owner identity,
@@ -1891,6 +2583,15 @@ pub fn default_init_options() -> Result<JsValue, JsValue> {
         ..InitOptions::default()
     })
     .map_err(js_error)
+}
+
+/// Encode the complete default scientific configuration as a plain JavaScript object.
+/// A frontend can layer named scenario values onto it before calling `init_sim`.
+#[wasm_bindgen]
+pub fn default_config() -> Result<JsValue, JsValue> {
+    ScriptBotsConfig::default()
+        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(js_error)
 }
 
 /// Decode a postcard world snapshot and expose its JavaScript representation.
@@ -2366,10 +3067,14 @@ const fn clamp01(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     #[cfg(any(not(target_arch = "wasm32"), feature = "native-parity-fixture"))]
     use scriptbots_core::DYNAMIC_WORLD_SNAPSHOT_SCHEMA;
     use scriptbots_core::permalink::BuildLink;
     use scriptbots_core::{BirthOrigin, ScriptBotsConfig};
+    use scriptbots_runtime::portable_replay::{
+        PortableReplayPackage, ReplayScientificInput, compute_sha256,
+    };
     use std::sync::{Arc, Mutex};
     use wasm_bindgen_test::*;
 
@@ -2392,6 +3097,436 @@ mod tests {
             brain,
         ))
         .unwrap()
+    }
+
+    struct BrowserReplayFixture {
+        owner: Simulation,
+        package: PortableReplayPackage,
+        snapshots: BTreeMap<u64, serde_json::Value>,
+        digests: BTreeMap<u64, String>,
+    }
+
+    fn native_replay_owner(world: WorldState, spec: SimSpec) -> Simulation {
+        let mut core = HostCore::new(
+            HostSessionId::new(u64::MAX - 17),
+            world,
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                capture_agent_visuals: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        core.drive(ManualInstant::from_nanos(0)).unwrap();
+        let controls = NullFrontend::new(core.local_port(), 1);
+        Simulation {
+            core,
+            controls,
+            spec,
+            now_nanos: 0,
+            environment_cache: RemoteEnvironmentCache::default(),
+            environment_js: None,
+        }
+    }
+
+    fn native_replay_package(
+        owner: &Simulation,
+        saved: &scriptbots_runtime::HostCheckpointV1,
+    ) -> PortableReplayPackage {
+        let bytes = saved.encode().unwrap();
+        let source = saved.world_checkpoint();
+        let endpoint = owner.core.scientific_digest_cut().unwrap();
+        let audit = owner.core.world().config_audit();
+        let config_count =
+            usize::try_from(endpoint.config_revision.get() - saved.config_revision().get())
+                .unwrap();
+        PortableReplayPackage {
+            source_session_id: saved.session_id(),
+            checkpoint: CheckpointDescriptor {
+                checkpoint_id: format!(
+                    "ckpt-00000000000000000000000000000000-t{}",
+                    saved.tick().0
+                ),
+                tick: saved.tick().0,
+                agent_count: source.agent_count(),
+                world_digest_v1: source.source_digest().overall.clone(),
+                byte_size: u64::try_from(bytes.len()).unwrap(),
+                checksum_blake3: blake3::hash(&bytes).to_hex().to_string(),
+                checksum_sha256: compute_sha256(&bytes),
+                schema: scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA.to_owned(),
+                created_at_utc: "2026-12-10T12:00:00Z".to_owned(),
+                description: Some("Native owner with recorded configuration and ecology".to_owned()),
+            },
+            checkpoint_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            source_scientific_revision: saved.scientific_revision(),
+            source_config_revision: saved.config_revision(),
+            source_persistence_interval: saved.config().persistence_interval,
+            endpoint: endpoint.digest,
+            endpoint_scientific_revision: endpoint.scientific_revision,
+            endpoint_config_revision: endpoint.config_revision,
+            config_audit: audit[audit.len() - config_count..].to_vec(),
+            scientific_commands: endpoint
+                .scientific_commands
+                .iter()
+                .filter(|entry| entry.boundary().revisions.scientific > saved.scientific_revision())
+                .map(ReplayScientificInput::from)
+                .collect(),
+        }
+    }
+
+    fn record_replay_cut(fixture: &mut BrowserReplayFixture) {
+        let publication = fixture.owner.core.latest_snapshot();
+        fixture.snapshots.insert(
+            publication.world.tick,
+            serde_json::to_value(BrowserFrame::new(&publication)).unwrap()["snapshot"].clone(),
+        );
+        match fixture.owner.core.scientific_digest_v1() {
+            Ok(digest) => {
+                fixture.digests.insert(publication.world.tick, digest.overall);
+            }
+            Err(scriptbots_core::CharacterizationError::NonQuiescent {
+                pending_deaths: 0,
+                pending_spawns: 0,
+                simulation_commands,
+            }) if simulation_commands > 0 => {}
+            Err(error) => panic!("fixture has no reviewable scientific cut: {error}"),
+        }
+    }
+
+    fn browser_replay_fixture(brain: Option<BrainPreset>) -> BrowserReplayFixture {
+        let spec = checkpoint_world(brain, SeedStrategy::None).spec;
+        let mut world = WorldState::new(spec.config()).unwrap();
+        seed_agents(&mut world, 3, SeedStrategy::None, brain, &mut None).unwrap();
+        let mut owner = native_replay_owner(world, spec);
+        owner.tick(2).unwrap();
+        owner.checkpoint().unwrap();
+        let saved = owner.core.capture_host_checkpoint_v1().unwrap();
+        let mut fixture = BrowserReplayFixture {
+            package: native_replay_package(&owner, &saved),
+            owner,
+            snapshots: BTreeMap::new(),
+            digests: BTreeMap::new(),
+        };
+        record_replay_cut(&mut fixture);
+
+        // This edit arrives after the saved cut at the same tick. Seeking the
+        // source must preserve that original cut, while later ticks include it.
+        let mut config = fixture.owner.core.world().config().clone();
+        config.food_growth_rate = 0.075;
+        fixture
+            .owner
+            .apply_command(HostCommand::UpdateConfig(Box::new(config)))
+            .unwrap();
+        fixture.owner.tick(1).unwrap();
+        record_replay_cut(&mut fixture);
+        fixture.owner.tick(1).unwrap();
+
+        let request = web_intervention_request(&fixture.owner);
+        fixture.owner.intervene(&request).unwrap();
+        let mut second = web_intervention_request(&fixture.owner);
+        second.request_id = "portable-replay-bloom".to_owned();
+        second.intervention = scriptbots_core::Intervention::Bloom {
+            region: scriptbots_core::Region::All,
+            amount: 0.1,
+        };
+        fixture.owner.intervene(&second).unwrap();
+        assert!(matches!(
+            fixture.owner.core.scientific_digest_v1(),
+            Err(scriptbots_core::CharacterizationError::NonQuiescent {
+                pending_deaths: 0,
+                pending_spawns: 0,
+                simulation_commands: 2,
+            })
+        ));
+        record_replay_cut(&mut fixture);
+        for _ in 0..2 {
+            fixture.owner.tick(1).unwrap();
+            record_replay_cut(&mut fixture);
+        }
+        fixture.package = native_replay_package(&fixture.owner, &saved);
+        assert_eq!(fixture.package.config_audit.len(), 1);
+        assert_eq!(fixture.package.scientific_commands.len(), 2);
+        fixture
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn portable_native_replay_seeks_real_inputs_and_preserves_live_owner() {
+        for brain in [
+            None,
+            Some(BrainPreset::Mlp),
+            Some(BrainPreset::Dwraon),
+            Some(BrainPreset::Assembly),
+        ] {
+            let mut fixture = browser_replay_fixture(brain);
+            let bytes = fixture.package.encode().unwrap();
+            let live_checkpoint = fixture.owner.checkpoint().unwrap();
+            let live_clock = fixture.owner.now_nanos;
+            let replay = PortableReplayHandle::from_bytes(&bytes).unwrap();
+            let metadata = serde_json::to_value(replay.source_metadata()).unwrap();
+            let session = (u64::MAX - 17).to_string();
+            assert_eq!(metadata["sourceSessionId"], session);
+            assert_eq!(metadata["checkpoint"]["tick"], 2);
+            assert_eq!(metadata["capturedThroughTick"], "6");
+            assert!(metadata.get("verifiedThroughTick").is_none());
+
+            for target in ["6", "3", "4", "", "5", "2"] {
+                let tick = if target.is_empty() {
+                    2
+                } else {
+                    target.parse().unwrap()
+                };
+                let cut = replay.seek_cut(target).unwrap();
+                let review = serde_json::to_value(replay.review(&cut)).unwrap();
+                assert_eq!(review["schema"], "scriptbots.portable-replay-review.v1");
+                assert_eq!(review["sourceSessionId"], session);
+                assert_eq!(review["frame"]["identity"]["sessionId"], session);
+                assert_eq!(review["targetTick"], tick.to_string());
+                assert_eq!(review["verifiedThroughTick"], "6");
+                assert_eq!(
+                    review["capturedCurrentDigest"],
+                    fixture.package.endpoint.overall
+                );
+                assert_eq!(review["frame"]["snapshot"], fixture.snapshots[&tick]);
+                assert_eq!(review["frame"]["playback"]["paused"], true);
+                assert_eq!(
+                    review["frame"]["environment"]["cells"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    16
+                );
+                assert!(cut.publication.last_applied_command.is_none());
+                if tick == 4 {
+                    assert!(review["worldDigest"].is_null());
+                    assert_eq!(review["worldDigestStatus"], "pending_inputs");
+                } else {
+                    assert_eq!(review["worldDigest"], fixture.digests[&tick]);
+                    assert_eq!(review["worldDigestStatus"], "computed");
+                }
+            }
+            assert_eq!(fixture.owner.now_nanos, live_clock);
+            assert_eq!(fixture.owner.checkpoint().unwrap(), live_checkpoint);
+            assert_eq!(
+                fixture.owner.core.scientific_digest_v1().unwrap(),
+                fixture.package.endpoint
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn portable_native_replay_refuses_missing_reordered_and_false_endpoint_evidence() {
+        let mut fixture = browser_replay_fixture(Some(BrainPreset::Mlp));
+        let live_checkpoint = fixture.owner.checkpoint().unwrap();
+        let first = fixture.package.scientific_commands.remove(0);
+        assert!(PortableReplayHandle::from_bytes(&fixture.package.encode().unwrap()).is_err());
+        fixture.package.scientific_commands.insert(0, first);
+        fixture.package.scientific_commands.swap(0, 1);
+        assert!(PortableReplayHandle::from_bytes(&fixture.package.encode().unwrap()).is_err());
+        fixture.package.scientific_commands.swap(0, 1);
+        let edit = fixture.package.config_audit.remove(0);
+        assert!(PortableReplayHandle::from_bytes(&fixture.package.encode().unwrap()).is_err());
+        fixture.package.config_audit.push(edit);
+
+        // Recompute the transport checksum around a false endpoint. Import may
+        // describe that claim, but even the original source cut must not return.
+        assert_ne!(fixture.package.endpoint.overall, "0000000000000000");
+        fixture.package.endpoint.overall = "0000000000000000".to_owned();
+        let replay = PortableReplayHandle::from_bytes(&fixture.package.encode().unwrap()).unwrap();
+        assert_eq!(replay.source_metadata().captured_through_tick, "6");
+        for target in ["", "2", "3", "4", "6"] {
+            let error = replay.seek_cut(target).err().unwrap();
+            assert!(format!("{error:#}").contains("captured current scientific digest"));
+        }
+        assert_eq!(fixture.owner.checkpoint().unwrap(), live_checkpoint);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn portable_native_replay_rejects_invalid_targets_and_corrupt_files() {
+        let mut fixture = browser_replay_fixture(None);
+        let bytes = fixture.package.encode().unwrap();
+        let replay = PortableReplayHandle::from_bytes(&bytes).unwrap();
+        let live_checkpoint = fixture.owner.checkpoint().unwrap();
+        for target in [
+            "0",
+            "1",
+            "7",
+            "01",
+            "+3",
+            " 3",
+            "3 ",
+            "3.0",
+            "3e0",
+            "-1",
+            "18446744073709551616",
+        ] {
+            assert!(replay.seek_cut(target).is_err(), "{target}");
+        }
+        let error = replay.seek_cut("9007199254740992").err().unwrap();
+        assert!(error.to_string().contains("browser's exact snapshot range"));
+        assert!(replay.seek_cut("").is_ok());
+        assert!(PortableReplayHandle::from_bytes(&[]).is_err());
+        assert!(PortableReplayHandle::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let mut corrupt = bytes.clone();
+        let middle = corrupt.len() / 2;
+        corrupt[middle] ^= 1;
+        assert!(PortableReplayHandle::from_bytes(&corrupt).is_err());
+        let error =
+            PortableReplayHandle::from_bytes(&vec![0; MAX_BROWSER_PORTABLE_REPLAY_BYTES + 1])
+                .err()
+                .unwrap();
+        assert!(error.to_string().contains("bytes"));
+        assert_eq!(fixture.owner.checkpoint().unwrap(), live_checkpoint);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn portable_native_replay_enforces_browser_registry_and_future_config_limits() {
+        let spec = checkpoint_world(None, SeedStrategy::None).spec;
+        let mut world = WorldState::new(spec.config()).unwrap();
+        world
+            .brain_registry_mut()
+            .unwrap()
+            .register_family(
+                "not-compiled-for-browser",
+                Box::new(DwraonFamilyAdapter::default()),
+            )
+            .unwrap();
+        let owner = native_replay_owner(world, spec);
+        let saved = owner.core.capture_host_checkpoint_v1().unwrap();
+        let package = native_replay_package(&owner, &saved);
+        let error = PortableReplayHandle::from_bytes(&package.encode().unwrap())
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("brain registry unavailable"));
+
+        let spec = checkpoint_world(None, SeedStrategy::None).spec;
+        let world = WorldState::new(spec.config()).unwrap();
+        let mut owner = native_replay_owner(world, spec);
+        let saved = owner.core.capture_host_checkpoint_v1().unwrap();
+        let mut config = owner.core.world().config().clone();
+        config.population_spawn_count = u32::from(u16::MAX);
+        owner
+            .apply_command(HostCommand::UpdateConfig(Box::new(config)))
+            .unwrap();
+        let package = native_replay_package(&owner, &saved);
+        let live_digest = owner.core.scientific_digest_v1().unwrap();
+        // Native policy permits this bounded count; the browser's tighter policy
+        // must inspect the future edit even when returning the saved source cut.
+        let bytes = package.encode().unwrap();
+        PortableReplay::decode(&bytes)
+            .unwrap()
+            .seek(0, |checkpoint| {
+                Simulation::checkpoint_registry(checkpoint)
+                    .map(|(registry, _)| registry)
+                    .map_err(|error| PortableReplayError::BadRequest(error.to_string()))
+            })
+            .unwrap();
+        let replay = PortableReplayHandle::from_bytes(&bytes).unwrap();
+        assert!(replay.seek_cut("").is_err());
+        assert_eq!(owner.core.scientific_digest_v1().unwrap(), live_digest);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    fn portable_native_replay_js_api_preserves_exact_strings_and_pending_inputs() {
+        let fixture = browser_replay_fixture(Some(BrainPreset::Dwraon));
+        let replay = import_portable_replay(&fixture.package.encode().unwrap()).unwrap();
+        let metadata: serde_json::Value = from_value(replay.metadata_js().unwrap()).unwrap();
+        assert_eq!(metadata["sourceSessionId"], (u64::MAX - 17).to_string());
+        assert_eq!(metadata["capturedThroughTick"], "6");
+        assert!(metadata.get("verifiedThroughTick").is_none());
+        let review: serde_json::Value = from_value(replay.seek_js("4").unwrap()).unwrap();
+        assert_eq!(review["sourceSessionId"], metadata["sourceSessionId"]);
+        assert_eq!(review["targetTick"], "4");
+        assert_eq!(review["verifiedThroughTick"], "6");
+        assert!(review["worldDigest"].is_null());
+        assert_eq!(review["worldDigestStatus"], "pending_inputs");
+        assert_eq!(review["frame"]["snapshot"], fixture.snapshots[&4]);
+        assert!(replay.seek_js("4.0").is_err());
+    }
+
+    /// A native build must evolve this world's whole science digest bit for bit as the browser does
+    /// (bd-wasm-dwraon-mutation-zfki, bd-hbf6). By tick 200 this mixed-brain world holds 685
+    /// creatures after 230 MLP, 212 DWRAON and 204 Assembly births, so hundreds of mutated genomes,
+    /// trait mutations and birth placements pass through the portable `libm` math. The expected
+    /// lanes were recorded in Node from this crate's own `wasm32-unknown-unknown` package
+    /// (`wasm-pack build --target web`), built from the same options JSON the browser's `init_sim`
+    /// receives; one `tick(200)`, 200 single ticks and 200 ticks with a snapshot read after each all
+    /// gave them. A deliberate science change moves them: record new values from the wasm32 build,
+    /// never from a native run, or this test stops checking anything.
+    ///
+    /// Every lane and the overall digest are compared. Creature 406's spike length is where the
+    /// signed-zero `max` tie showed (bd-hbf6): before the portable `max`/`min`, it was -0 in the
+    /// browser and +0 on Apple Silicon from tick 175.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn mixed_brain_births_match_the_browser_build_bit_for_bit() {
+        let mut config = serde_json::to_value(ScriptBotsConfig::default()).unwrap();
+        for (key, value) in [
+            ("world_width", serde_json::json!(1000)),
+            ("world_height", serde_json::json!(1000)),
+            ("food_cell_size", serde_json::json!(50)),
+            ("persistence_interval", serde_json::json!(0)),
+            ("reproduction_cooldown", serde_json::json!(20)),
+            ("reproduction_attempt_chance", serde_json::json!(0.5)),
+            ("temperature_gradient_exponent", serde_json::json!(1.5)),
+            ("locomotion_model", serde_json::json!("solid")),
+        ] {
+            config[key] = value;
+        }
+        let options: InitOptions = serde_json::from_value(serde_json::json!({
+            "seed": 7,
+            "population": 48,
+            "config": config,
+            "mixed_brains": true,
+            "preserve_population_config": true,
+        }))
+        .unwrap();
+        let mut simulation = Simulation::new(options.into_spec()).unwrap();
+        // Tick zero first: a match here means both targets built the same world, so a later
+        // mismatch is divergence while it runs rather than a different configuration or founders.
+        let founded = simulation.core.scientific_digest_v1().unwrap();
+        assert_eq!(
+            founded.overall, "887cefaf9118bebe",
+            "this build founded a different world than the browser build; lanes: {founded:#?}"
+        );
+        simulation.tick(200).unwrap();
+        let digest = simulation.core.scientific_digest_v1().unwrap();
+        assert_eq!(digest.tick.0, 200);
+        let lanes = [
+            ("overall", digest.overall.as_str(), "7019dd04e81f4d5d"),
+            ("agents", digest.agents.as_str(), "1b44e2bfb3733c12"),
+            ("brains", digest.brains.as_str(), "56ec39402dfd716f"),
+            ("food", digest.food.as_str(), "8e0b9238eabc00d2"),
+            ("terrain", digest.terrain.as_str(), "1697953e73ab089b"),
+            ("rng", digest.rng.overall.as_str(), "2f47ca73b5083457"),
+            ("counters", digest.counters.as_str(), "c4774950472c0da3"),
+            (
+                "brain_registry",
+                digest.brain_registry.as_str(),
+                "7d3bb0c7b33e0864",
+            ),
+            ("config", digest.config.as_str(), "f3ed6d477123cd1a"),
+            ("effects", digest.effects.as_str(), "9c1f7094202ae5c9"),
+            (
+                "derived_transition",
+                digest.derived_transition.as_str(),
+                "a63d800f019c4151",
+            ),
+            ("origins", digest.origins.as_str(), "233af83e1f16c8da"),
+        ];
+        for (lane, native, browser) in lanes {
+            assert_eq!(
+                native, browser,
+                "the {lane} lane differs from the browser build's; lanes: {digest:#?}"
+            );
+        }
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
@@ -2637,10 +3772,8 @@ mod tests {
             .into_iter()
             .map(|preset| checkpoint_world(Some(preset), SeedStrategy::None))
             .collect();
-        sources.extend([
-            checkpoint_world(None, SeedStrategy::None),
-            mixed_checkpoint_world(&BrainPreset::ALL, 2, false),
-        ]);
+        sources.push(checkpoint_world(None, SeedStrategy::None));
+        sources.push(mixed_checkpoint_world(&BrainPreset::ALL, 2, false));
         for mut original in sources {
             let before = original.core.scientific_digest_v1().unwrap();
             let science = original.world_checkpoint().unwrap();
@@ -2784,7 +3917,7 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn browser_scientific_checkpoint_refuses_omitted_auxiliary_state() {
-        use scriptbots_core::EvolutionSelectionMode;
+        use scriptbots_core::{EvolutionSelectionMode, WorldCheckpointError};
 
         for (selection_mode, communication_scramble, reason) in [
             (EvolutionSelectionMode::Novelty, false, "selection history"),
@@ -2800,12 +3933,27 @@ mod tests {
             spec.base_config.communication_scramble = communication_scramble;
             let mut source = Simulation::new(spec).unwrap();
             let before = source.core.scientific_digest_v1().unwrap();
-            let bytes = source
+            let expected_feature = if communication_scramble {
+                "communication scrambling RNG"
+            } else {
+                "selection history"
+            };
+            assert!(matches!(
+                source.core.world().checkpoint_v1(),
+                Err(WorldCheckpointError::RequiresHostContinuity { feature })
+                    if feature == expected_feature
+            ));
+            let (cut, _) = source
                 .core
-                .capture_checkpoint_v1()
-                .unwrap()
-                .encode()
+                .world()
+                .capture_host_checkpoint_parts_v1()
                 .unwrap();
+            assert!(matches!(
+                cut.validate_standalone_restore(),
+                Err(WorldCheckpointError::RequiresHostContinuity { feature })
+                    if feature == expected_feature
+            ));
+            let bytes = cut.encode().unwrap();
             let error = Simulation::from_world_checkpoint(&bytes).err().unwrap();
             assert!(format!("{error:#}").contains(reason));
             let error = source.world_checkpoint().unwrap_err();
@@ -2822,7 +3970,9 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn browser_scientific_checkpoint_refuses_maps_even_with_a_matching_digest() {
+    fn browser_scientific_checkpoint_refuses_maps_requiring_host_continuity() {
+        use scriptbots_core::WorldCheckpointError;
+
         let spec = checkpoint_world(None, SeedStrategy::None).spec;
         let mut world = WorldState::new(spec.config()).unwrap();
         let width = world.terrain().width();
@@ -2849,14 +3999,31 @@ mod tests {
         .unwrap();
         world.apply_map_artifact(&artifact).unwrap();
         let mut source = owner_for_checkpoint_test(world, spec);
-        let cut = source.core.capture_checkpoint_v1().unwrap();
+        assert!(matches!(
+            source.core.world().checkpoint_v1(),
+            Err(WorldCheckpointError::RequiresHostContinuity {
+                feature: "imported map state"
+            })
+        ));
+        let (cut, _) = source
+            .core
+            .world()
+            .capture_host_checkpoint_parts_v1()
+            .unwrap();
         let bytes = cut.encode().unwrap();
-        let native =
-            WorldState::restore_checkpoint_v1(&cut, scriptbots_core::BrainRegistry::new()).unwrap();
-        assert_eq!(native.world_digest_v1().unwrap(), *cut.source_digest());
-        assert!(native.map_metadata().is_some());
+        assert!(matches!(
+            WorldState::restore_checkpoint_v1(&cut, scriptbots_core::BrainRegistry::new()),
+            Err(WorldCheckpointError::RequiresHostContinuity {
+                feature: "imported map state"
+            })
+        ));
         let error = Simulation::from_world_checkpoint(&bytes).err().unwrap();
-        assert!(format!("{error:#}").contains("imported maps"));
+        assert!(matches!(
+            error.downcast_ref::<WorldCheckpointError>(),
+            Some(WorldCheckpointError::RequiresHostContinuity {
+                feature: "imported map state"
+            })
+        ));
         assert!(
             source
                 .world_checkpoint()
@@ -3104,7 +4271,10 @@ mod tests {
         assert!(!continued.inner.borrow().spec.mixed_brains);
         continued.register_brain_js("mixed").unwrap();
         assert!(continued.inner.borrow().spec.mixed_brains);
-        assert!(continued.inner.borrow().spec.continuation_brains.is_empty());
+        assert_eq!(
+            continued.inner.borrow().spec.continuation_brains,
+            [] as [BrainPreset; 0]
+        );
         assert!(continued.launch_info().shareable);
         continued.inner.borrow_mut().reset(Some(97)).unwrap();
         assert_eq!(continued.launch_info().recipe_version, Some(2));
@@ -3112,7 +4282,10 @@ mod tests {
             continued.register_brain_js("mixed").unwrap();
             continued.register_brain_js(preset).unwrap();
             assert!(!continued.inner.borrow().spec.mixed_brains);
-            assert!(continued.inner.borrow().spec.continuation_brains.is_empty());
+            assert_eq!(
+                continued.inner.borrow().spec.continuation_brains,
+                [] as [BrainPreset; 0]
+            );
             assert_eq!(continued.brain_preset_js(), preset);
             assert_eq!(continued.launch_info().recipe_version, Some(1));
         }
@@ -3349,7 +4522,7 @@ mod tests {
         assert!(handle.launch_info().shareable);
         assert!(handle.permalink_string().is_ok());
         let simulation = handle.inner.borrow();
-        assert!(simulation.spec.continuation_brains.is_empty());
+        assert_eq!(simulation.spec.continuation_brains, [] as [BrainPreset; 0]);
         assert_eq!(simulation.core.world_tick().0, 0);
         assert_eq!(simulation.core.world().agent_count(), 4);
         for id in simulation.core.world().agents().iter_handles() {
@@ -3603,6 +4776,167 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn browser_pause_rules_preserve_a_preceding_queued_configuration() {
+        let mut simulation = checkpoint_world(None, SeedStrategy::None);
+        let mut preceding = simulation.core.world().config().clone();
+        preceding.food_max *= 2.0;
+        preceding.control.auto_pause_age_above = Some(123);
+        let expected_food_max = preceding.food_max;
+        let expected_rules = preceding.control.clone();
+        let queued = simulation
+            .controls
+            .submit(HostCommand::UpdateConfig(Box::new(preceding)), None)
+            .unwrap();
+
+        assert!(
+            simulation
+                .set_pause_rules(scriptbots_core::ControlSettings {
+                    auto_pause_on_spike_hit: true,
+                    auto_pause_age_above: None,
+                    auto_pause_population_below: None,
+                })
+                .is_err()
+        );
+        let status = simulation
+            .controls
+            .command_status(queued.command_id())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(status.application(), ApplicationState::Applied(_)));
+        let publication = simulation.core.latest_snapshot();
+        assert_eq!(publication.world.tick, 0);
+        assert_eq!(
+            publication.config.food_max.to_bits(),
+            expected_food_max.to_bits()
+        );
+        assert_eq!(publication.config.control, expected_rules);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    fn browser_pause_rules_js_rejects_incomplete_or_malformed_replacements() {
+        let mut simulation = checkpoint_world(None, SeedStrategy::None);
+        simulation
+            .set_pause_rules(scriptbots_core::ControlSettings {
+                auto_pause_on_spike_hit: false,
+                auto_pause_age_above: Some(7),
+                auto_pause_population_below: Some(2),
+            })
+            .unwrap();
+        let before = simulation.core.latest_snapshot();
+        let handle = SimHandle {
+            inner: Rc::new(RefCell::new(simulation)),
+        };
+        for json in [
+            r#"{"auto_pause_on_spike_hit":false}"#,
+            r#"{"auto_pause_on_spike_hit":false,"auto_pause_age_above":null}"#,
+            r#"{"auto_pause_on_spike_hit":false,"auto_pause_age_above":null,"auto_pause_population_below":null,"unknown":true}"#,
+            r#"{"auto_pause_on_spike_hit":false,"auto_pause_age_above":-1,"auto_pause_population_below":null}"#,
+            r#"{"auto_pause_on_spike_hit":false,"auto_pause_age_above":1.5,"auto_pause_population_below":null}"#,
+            r#"{"auto_pause_on_spike_hit":false,"auto_pause_age_above":null,"auto_pause_population_below":4294967296}"#,
+            r#"{"auto_pause_on_spike_hit":false,"auto_pause_age_above":null,"auto_pause_population_below":"3"}"#,
+            r#"{"auto_pause_on_spike_hit":"false","auto_pause_age_above":null,"auto_pause_population_below":null}"#,
+        ] {
+            assert!(
+                handle
+                    .set_pause_rules_js(js_sys::JSON::parse(json).unwrap())
+                    .is_err()
+            );
+            let publication = handle.inner.borrow().core.latest_snapshot();
+            assert_eq!(publication.revision, before.revision);
+            assert_eq!(publication.config.control, before.config.control);
+        }
+        let rules = js_sys::JSON::parse(
+            r#"{"auto_pause_on_spike_hit":true,"auto_pause_age_above":7,"auto_pause_population_below":null}"#,
+        )
+        .unwrap();
+        for invalid in [
+            JsValue::UNDEFINED,
+            JsValue::from_f64(f64::NAN),
+            JsValue::from_f64(f64::INFINITY),
+        ] {
+            js_sys::Reflect::set(&rules, &JsValue::from_str("auto_pause_age_above"), &invalid)
+                .unwrap();
+            assert!(handle.set_pause_rules_js(rules.clone()).is_err());
+            let publication = handle.inner.borrow().core.latest_snapshot();
+            assert_eq!(publication.revision, before.revision);
+            assert_eq!(publication.config.control, before.config.control);
+        }
+        js_sys::Reflect::set(
+            &rules,
+            &JsValue::from_str("auto_pause_age_above"),
+            &JsValue::from_f64(f64::from(u32::MAX)),
+        )
+        .unwrap();
+        handle.set_pause_rules_js(rules).unwrap();
+        let publication = handle.inner.borrow().core.latest_snapshot();
+        assert!(publication.config.control.auto_pause_on_spike_hit);
+        assert_eq!(
+            publication.config.control.auto_pause_age_above,
+            Some(u32::MAX)
+        );
+        assert_eq!(publication.config.control.auto_pause_population_below, None);
+        assert_eq!(publication.world.tick, 0);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn browser_auto_pause_stops_catch_up_and_restores_the_observed_rule() {
+        let mut original = checkpoint_world(None, SeedStrategy::None);
+        original
+            .set_pause_rules(scriptbots_core::ControlSettings {
+                auto_pause_on_spike_hit: false,
+                auto_pause_age_above: None,
+                auto_pause_population_below: Some(100),
+            })
+            .unwrap();
+        assert_eq!(original.core.world_tick().0, 0);
+        original.set_speed(32.0).unwrap();
+        assert_eq!(original.drive(1000.0).unwrap().scientific_steps, 1);
+        let count = original.snapshot().agents.len();
+        let reason = format!("Tick 1: population {count} at or below 100");
+        let publication = original.core.latest_snapshot();
+        let status = serde_json::to_value(BrowserOwnerStatus::new(
+            &publication,
+            original.core.drive_interest(),
+            original.core.auto_pause_reason(),
+        ))
+        .unwrap();
+        assert_eq!(status["identity"]["tick"], "1");
+        assert_eq!(status["paused"], true);
+        assert_eq!(status["autoPauseReason"], reason);
+        assert_eq!(status["pauseRules"]["auto_pause_population_below"], 100);
+        assert_eq!(
+            original.core.auto_pause_reason().as_deref(),
+            Some(reason.as_str())
+        );
+        let mut restored = Simulation::from_checkpoint(&original.checkpoint().unwrap()).unwrap();
+        assert_eq!(
+            restored.core.auto_pause_reason().as_deref(),
+            Some(reason.as_str())
+        );
+        // Opening a continuation in the worker requests a paused owner.
+        restored.set_speed(0.0).unwrap();
+        assert_eq!(
+            restored.core.auto_pause_reason().as_deref(),
+            Some(reason.as_str())
+        );
+        restored.drive(1000.0).unwrap();
+        assert_eq!(restored.core.world_tick().0, 1);
+        restored.set_speed(32.0).unwrap();
+        assert!(restored.core.auto_pause_reason().is_none());
+        assert!(restored.drive(2000.0).unwrap().scientific_steps > 1);
+        assert!(!restored.core.latest_snapshot().playback.paused);
+        restored.set_speed(0.0).unwrap();
+        let paused_tick = restored.core.world_tick().0;
+        restored.tick(1).unwrap();
+        assert_eq!(restored.core.world_tick().0, paused_tick + 1);
+        assert!(restored.core.auto_pause_reason().is_none());
+        assert!(restored.core.latest_snapshot().playback.paused);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn browser_checkpoint_continues_exact_science_and_fresh_command_namespaces() {
         for brain in [
             None,
@@ -3667,6 +5001,391 @@ mod tests {
             assert_eq!(restored.snapshot().agents.len(), 3);
             restored.tick(1).unwrap();
         }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn browser_checkpoint_commands_do_not_reuse_other_retained_client_namespaces() {
+        for rejected in [false, true] {
+            let mut original = checkpoint_world(Some(BrainPreset::Mlp), SeedStrategy::None);
+            original.set_speed(0.0).unwrap();
+            let prior_id = scriptbots_runtime::CommandId::from_client_sequence(2, 1);
+            let prior = original
+                .controls
+                .submit_envelope(scriptbots_runtime::CommandEnvelope::new(
+                    prior_id,
+                    if rejected {
+                        HostCommand::SetSpeed(-1.0)
+                    } else {
+                        HostCommand::Step
+                    },
+                ))
+                .unwrap();
+            if rejected {
+                assert!(matches!(prior.application(), ApplicationState::Rejected(_)));
+            }
+            original.core.drive(ManualInstant::from_nanos(0)).unwrap();
+            original.core.drive(ManualInstant::from_nanos(0)).unwrap();
+            let prior = original.controls.command_status(prior_id).unwrap().unwrap();
+            assert_eq!(
+                matches!(prior.application(), ApplicationState::Rejected(_)),
+                rejected
+            );
+            assert_eq!(
+                prior.journal(),
+                &scriptbots_runtime::JournalState::CommittedVolatile
+            );
+
+            // A later command from the original frontend makes last_applied's
+            // namespace smaller than a still-retained command authority.
+            original.set_speed(0.0).unwrap();
+            assert_eq!(
+                original
+                    .core
+                    .latest_snapshot()
+                    .last_applied_command
+                    .unwrap()
+                    .client_namespace(),
+                1
+            );
+            let mut restored =
+                Simulation::from_checkpoint(&original.checkpoint().unwrap()).unwrap();
+            let tick = restored.snapshot().tick;
+            restored.tick(1).unwrap();
+            original.tick(1).unwrap();
+            assert_eq!(restored.snapshot().tick, tick + 1);
+            assert_eq!(
+                restored.core.scientific_digest_v1().unwrap(),
+                original.core.scientific_digest_v1().unwrap()
+            );
+            assert_eq!(
+                restored.controls.command_status(prior_id).unwrap(),
+                Some(prior),
+                "continuation must preserve both applied and rejected prior receipts"
+            );
+            assert_eq!(
+                restored
+                    .core
+                    .latest_snapshot()
+                    .last_applied_command
+                    .unwrap()
+                    .client_namespace(),
+                3
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn browser_checkpoint_can_continue_after_a_host_owned_persistence_flush() {
+        let mut original = checkpoint_world(Some(BrainPreset::Mlp), SeedStrategy::None);
+        original.tick(2).unwrap();
+        original.set_speed(0.0).unwrap();
+        let flush = original.core.request_persistence_flush().unwrap();
+        original.core.drive(ManualInstant::from_nanos(0)).unwrap();
+        original.core.drive(ManualInstant::from_nanos(0)).unwrap();
+        assert_eq!(flush.command_id().client_namespace(), u64::MAX);
+        let applied = original
+            .controls
+            .command_status(flush.command_id())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            applied.application(),
+            ApplicationState::Applied(_)
+        ));
+        assert_eq!(
+            original.core.latest_snapshot().last_applied_command,
+            Some(flush.command_id())
+        );
+        let mut restored = Simulation::from_checkpoint(&original.checkpoint().unwrap()).unwrap();
+        restored.tick(1).unwrap();
+        original.tick(1).unwrap();
+        assert_eq!(restored.snapshot().tick, 3);
+        assert_eq!(
+            restored.core.scientific_digest_v1().unwrap(),
+            original.core.scientific_digest_v1().unwrap()
+        );
+        assert_eq!(
+            restored
+                .controls
+                .command_status(flush.command_id())
+                .unwrap(),
+            Some(applied)
+        );
+        assert_eq!(
+            restored
+                .core
+                .latest_snapshot()
+                .last_applied_command
+                .unwrap()
+                .client_namespace(),
+            2
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn browser_final_completed_scientific_fault_refuses_a_successful_tick_result() {
+        for paused in [false, true] {
+            let mut spec = checkpoint_world(None, SeedStrategy::None).spec;
+            spec.initial_population = 0;
+            spec.preserve_population_config = true;
+            spec.base_config.population_minimum = 0;
+            spec.base_config.population_spawn_interval = 2;
+            spec.base_config.population_spawn_count = 1;
+            spec.base_config.closed = false;
+            let mut world = WorldState::new(spec.config()).unwrap();
+            world
+                .brain_registry_mut()
+                .unwrap()
+                .register("test.browser-final-fault", |_rng| {
+                    Err(scriptbots_core::BrainSpawnError::new(
+                        "test.browser-final-fault",
+                        std::io::Error::other("deliberate final browser tick failure"),
+                    ))
+                });
+            let mut simulation = owner_for_checkpoint_test(world, spec);
+            if paused {
+                simulation.set_speed(0.0).unwrap();
+            }
+
+            let error = simulation
+                .tick(2)
+                .expect_err("an Applied final Step cannot hide a completed scientific fault");
+            let publication = simulation.core.latest_snapshot();
+            let fault = publication.health.fault().unwrap().clone();
+            assert_eq!(publication.world.tick, 2);
+            assert!(publication.playback.paused);
+            assert!(matches!(
+                &fault,
+                scriptbots_runtime::HostFault::Scientific { tick, code, message }
+                    if tick.0 == 2
+                        && code == "brain_spawn"
+                        && message.contains("deliberate final browser tick failure")
+            ));
+            assert_eq!(error.downcast_ref::<BrowserHostFailure>().unwrap().0, fault);
+            let last_applied = publication.last_applied_command.unwrap();
+            let status = simulation
+                .controls
+                .command_status(last_applied)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(status.application(), ApplicationState::Applied(_)));
+
+            // An observed failure is stable on retry. No extra Step or automatic
+            // Resume is submitted, and read-only snapshot access remains possible.
+            let repeated = simulation.tick(1).unwrap_err();
+            assert_eq!(
+                repeated.downcast_ref::<BrowserHostFailure>().unwrap().0,
+                fault
+            );
+            assert_eq!(simulation.snapshot().tick, 2);
+            assert_eq!(
+                simulation.core.latest_snapshot().last_applied_command,
+                Some(last_applied)
+            );
+            assert_eq!(simulation.tick(0).unwrap().tick, 2);
+        }
+
+        // Ordinary paused stepping must continue to produce a successful result.
+        let mut healthy = checkpoint_world(Some(BrainPreset::Mlp), SeedStrategy::None);
+        healthy.set_speed(0.0).unwrap();
+        assert_eq!(healthy.tick(2).unwrap().tick, 2);
+        assert!(healthy.core.health().fault().is_none());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real owner must retain its clock, completed tick, journal evidence, and fault through each lifecycle boundary"
+    )]
+    fn browser_automatic_fault_drains_before_terminal_refusal() {
+        use scriptbots_runtime::{EventCommitment, EventPoll};
+
+        for archive_capacity in [1, 64] {
+            let mut spec = checkpoint_world(None, SeedStrategy::None).spec;
+            spec.initial_population = 1;
+            spec.preserve_population_config = true;
+            spec.base_config.population_minimum = 0;
+            spec.base_config.population_spawn_interval = 2;
+            spec.base_config.population_spawn_count = 1;
+            spec.base_config.closed = false;
+            let mut world = WorldState::new(spec.config()).unwrap();
+            world.try_spawn_agent(AgentData::default()).unwrap();
+            world
+                .brain_registry_mut()
+                .unwrap()
+                .register("test.browser-clock-fault", |_rng| {
+                    Err(scriptbots_core::BrainSpawnError::new(
+                        "test.browser-clock-fault",
+                        std::io::Error::other("deliberate automatic browser tick failure"),
+                    ))
+                });
+            // The actual volatile adapter can retain fewer outstanding batches
+            // than the owner's hot event ring, including after a paired restore.
+            let mut core = HostCore::with_journal(
+                fresh_browser_session().unwrap(),
+                world,
+                HostCoreOptions::default(),
+                Box::new(scriptbots_runtime::VolatileJournal::with_capacity(
+                    archive_capacity,
+                )),
+            )
+            .unwrap();
+            core.drive(ManualInstant::from_nanos(0)).unwrap();
+            let controls = NullFrontend::new(core.local_port(), 1);
+            let mut simulation = Simulation {
+                core,
+                controls,
+                spec,
+                now_nanos: 0,
+                environment_cache: RemoteEnvironmentCache::default(),
+                environment_js: None,
+            };
+            let completed = simulation.drive(100.0).unwrap();
+            assert_eq!(completed.scientific_steps, 2);
+            assert_eq!(simulation.snapshot().tick, 2);
+            let fault = simulation.core.health().fault().unwrap().clone();
+            assert!(matches!(
+                &fault,
+                HostFault::Scientific { tick, code, message }
+                    if tick.0 == 2 && code == "brain_spawn"
+                        && message.contains("deliberate automatic browser tick failure")
+            ));
+            assert_eq!(
+                simulation.core.drive_interest(),
+                HostDriveInterest::Draining
+            );
+            assert_eq!(
+                simulation.core.journal_full_retry_needed(),
+                archive_capacity == 1
+            );
+            let publication = simulation.core.latest_snapshot();
+            let observed = serde_json::to_value(BrowserOwnerStatus::new(
+                &publication,
+                simulation.core.drive_interest(),
+                simulation.core.auto_pause_reason(),
+            ))
+            .unwrap();
+            assert_eq!(observed["health"], "faulted");
+            assert_eq!(observed["driveInterest"], "draining");
+            assert_eq!(observed["fault"]["tick"], "2");
+            let snapshot = serde_json::to_value(simulation.snapshot()).unwrap();
+            let frozen_clock = simulation.now_nanos;
+            let mut drained = false;
+            for elapsed in [200.0, 300.0, 400.0] {
+                match simulation.drive(elapsed) {
+                    Ok(receipt) => {
+                        assert_eq!(receipt.scientific_steps, 0);
+                        assert_eq!(
+                            simulation.core.drive_interest(),
+                            HostDriveInterest::Draining
+                        );
+                    }
+                    Err(error) => {
+                        assert_eq!(error.downcast_ref::<BrowserHostFailure>().unwrap().0, fault);
+                        drained = true;
+                        break;
+                    }
+                }
+                assert_eq!(simulation.now_nanos, frozen_clock);
+            }
+            assert!(
+                drained,
+                "the actual volatile journal must reach its terminal commitment"
+            );
+            assert_eq!(simulation.core.drive_interest(), HostDriveInterest::Faulted);
+            assert_eq!(simulation.now_nanos, frozen_clock);
+            assert!(simulation.core.pending_journal_batch().is_none());
+            let EventPoll::Contiguous(events) = simulation.controls.read_events(8).unwrap() else {
+                panic!("the completed tick evidence remains readable after terminal failure");
+            };
+            assert_eq!(events.events.len(), 2);
+            assert!(
+                events
+                    .events
+                    .iter()
+                    .all(|event| event.commitment == EventCommitment::CommittedVolatile)
+            );
+            assert_eq!(
+                events.events[1].event.boundary.fault().unwrap().code(),
+                "brain_spawn"
+            );
+            let terminal = simulation.core.latest_snapshot();
+            for elapsed in [500.0, f64::NAN, -1.0] {
+                let error = simulation.drive(elapsed).unwrap_err();
+                assert_eq!(error.downcast_ref::<BrowserHostFailure>().unwrap().0, fault);
+                assert_eq!(simulation.now_nanos, frozen_clock);
+                assert_eq!(
+                    simulation.core.latest_snapshot().revision,
+                    terminal.revision
+                );
+            }
+            assert_eq!(
+                serde_json::to_value(simulation.tick(0).unwrap()).unwrap(),
+                snapshot
+            );
+            simulation.reset(Some(17)).unwrap();
+            assert!(simulation.core.health().fault().is_none());
+            assert_eq!(simulation.snapshot().tick, 0);
+            assert_eq!(simulation.drive(20.0).unwrap().scientific_steps, 1);
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn browser_owner_status_is_exact_and_read_only() {
+        let mut simulation = checkpoint_world(Some(BrainPreset::Mlp), SeedStrategy::None);
+        simulation.tick(2).unwrap();
+        simulation.set_speed(0.0).unwrap();
+        let before = simulation.checkpoint().unwrap();
+        let publication = simulation.core.latest_snapshot();
+        let status = serde_json::to_value(BrowserOwnerStatus::new(
+            &publication,
+            simulation.core.drive_interest(),
+            simulation.core.auto_pause_reason(),
+        ))
+        .unwrap();
+        assert_eq!(status["schema"], "scriptbots.browser-owner-status.v1");
+        assert_eq!(
+            status["identity"],
+            serde_json::to_value(BrowserFrame::new(&publication).identity).unwrap()
+        );
+        assert_eq!(status["lifecycle"], "running");
+        assert!(status["fault"].is_null());
+        assert_eq!(simulation.checkpoint().unwrap(), before);
+
+        // A wire fixture tests full-width fault identities; it does not claim
+        // an owner that actually executed this many ticks or journal batches.
+        let mut wide = (*publication).clone();
+        wide.health = HostHealth::Faulted(HostFault::Journal {
+            batch_id: scriptbots_runtime::JournalBatchId::new(
+                HostSessionId::new(u64::MAX),
+                u64::MAX,
+            ),
+            failure: scriptbots_runtime::JournalFailure {
+                code: "journal_test".to_owned(),
+                message: "journal diagnostic".to_owned(),
+            },
+        });
+        let journal =
+            serde_json::to_value(BrowserOwnerStatus::new(&wide, HostDriveInterest::Faulted, None))
+                .unwrap();
+        assert_eq!(journal["fault"]["session_id"], u64::MAX.to_string());
+        assert_eq!(journal["fault"]["batch_sequence"], u64::MAX.to_string());
+        assert_eq!(journal["fault"]["code"], "journal_test");
+        wide.health = HostHealth::Faulted(HostFault::Scientific {
+            tick: scriptbots_core::Tick(u64::MAX),
+            code: "science_test".to_owned(),
+            message: "scientific diagnostic".to_owned(),
+        });
+        let scientific =
+            serde_json::to_value(BrowserOwnerStatus::new(&wide, HostDriveInterest::Faulted, None))
+                .unwrap();
+        assert_eq!(scientific["fault"]["tick"], u64::MAX.to_string());
+        assert_eq!(scientific["fault"]["message"], "scientific diagnostic");
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
@@ -3931,23 +5650,29 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn validate_stats_dom_report(stdout: &str) -> Result<()> {
+    fn single_dom_report(stdout: &str, schema: &str) -> Result<serde_json::Value> {
         let mut reports = stdout
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|value| value["schema"] == "scriptbots.browser-stats-dom.v1");
+            .filter(|value| value["schema"] == schema);
         let report = reports
             .next()
-            .context("browser emitted no stats DOM report")?;
+            .with_context(|| format!("browser emitted no {schema} report"))?;
         ensure!(
             reports.next().is_none(),
-            "browser emitted multiple stats DOM reports"
+            "browser emitted multiple {schema} reports"
         );
         ensure!(report["status"] == "pass", "browser report did not pass");
         ensure!(
             report["cases_failed"].as_u64() == Some(0),
             "browser failed-case count is missing, invalid, or nonzero"
         );
+        Ok(report)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn validate_stats_dom_report(stdout: &str) -> Result<()> {
+        let report = single_dom_report(stdout, "scriptbots.browser-stats-dom.v1")?;
         let required_cases = [
             "camelCasePositive",
             "snakeCaseNegative",
@@ -4159,18 +5884,29 @@ mod tests {
             output.status.code()
         );
 
-        assert!(
-            stdout.contains("\"schema\":\"scriptbots.browser-permalink-fork-dom.v1\""),
-            "DOM test must emit structured scriptbots.browser-permalink-fork-dom.v1 evidence: {stdout}"
+        let report = single_dom_report(&stdout, "scriptbots.browser-permalink-fork-dom.v1")
+            .unwrap_or_else(|error| panic!("invalid permalink DOM report: {error:#}\n{stdout}"));
+        assert_eq!(report["cases_passed"].as_u64(), Some(7));
+        let observations = &report["observations"];
+        assert!(observations["ownerLifecycle"].is_object());
+        assert!(observations["worldNavigation"].is_object());
+        assert_eq!(
+            observations["remoteScientificTransfer"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
         );
-        assert!(
-            stdout.contains("\"status\":\"pass\""),
-            "DOM test must report passing status: {stdout}"
-        );
-        assert!(
-            stdout.contains("\"cases_passed\":4"),
-            "DOM test must pass all 4 cases (mismatch warning, parent-diff, fork, negative poison control): {stdout}"
-        );
+        let replay = &observations["narrativeReplay"];
+        let reviewed = &replay["reviewed"];
+        assert_eq!(replay["live"]["snapshotTick"], "91");
+        assert_eq!(reviewed["sourceSessionId"], "18446744073709551610");
+        assert_eq!(reviewed["sourceSessionId"], replay["live"]["sessionId"]);
+        assert_eq!(reviewed["checkpointId"], "event-source-outside-page");
+        assert_eq!(reviewed["sourceTick"], "70");
+        assert_eq!(reviewed["targetTick"], "80");
+        assert_eq!(reviewed["snapshotTick"], reviewed["targetTick"]);
+        assert_eq!(reviewed["verificationKind"], "captured_interval");
+        assert_eq!(reviewed["verifiedThroughTick"], "91");
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
@@ -4904,6 +6640,46 @@ mod tests {
             .expect("representable late boundary");
         assert_eq!(safe.scientific_steps, max_steps);
         assert!(safe.now.as_nanos() < (1_u64 << f64::MANTISSA_DIGITS));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn browser_bounded_drive_and_pause_preserve_explicit_step_science() {
+        let mut interactive = browser_clock_simulation();
+        let mut legacy = browser_clock_simulation();
+        let bounded = interactive
+            .drive_with_automatic_step_limit(100.0, 1)
+            .expect("bounded late turn");
+        assert_eq!(bounded.scientific_steps, 1);
+        assert!(bounded.automatic_steps_skipped > 0);
+        assert_eq!(legacy.drive(25.0).unwrap().scientific_steps, 1);
+
+        let boundary = interactive
+            .drive_with_automatic_step_limit(140.0, 0)
+            .expect("elapsed time before pause");
+        assert_eq!(boundary.now.as_nanos(), 140_000_000);
+        assert_eq!(boundary.scientific_steps, 0);
+        assert!(boundary.automatic_steps_due > 0);
+        assert_eq!(
+            boundary.automatic_steps_due,
+            boundary.automatic_steps_skipped
+        );
+        assert!(
+            interactive
+                .drive_with_automatic_step_limit(139.0, 1)
+                .is_err()
+        );
+
+        for simulation in [&mut interactive, &mut legacy] {
+            let pause = simulation.set_speed(0.0).expect("canonical pause");
+            assert!(matches!(pause.application(), ApplicationState::Applied(_)));
+            assert_eq!(simulation.snapshot().tick, 1);
+            assert_eq!(simulation.tick(1).expect("explicit step").tick, 2);
+        }
+        assert_eq!(
+            interactive.core.scientific_digest_v1().unwrap(),
+            legacy.core.scientific_digest_v1().unwrap(),
+        );
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
@@ -5830,6 +7606,9 @@ mod tests {
     ///   cargo test -p scriptbots-web --lib \
     ///   tests::native_parity_fixture_generator -- --exact --ignored
     /// ```
+    ///
+    /// Set `SCRIPTBOTS_WEB_PARITY_FIXTURE_OUTPUT` to stage a candidate at a
+    /// new path for comparison before updating the committed fixture.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     #[ignore = "fixture writer; run explicitly with SCRIPTBOTS_WEB_WRITE_PARITY_FIXTURE=1"]
@@ -5852,11 +7631,23 @@ mod tests {
             first, second,
             "fixture generation is not deterministic; refusing to write"
         );
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/native_parity_v2.postcard");
-        std::fs::create_dir_all(path.parent().expect("fixture parent"))
-            .expect("create fixture directory");
-        std::fs::write(&path, &first).expect("write fixture");
+        let path = std::env::var_os("SCRIPTBOTS_WEB_PARITY_FIXTURE_OUTPUT").map_or_else(
+            || {
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/native_parity_v2.postcard");
+                std::fs::create_dir_all(path.parent().expect("fixture parent"))
+                    .expect("create fixture directory");
+                std::fs::write(&path, &first).expect("write fixture");
+                path
+            },
+            |output| {
+                let path = std::path::PathBuf::from(output);
+                let mut file =
+                    std::fs::File::create_new(&path).expect("reserve fresh fixture path");
+                std::io::Write::write_all(&mut file, &first).expect("write staged fixture");
+                path
+            },
+        );
         eprintln!(
             "wrote {} ({} bytes, schema {PARITY_FIXTURE_SCHEMA})",
             path.display(),

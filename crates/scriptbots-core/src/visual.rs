@@ -44,6 +44,32 @@ use crate::{
 /// Renderer-neutral sRGB triplet.
 pub type Srgb = [f32; 3];
 
+/// Identity of the scientific terrain behind a baked presentation mesh.
+///
+/// Hash the authored cells before adding the renderer's relief, so a seed or
+/// dimensions match alone cannot select a stale mesh for an edited world.
+#[must_use]
+pub fn terrain_scene_key(
+    seed: u64,
+    extent: [u32; 2],
+    grid: [u32; 3],
+    tiles: impl IntoIterator<Item = (TerrainKind, [f32; 5])>,
+) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"scriptbots.terrain-scene.v1");
+    hash.update(&seed.to_le_bytes());
+    for dimension in extent.into_iter().chain(grid) {
+        hash.update(&dimension.to_le_bytes());
+    }
+    for (kind, surface) in tiles {
+        hash.update(&(terrain_kind_index(kind) as u64).to_le_bytes());
+        for value in surface {
+            hash.update(&value.to_bits().to_le_bytes());
+        }
+    }
+    hash.finalize().to_hex().to_string()
+}
+
 /// Physical material response shared by every renderer.
 ///
 /// Colors remain bounded sRGB values while `emissive_gain` is an independent
@@ -548,11 +574,23 @@ pub struct CreatureSenses {
     pub eye_density: [f32; NUM_EYES],
     /// Direction-independent neighbor scent signal.
     pub smell: f32,
+    /// Perceived sound at the last completed tick.
+    #[serde(default)]
+    pub hearing: f32,
 }
 
 const SMELL_SENSOR_INDEX: usize = {
     let mut slot = 0;
     while slot < SENSOR_LAYOUT.len() && !matches!(SENSOR_LAYOUT[slot].kind, SensorKind::Smell) {
+        slot += 1;
+    }
+    assert!(slot < SENSOR_LAYOUT.len());
+    SENSOR_LAYOUT[slot].index
+};
+
+const HEARING_SENSOR_INDEX: usize = {
+    let mut slot = 0;
+    while slot < SENSOR_LAYOUT.len() && !matches!(SENSOR_LAYOUT[slot].kind, SensorKind::Hearing) {
         slot += 1;
     }
     assert!(slot < SENSOR_LAYOUT.len());
@@ -573,6 +611,7 @@ impl CreatureSenses {
                 clamp01(sensors[crate::EYE_CHANNEL_INDICES[eye][0]])
             }),
             smell: clamp01(sensors[SMELL_SENSOR_INDEX]),
+            hearing: clamp01(sensors[HEARING_SENSOR_INDEX]),
         }
     }
 }
@@ -3527,9 +3566,14 @@ mod tests {
             sensors[slots[0]] = if eye == 2 { 0.75 } else { 0.0 };
         }
         sensors[SMELL_SENSOR_INDEX] = 0.25;
+        sensors[HEARING_SENSOR_INDEX] = 0.625;
         let senses = CreatureSenses::capture(&sensors);
         assert!(senses.eye_density[2] > 0.7 && senses.eye_density[0] < f32::EPSILON);
         assert!((senses.smell - 0.25).abs() < f32::EPSILON);
+        assert!((senses.hearing - 0.625).abs() < f32::EPSILON);
+        let prior: CreatureSenses =
+            serde_json::from_str(r#"{"eyeDensity":[0.0,0.0,0.75,0.0],"smell":0.25}"#).unwrap();
+        assert!(prior.hearing.abs() < f32::EPSILON);
 
         let config = ScriptBotsConfig {
             aging_health_decay_start: 30,

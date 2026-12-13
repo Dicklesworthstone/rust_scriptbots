@@ -186,18 +186,18 @@ impl MlpBrain {
     }
 
     fn logistic(value: f32) -> f32 {
-        1.0 / (1.0 + (-value).exp())
+        // Keep recurrent activation on the same f32 kernel in native and WASM.
+        1.0 / (1.0 + libm::expf(-value))
     }
 
     fn gaussian(rng: &mut dyn RandomStream) -> f32 {
         // The legacy helper cached a spare Marsaglia-polar deviate in mutable
         // process-global state. Reproducing that would make parallel agent
         // mutation depend on scheduling, so the protocol deliberately uses a
-        // stream-local Box-Muller pair and freezes its continuation in tests.
-        const TWO_PI: f32 = std::f32::consts::TAU;
-        let u1 = (rng.random::<f32>()).clamp(f32::MIN_POSITIVE, 1.0);
-        let u2 = rng.random::<f32>();
-        (-2.0 * u1.ln()).sqrt() * (TWO_PI * u2).cos()
+        // stream-local Box-Muller pair and freezes its continuation in tests. The shared sampler
+        // uses libm so the pair is identical natively and in the browser
+        // (bd-wasm-dwraon-mutation-zfki).
+        scriptbots_core::standard_normal(rng)
     }
 
     // Separate multiply/add rounding is part of the checkpoint continuation contract.

@@ -26,22 +26,35 @@ use reqwest::{Client, StatusCode};
 use scriptbots_app::control::{
     ApiSchemaDto, ArtifactMetadataDto, CheckpointBranchRequest, CheckpointBranchStatusDto,
     CheckpointCreateRequest, CheckpointMetadataDto, ExperimentBatchStatusDto,
-    ExperimentComparisonDto, ExperimentCreateRequest, ExperimentRunArtifactsDto,
-    MAX_ARTIFACT_DOWNLOAD_BYTES, MAX_CHECKPOINT_BRANCH_REQUEST_BYTES,
+    ExperimentComparisonDto, ExperimentComparisonFamilyDto, ExperimentCreateRequest,
+    ExperimentRunArtifactsDto, MAX_ARTIFACT_DOWNLOAD_BYTES, MAX_CHECKPOINT_BRANCH_REQUEST_BYTES,
+    MAX_EXPERIMENT_COMPARISON_CHALLENGERS, MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES,
     MAX_EXPERIMENT_RUN_ARTIFACT_BYTES, MAX_EXPERIMENT_RUN_ARTIFACTS,
     MAX_EXPERIMENT_RUN_ARTIFACTS_RESPONSE_BYTES, MAX_EXPERIMENT_RUN_TOTAL_ARTIFACT_BYTES,
+    MAX_STEP_BATCH, MAX_STEP_BATCH_ID_BYTES, MAX_STEP_BATCH_PAGE_BYTES, MAX_STEP_BATCH_PAGE_SIZE,
     MapApplyAgentPolicy, PaginatedArtifactsResponse, PaginatedCheckpointBranchesResponse,
-    PaginatedCheckpointsResponse, PaginatedExperimentsResponse, compute_blake3, compute_sha256,
+    PaginatedCheckpointsResponse, PaginatedExperimentsResponse, StepBatchDto, StepBatchPhase,
+    compute_blake3, compute_sha256,
 };
 use scriptbots_app::experiment_runner::{EXPERIMENT_ENDPOINT_METRICS, verify_portable_run_bundle};
 use scriptbots_app::{
     CommandStatusDto, ConfigPatchRequest, ConfigSnapshot, HydrologySnapshot, KnobApplyRequest,
     KnobEntry, KnobKind, KnobUpdate, STORAGE_SIDECAR_SUFFIXES, default_control_rest_base_url,
     narrative_search::{
-        NarrativeAroundQuery, NarrativeSearchHitDto, NarrativeSearchQuery,
-        execute_narrative_around, execute_narrative_search, format_hits_table,
+        MAX_NARRATIVE_ISLAND_CATALOG_RESPONSE_BYTES, MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES,
+        MAX_NARRATIVE_POPULATION_RESPONSE_BYTES,
+        NARRATIVE_RUN_CATALOG_SCHEMA, NarrativeIslandCatalogDto, NarrativeIslandCatalogQuery,
+        NarrativeAroundQuery, NarrativeRunCatalogDto, NarrativeRunCatalogQuery,
+        NarrativeSearchHitDto, NarrativeSearchQuery, execute_narrative_around,
+        NarrativePopulationDto, NarrativePopulationQuery, execute_narrative_population,
+        execute_narrative_island_catalog, execute_narrative_run_catalog,
+        execute_narrative_search, format_hits_table, validate_island_catalog_query,
+        validate_island_catalog_response, validate_run_catalog_query,
+        validate_population_query, validate_population_response,
     },
 };
+use scriptbots_core::rng_domains::IslandId;
+use scriptbots_runtime::RunId;
 use scriptbots_storage::{
     DomainEventPayload, RUN_BUNDLE_SCHEMA_VERSION, RunBundleV1, StorageReader,
 };
@@ -67,11 +80,12 @@ struct Cli {
     )]
     base_url: String,
 
-    /// Stable key making a retry of this command safe.
+    /// Retry identity for supported commands while the owner retains it.
     ///
-    /// Sent as the `Idempotency-Key` header. Re-running the same command with
-    /// the same key returns the ORIGINAL receipt and submits nothing, so a
-    /// retry after a timeout cannot double-apply (bd-k7nq).
+    /// Single commands send the `Idempotency-Key` header. For step batches the
+    /// key binds a count only for this control-service lifetime. After reservation,
+    /// resume execution with the printed batch ID; never recreate an unknown
+    /// batch as an execution retry after a service restart.
     #[arg(long, global = true)]
     idempotency_key: Option<String>,
 
@@ -120,6 +134,12 @@ enum Command {
         /// Limit to the most recent N rows (oldest-first in the output). Defaults to 4096.
         #[arg(long, value_name = "ROWS")]
         last: Option<usize>,
+        /// Select one canonical run ID in a database containing multiple runs.
+        #[arg(long)]
+        run_id: Option<RunId>,
+        /// Select one recorded island for metrics or ticks; journal events refuse this flag.
+        #[arg(long)]
+        island_id: Option<u32>,
     },
     /// List available scenario presets.
     Presets,
@@ -146,11 +166,30 @@ enum Command {
     Pause,
     /// Resume the running simulation.
     Resume,
-    /// Advance the simulation by N ticks.
+    /// Request N single steps, retaining a resumable batch when N exceeds one.
     Step {
-        /// Number of ticks to advance (defaults to 1).
-        #[arg(default_value_t = 1)]
-        count: u64,
+        /// Number of steps; defaults to one. Also accepted as --count.
+        #[arg(value_name = "COUNT", conflicts_with = "count_option")]
+        count: Option<u64>,
+        #[arg(long = "count", value_name = "COUNT", conflicts_with = "count")]
+        count_option: Option<u64>,
+        /// Maximum seconds to wait for a multi-step batch; retain its ID on timeout.
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=300))]
+        wait_seconds: u64,
+    },
+    /// Continue an existing step batch by its exact ID; never create a replacement.
+    ResumeStepBatch {
+        id: String,
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=300))]
+        wait_seconds: u64,
+    },
+    /// Read one bounded page of a step batch's retained command receipts.
+    LookupStepBatch {
+        id: String,
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..=16))]
+        limit: u16,
     },
     /// Set target simulation speed multiplier.
     Speed {
@@ -289,6 +328,19 @@ enum ExperimentSubcommand {
         #[arg(long, default_value = "alive_agents", value_parser = clap::builder::PossibleValuesParser::new(EXPERIMENT_ENDPOINT_METRICS))]
         metric: String,
     },
+    /// Compare one complete arm-by-endpoint family with joint statistical correction.
+    CompareFamily {
+        id: String,
+        #[arg(long)]
+        baseline: String,
+        /// One to seven distinct arms; repeat the flag or separate names with commas.
+        #[arg(long = "challenger", required = true, num_args = 1.., value_delimiter = ',')]
+        challengers: Vec<String>,
+        /// Final-state endpoints in report order; repeat or separate with commas.
+        #[arg(long = "metric", default_value = "alive_agents", num_args = 1.., value_delimiter = ',',
+            value_parser = clap::builder::PossibleValuesParser::new(EXPERIMENT_ENDPOINT_METRICS))]
+        metrics: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -330,6 +382,8 @@ enum CheckpointBranchSubcommand {
     Create {
         /// CheckpointBranchRequest JSON file or '-' for stdin (at most 16 KiB).
         /// Must include checkpoint_id, branch_name, ticks and idempotency_key.
+        /// Optional intervention_delay_ticks applies a treatment after that many
+        /// completed transitions from the saved cut (default 0; strictly less than ticks).
         #[arg(long, short)]
         file: PathBuf,
     },
@@ -359,6 +413,60 @@ enum ArtifactSubcommand {
 
 #[derive(Subcommand, Debug)]
 enum NarrativeSubcommand {
+    /// Inspect a latest or historical population window for one exact recorded run and island.
+    Population {
+        /// Required stored run ID (32 lowercase hexadecimal characters).
+        #[arg(long)]
+        run_id: String,
+        /// Required recorded island, including an explicit zero.
+        #[arg(long)]
+        island_id: u32,
+        /// Number of newest recorded summaries (1..=256, default 64).
+        #[arg(long, short)]
+        limit: Option<usize>,
+        /// Inclusive maximum recorded tick (canonical decimal u64); omit for the latest window.
+        #[arg(long)]
+        through_tick: Option<String>,
+        /// Emit exact scope, counts, actual ticks and omission evidence as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Read a recorded database directly without a running server.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Discover recorded runs before selecting one for historical event queries.
+    Runs {
+        /// Maximum number of runs in this page (1..=32, default 16).
+        #[arg(long, short)]
+        limit: Option<usize>,
+        /// Exact next_cursor returned by the preceding page.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Emit the page and its continuation cursor as structured JSON.
+        #[arg(long)]
+        json: bool,
+        /// Query a recorded database directly without a running server.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Discover recorded islands and their retained evidence before selecting one.
+    Islands {
+        /// Stored run ID; required when the database contains multiple runs.
+        #[arg(long)]
+        run_id: Option<String>,
+        /// Exclusive next_after_island_id returned by the preceding page.
+        #[arg(long)]
+        after_island_id: Option<u32>,
+        /// Maximum number of islands in this page (default 16, maximum 64).
+        #[arg(long, short)]
+        limit: Option<usize>,
+        /// Emit exact evidence counts, scope and continuation as structured JSON.
+        #[arg(long)]
+        json: bool,
+        /// Query a recorded database directly without a running server.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
     /// Full-text search over narrative events using BM25 ranking.
     Search {
         /// Query string to match against narrative events.
@@ -381,6 +489,9 @@ enum NarrativeSubcommand {
         /// Stored run ID (32 lowercase hex characters); required for a multi-run database.
         #[arg(long)]
         run_id: Option<String>,
+        /// Restrict persisted results to one island; requires --db or server storage.
+        #[arg(long)]
+        island_id: Option<u32>,
     },
     /// Retrieve chronological event window around a specific tick.
     Around {
@@ -398,6 +509,9 @@ enum NarrativeSubcommand {
         /// Stored run ID (32 lowercase hex characters); required for a multi-run database.
         #[arg(long)]
         run_id: Option<String>,
+        /// Restrict persisted results to one island; requires --db or server storage.
+        #[arg(long)]
+        island_id: Option<u32>,
     },
 }
 
@@ -505,7 +619,9 @@ async fn main() -> Result<()> {
             database,
             out,
             last,
-        } => export_command(kind, database, out, last)?,
+            run_id,
+            island_id,
+        } => export_command(kind, database, out, last, run_id, island_id.map(IslandId))?,
         other => {
             let client = Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -540,7 +656,26 @@ async fn main() -> Result<()> {
                 Command::Hydrology => hydrology_command(&client, &cli.base_url).await?,
                 Command::Pause => pause_command(&client, &cli.base_url, key).await?,
                 Command::Resume => resume_command(&client, &cli.base_url, key).await?,
-                Command::Step { count } => step_command(&client, &cli.base_url, count, key).await?,
+                Command::Step {
+                    count,
+                    count_option,
+                    wait_seconds,
+                } => {
+                    step_command(
+                        &client,
+                        &cli.base_url,
+                        count_option.or(count).unwrap_or(1),
+                        key,
+                        wait_seconds,
+                    )
+                    .await?
+                }
+                Command::ResumeStepBatch { id, wait_seconds } => {
+                    resume_step_batch_command(&client, &cli.base_url, &id, wait_seconds).await?
+                }
+                Command::LookupStepBatch { id, offset, limit } => {
+                    lookup_step_batch_command(&client, &cli.base_url, &id, offset, limit).await?
+                }
                 Command::Speed { value } => {
                     speed_command(&client, &cli.base_url, value, key).await?
                 }
@@ -870,7 +1005,66 @@ async fn experiment_request(
             )
             .await
         }
+        ExperimentSubcommand::CompareFamily {
+            id,
+            baseline,
+            challengers,
+            metrics,
+        } => {
+            let body = experiment_family_body(&baseline, &challengers, &metrics)?;
+            let family = data_response_with_limit::<ExperimentComparisonFamilyDto>(
+                client
+                    .post(data_api_url(
+                        base_url,
+                        &["experiments", &id, "compare-family"],
+                    )?)
+                    .json(&body),
+                MAX_EXPERIMENT_COMPARISON_RESPONSE_BYTES,
+            )
+            .await?;
+            Ok(serde_json::to_value(family)?)
+        }
     }
+}
+
+fn experiment_family_body(
+    baseline: &str,
+    challengers: &[String],
+    metrics: &[String],
+) -> Result<Value> {
+    if challengers.is_empty() || challengers.len() > MAX_EXPERIMENT_COMPARISON_CHALLENGERS {
+        bail!("choose between one and {MAX_EXPERIMENT_COMPARISON_CHALLENGERS} challenger variants");
+    }
+    if baseline.is_empty()
+        || challengers.iter().enumerate().any(|(index, challenger)| {
+            challenger.is_empty()
+                || challenger == baseline
+                || challengers[..index].contains(challenger)
+        })
+    {
+        bail!("comparison family requires distinct, nonempty baseline and challenger variants");
+    }
+    if metrics.is_empty()
+        || metrics.len() > EXPERIMENT_ENDPOINT_METRICS.len()
+        || metrics.iter().enumerate().any(|(index, metric)| {
+            !EXPERIMENT_ENDPOINT_METRICS.contains(&metric.as_str())
+                || metrics[..index].contains(metric)
+        })
+    {
+        bail!(
+            "choose distinct endpoint metrics from {}",
+            EXPERIMENT_ENDPOINT_METRICS.join(", ")
+        );
+    }
+    let body = serde_json::json!({
+        "baseline_variant": baseline,
+        "challenger_variants": challengers,
+        "metrics": metrics,
+    });
+    if serde_json::to_vec(&body)?.len() > 4096 {
+        bail!("comparison family request exceeds the API's 4096-byte limit");
+    }
+    Ok(body)
 }
 
 async fn checkpoint_request(
@@ -1619,11 +1813,19 @@ fn export_command(
     database: PathBuf,
     out: PathBuf,
     last: Option<usize>,
+    run_id: Option<RunId>,
+    island: Option<IslandId>,
 ) -> Result<()> {
     if let Some(limit) = last
         && limit == 0
     {
         bail!("--last must be greater than zero when provided");
+    }
+    if island.is_some() && !matches!(kind, ExportKind::Metrics | ExportKind::Ticks) {
+        bail!("--island-id is supported only for metrics and ticks exports");
+    }
+    if run_id.is_some_and(|id| id.get() == 0) {
+        bail!("--run-id must be a nonzero canonical run ID");
     }
 
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1637,9 +1839,15 @@ fn export_command(
             database.display()
         )
     })?;
-    let storage = match kind {
-        ExportKind::DomainEvents => StorageReader::open_finished(database_path),
-        ExportKind::Metrics | ExportKind::Ticks => StorageReader::open(database_path),
+    let storage = match (kind, run_id) {
+        (ExportKind::DomainEvents, Some(run_id)) => {
+            StorageReader::open_finished_for_run(database_path, run_id)
+        }
+        (ExportKind::DomainEvents, None) => StorageReader::open_finished(database_path),
+        (ExportKind::Metrics | ExportKind::Ticks, Some(run_id)) => {
+            StorageReader::open_for_run(database_path, run_id)
+        }
+        (ExportKind::Metrics | ExportKind::Ticks, None) => StorageReader::open(database_path),
     }
     .with_context(|| {
         format!(
@@ -1654,8 +1862,8 @@ fn export_command(
         let mut writer = Writer::from_writer(Vec::new());
 
         let written = match kind {
-            ExportKind::Metrics => export_metrics(&storage, &mut writer, last)?,
-            ExportKind::Ticks => export_ticks(&storage, &mut writer, last)?,
+            ExportKind::Metrics => export_metrics(&storage, &mut writer, last, island)?,
+            ExportKind::Ticks => export_ticks(&storage, &mut writer, last, island)?,
             ExportKind::DomainEvents => export_domain_events(&storage, &mut writer, last)?,
         };
 
@@ -1774,11 +1982,13 @@ fn export_metrics<W: Write>(
     storage: &StorageReader,
     writer: &mut Writer<W>,
     last: Option<usize>,
+    island: Option<IslandId>,
 ) -> Result<usize> {
     // The `--last N` boundary still selects the most recent N rows, but the CSV presents
     // them in chronological (tick, name) order for offline analysis. Sorting here keeps
     // the emitted order stable regardless of the storage engine's ORDER BY behavior.
-    let mut records = storage.recent_metrics(last.unwrap_or(4_096))?;
+    let page = storage.recent_metric_page(last.unwrap_or(4_096), island)?;
+    let mut records = page.readings;
     records.sort_by(|left, right| {
         left.tick
             .cmp(&right.tick)
@@ -1786,14 +1996,22 @@ fn export_metrics<W: Write>(
     });
 
     writer
-        .write_record(["tick", "name", "value"])
+        .write_record(["run_id", "island_id", "tick", "name", "value"])
         .context("failed to write metrics header")?;
     for record in &records {
         writer.write_record([
+            page.run_id.to_string(),
+            page.island_id.0.to_string(),
             record.tick.to_string(),
             record.name.clone(),
             format!("{:.6}", record.value),
         ])?;
+    }
+    if page.truncated {
+        eprintln!(
+            "metrics export for run {}, island {} contains the newest {} rows; older rows were omitted and the first tick may be partial",
+            page.run_id, page.island_id.0, page.row_limit,
+        );
     }
 
     Ok(records.len())
@@ -1879,13 +2097,17 @@ fn export_ticks<W: Write>(
     storage: &StorageReader,
     writer: &mut Writer<W>,
     last: Option<usize>,
+    island: Option<IslandId>,
 ) -> Result<usize> {
-    let mut records = storage.recent_ticks(last.unwrap_or(4_096))?;
+    let page = storage.recent_tick_page(last.unwrap_or(4_096), island)?;
+    let mut records = page.ticks;
     // Chronological presentation for the same reason as `export_metrics`.
     records.sort_by_key(|record| record.tick);
 
     writer
         .write_record([
+            "run_id",
+            "island_id",
             "tick",
             "epoch",
             "closed",
@@ -1899,6 +2121,8 @@ fn export_ticks<W: Write>(
         .context("failed to write tick header")?;
     for record in &records {
         writer.write_record([
+            page.run_id.to_string(),
+            page.island_id.0.to_string(),
             record.tick.to_string(),
             record.epoch.to_string(),
             record.closed.to_string(),
@@ -1909,6 +2133,12 @@ fn export_ticks<W: Write>(
             format!("{:.6}", record.average_energy),
             format!("{:.6}", record.average_health),
         ])?;
+    }
+    if page.truncated {
+        eprintln!(
+            "tick export for run {}, island {} contains the newest {} recorded summaries; older summaries were omitted",
+            page.run_id, page.island_id.0, page.row_limit,
+        );
     }
 
     Ok(records.len())
@@ -1967,7 +2197,7 @@ async fn set_command(
         }],
     };
     let receipt = apply_updates(client, base_url, &request).await?;
-    print_configuration_receipt(base_url, &format!("set {path}"), &receipt)
+    print_command_receipt(base_url, &format!("set {path}"), &receipt)
 }
 
 async fn patch_command(
@@ -1996,7 +2226,7 @@ async fn patch_command(
 
     let body = ConfigPatchRequest { patch: patch_value };
     let receipt = apply_patch(client, base_url, &body).await?;
-    print_configuration_receipt(base_url, "configuration patch", &receipt)
+    print_command_receipt(base_url, "configuration patch", &receipt)
 }
 
 async fn run_watch(client: Client, base_url: String, interval: Duration) -> Result<()> {
@@ -2323,20 +2553,71 @@ where
     }
 }
 
-/// Configuration mutations return owner receipts, not projected future config.
-fn print_configuration_receipt(
-    base_url: &str,
-    label: &str,
-    receipt: &CommandStatusDto,
-) -> Result<()> {
+/// Print both owner axes and preserve a failed outcome in the process exit status.
+fn print_command_receipt(base_url: &str, label: &str, receipt: &CommandStatusDto) -> Result<()> {
     println!("{label} command receipt");
     println!("{}", serde_json::to_string_pretty(receipt)?);
     println!(
         "  poll with: {}",
         command_polling_hint(base_url, &receipt.command_id)?,
     );
-    if matches!(receipt.application_state.as_str(), "rejected" | "failed") {
-        bail!("{label} command {}", receipt.application_state);
+    check_command_receipt(label, receipt)
+}
+
+fn check_command_receipt(label: &str, receipt: &CommandStatusDto) -> Result<()> {
+    let diagnosis = |failure: Option<&scriptbots_app::control::CommandFailureDto>| {
+        failure.map_or_else(
+            || "owner diagnostic unavailable".to_owned(),
+            |failure| {
+                format!(
+                    "{}: {}{}",
+                    failure.code,
+                    failure.message,
+                    if failure.diagnostic_truncated {
+                        " [diagnostic truncated]"
+                    } else {
+                        ""
+                    },
+                )
+            },
+        )
+    };
+    let mut failures = Vec::new();
+    match receipt.application_state.as_str() {
+        "rejected" => failures.push(format!(
+            "application rejected: {}",
+            receipt.rejection_reason.as_ref().map_or_else(
+                || "owner diagnostic unavailable".to_owned(),
+                Value::to_string,
+            ),
+        )),
+        "failed" => failures.push(format!(
+            "application failed: {}",
+            diagnosis(receipt.application_failure.as_ref()),
+        )),
+        _ => {}
+    }
+    if receipt.journal_state == "failed" {
+        failures.push(format!(
+            "journal failed: {}",
+            diagnosis(receipt.journal_failure.as_ref()),
+        ));
+    }
+    if !failures.is_empty() {
+        let boundary = receipt.applied_tick.map_or_else(String::new, |tick| {
+            format!(
+                "; applied at tick {tick} (control {}, scientific {}, config {})",
+                receipt.control_revision, receipt.scientific_revision, receipt.config_revision,
+            )
+        });
+        bail!(
+            "{label} command {}: application={}, journal={}{}; {}",
+            receipt.command_id,
+            receipt.application_state,
+            receipt.journal_state,
+            boundary,
+            failures.join("; "),
+        );
     }
     Ok(())
 }
@@ -2424,8 +2705,11 @@ async fn issue_control_command(
     if !status.is_success() {
         bail!("{label} failed ({status}): {body}");
     }
-    // "admitted", not "paused": this reports what the receipt supports.
-    println!("{}", format!("✔ {label} command admitted").green().bold());
+    let receipt: CommandStatusDto =
+        serde_json::from_str(&body).context("failed to deserialize owner command receipt")?;
+    // Even HTTP success may carry an owner rejection or an applied command
+    // whose independent journal failed. Do not announce admission from HTTP alone.
+    println!("{label} command receipt");
     println!("{body}");
     if let Some(command_id) = receipt_command_id(&body) {
         // `lookup-status`, not `status`: clap derives the subcommand name from
@@ -2437,7 +2721,7 @@ async fn issue_control_command(
             command_polling_hint(base_url, &command_id)?
         );
     }
-    Ok(())
+    check_command_receipt(label, &receipt)
 }
 
 async fn pause_command(
@@ -2477,16 +2761,366 @@ async fn step_command(
     base_url: &str,
     count: u64,
     idempotency_key: Option<&str>,
+    wait_seconds: u64,
 ) -> Result<()> {
-    issue_control_command(
+    if count == 0 || count > MAX_STEP_BATCH {
+        bail!("step count must be in 1..={MAX_STEP_BATCH}");
+    }
+    if count == 1 {
+        return issue_control_command(
+            client,
+            base_url,
+            "/api/step",
+            "step",
+            Some(serde_json::json!({ "count": count })),
+            idempotency_key,
+        )
+        .await;
+    }
+    let mut output = io::stdout();
+    create_and_drive_step_batch(
         client,
         base_url,
-        "/api/step",
-        "step",
-        Some(serde_json::json!({ "count": count })),
+        count,
         idempotency_key,
+        wait_seconds,
+        &mut output,
     )
     .await
+}
+
+fn step_batch_url(base_url: &str, batch_id: Option<&str>, advance: bool) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base_url).context("invalid control API base URL")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("control API base URL must be HTTP(S) without a query or fragment");
+    }
+    if let Some(id) = batch_id
+        && (id.is_empty()
+            || id.len() > MAX_STEP_BATCH_ID_BYTES
+            || matches!(id, "." | "..")
+            || id
+                .chars()
+                .any(|character| character.is_control() || matches!(character, '/' | '\\')))
+    {
+        bail!("invalid step batch ID");
+    }
+    if advance && batch_id.is_none() {
+        bail!("advancing requires an existing step batch ID");
+    }
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|()| anyhow::anyhow!("control API base URL cannot contain path segments"))?;
+        path.pop_if_empty()
+            .extend(["api", "control", "step-batches"]);
+        if let Some(id) = batch_id {
+            path.push(id);
+        }
+        if advance {
+            path.push("advance");
+        }
+    }
+    Ok(url)
+}
+
+fn step_batch_deadline(wait_seconds: u64) -> Result<Instant> {
+    if !(1..=300).contains(&wait_seconds) {
+        bail!("--wait-seconds must be in 1..=300");
+    }
+    Instant::now()
+        .checked_add(Duration::from_secs(wait_seconds))
+        .context("step batch wait deadline overflowed")
+}
+
+async fn step_batch_response(
+    request: reqwest::RequestBuilder,
+    deadline: Instant,
+) -> Result<StepBatchDto> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .context("step batch wait budget expired")?;
+    let response = request
+        .timeout(remaining)
+        .send()
+        .await
+        .context("step batch request outcome is unconfirmed")?;
+    let status = response.status();
+    let bytes = bounded_response_bytes(response, MAX_STEP_BATCH_PAGE_BYTES).await?;
+    if !status.is_success() {
+        bail!(
+            "step batch request failed ({status}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    serde_json::from_slice(&bytes).context("invalid step batch response")
+}
+
+fn step_batch_hints(base_url: &str, batch_id: &str, wait_seconds: u64) -> Result<(String, String)> {
+    let executable = std::env::current_exe()
+        .context("failed to locate this control CLI executable")?
+        .display()
+        .to_string()
+        .replace('\'', "'\\''");
+    let base = base_url.replace('\'', "'\\''");
+    let id = batch_id.replace('\'', "'\\''");
+    Ok((
+        format!(
+            "'{executable}' --base-url '{base}' resume-step-batch '{id}' --wait-seconds {wait_seconds}"
+        ),
+        format!(
+            "'{executable}' --base-url '{base}' lookup-step-batch '{id}' --offset 0 --limit 16"
+        ),
+    ))
+}
+
+fn write_step_batch_identity(
+    output: &mut impl Write,
+    batch_id: &str,
+    resume: &str,
+    lookup: &str,
+) -> Result<()> {
+    writeln!(output, "Step batch: {batch_id}")?;
+    writeln!(output, "  resume exactly: {resume}")?;
+    writeln!(output, "  inspect receipts: {lookup}")?;
+    writeln!(
+        output,
+        "Steps apply individually; a later failure keeps earlier applied steps."
+    )?;
+    output
+        .flush()
+        .context("could not flush the batch ID before advancing")
+}
+
+fn validate_step_batch_observation(batch: &StepBatchDto, batch_id: &str) -> Result<()> {
+    if batch.batch_id != batch_id {
+        bail!("step batch response changed the requested batch ID");
+    }
+    if batch.requested_count == 0
+        || batch.requested_count > MAX_STEP_BATCH
+        || batch.applied_count > batch.admitted_count
+        || batch.admitted_count > batch.attempted_count
+        || batch.settled_count > batch.attempted_count
+        || batch.attempted_count > batch.requested_count
+    {
+        bail!("step batch response has inconsistent observed counts");
+    }
+    if matches!(&batch.phase, StepBatchPhase::Complete)
+        && (batch.applied_count != batch.requested_count
+            || batch.settled_count != batch.requested_count)
+    {
+        bail!("step batch claims completion without every application and journal outcome");
+    }
+    Ok(())
+}
+
+fn check_step_batch_receipts(batch: &StepBatchDto) -> Result<()> {
+    for entry in &batch.entries {
+        if let Some(receipt) = &entry.receipt {
+            check_command_receipt(&format!("step batch index {}", entry.index), receipt)?;
+        }
+    }
+    Ok(())
+}
+
+async fn drive_step_batch(
+    client: &Client,
+    base_url: &str,
+    batch_id: &str,
+    deadline: Instant,
+    mut initial: Option<StepBatchDto>,
+    output: &mut impl Write,
+) -> Result<()> {
+    let url = step_batch_url(base_url, Some(batch_id), true)?;
+    let mut source = None;
+    let mut previous_counts = None;
+    let mut previous_json = None;
+    loop {
+        let batch = match initial.take() {
+            Some(batch) => batch,
+            None => step_batch_response(client.post(url.clone()), deadline).await?,
+        };
+        validate_step_batch_observation(&batch, batch_id)?;
+        let identity = (batch.session_id.clone(), batch.requested_count);
+        if source
+            .as_ref()
+            .is_some_and(|expected| expected != &identity)
+        {
+            bail!("step batch response changed its owner session or reserved count");
+        }
+        source = Some(identity);
+        let counts = (
+            batch.attempted_count,
+            batch.admitted_count,
+            batch.applied_count,
+            batch.settled_count,
+        );
+        if previous_counts.is_some_and(|(attempted, admitted, applied, settled)| {
+            counts.0 < attempted || counts.1 < admitted || counts.2 < applied || counts.3 < settled
+        }) {
+            bail!("step batch response regressed its retained observations");
+        }
+        previous_counts = Some(counts);
+        let json = serde_json::to_string_pretty(&batch)?;
+        if previous_json.as_ref() != Some(&json) {
+            writeln!(output, "{json}")?;
+            output.flush()?;
+            previous_json = Some(json);
+        }
+        check_step_batch_receipts(&batch)?;
+        match &batch.phase {
+            StepBatchPhase::Complete => return Ok(()),
+            StepBatchPhase::Stopped => bail!(
+                "step batch stopped after {}/{} confirmed applications; inspect its retained receipts",
+                batch.applied_count,
+                batch.requested_count,
+            ),
+            StepBatchPhase::Indeterminate => {
+                let diagnosis = batch
+                    .entries
+                    .iter()
+                    .find_map(|entry| entry.observation_error.as_ref());
+                let detail = diagnosis.map_or_else(
+                    || "owner outcome remains unconfirmed".to_owned(),
+                    |failure| {
+                        format!(
+                            "{}: {}{}",
+                            failure.code,
+                            failure.message,
+                            if failure.diagnostic_truncated {
+                                " [diagnostic truncated]"
+                            } else {
+                                ""
+                            }
+                        )
+                    },
+                );
+                bail!(
+                    "step batch outcome is indeterminate after {}/{} confirmed applications: {detail}",
+                    batch.applied_count,
+                    batch.requested_count,
+                );
+            }
+            StepBatchPhase::Reserved | StepBatchPhase::Ready | StepBatchPhase::Waiting => {}
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .context("step batch wait budget expired before completion")?;
+        if batch.advancing
+            || matches!(&batch.phase, StepBatchPhase::Waiting)
+            || batch
+                .entries
+                .iter()
+                .any(|entry| entry.observation_error.is_some())
+        {
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+        }
+    }
+}
+
+async fn create_and_drive_step_batch(
+    client: &Client,
+    base_url: &str,
+    count: u64,
+    idempotency_key: Option<&str>,
+    wait_seconds: u64,
+    output: &mut impl Write,
+) -> Result<()> {
+    if count == 0 || count > MAX_STEP_BATCH {
+        bail!("step count must be in 1..={MAX_STEP_BATCH}");
+    }
+    if idempotency_key.is_some_and(|key| key.is_empty() || key.len() > 1024) {
+        bail!("step batch reservation key must contain 1..=1024 bytes");
+    }
+    let deadline = step_batch_deadline(wait_seconds)?;
+    let mut body = serde_json::json!({ "count": count });
+    if let Some(key) = idempotency_key {
+        body["idempotency_key"] = Value::String(key.to_owned());
+    }
+    let batch = step_batch_response(
+        client
+            .post(step_batch_url(base_url, None, false)?)
+            .json(&body),
+        deadline,
+    )
+    .await?;
+    if batch.requested_count != count {
+        bail!("step batch reservation returned a different count");
+    }
+    let id = batch.batch_id.clone();
+    step_batch_url(base_url, Some(&id), false)?;
+    validate_step_batch_observation(&batch, &id)?;
+    let (resume, lookup) = step_batch_hints(base_url, &id, wait_seconds)?;
+    write_step_batch_identity(output, &id, &resume, &lookup)?;
+    drive_step_batch(client, base_url, &id, deadline, Some(batch), output)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "{error:#}\nRetained batch {id}. Resume exactly: {resume}\nInspect: {lookup}"
+            )
+        })
+}
+
+async fn resume_step_batch_command(
+    client: &Client,
+    base_url: &str,
+    batch_id: &str,
+    wait_seconds: u64,
+) -> Result<()> {
+    let deadline = step_batch_deadline(wait_seconds)?;
+    step_batch_url(base_url, Some(batch_id), true)?;
+    let (resume, lookup) = step_batch_hints(base_url, batch_id, wait_seconds)?;
+    let mut output = io::stdout();
+    write_step_batch_identity(&mut output, batch_id, &resume, &lookup)?;
+    drive_step_batch(client, base_url, batch_id, deadline, None, &mut output)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:#}\nBatch {batch_id} was not replaced. Resume exactly: {resume}\nInspect: {lookup}"))
+}
+
+async fn lookup_step_batch_command(
+    client: &Client,
+    base_url: &str,
+    batch_id: &str,
+    offset: u64,
+    limit: u16,
+) -> Result<()> {
+    if limit == 0 || usize::from(limit) > MAX_STEP_BATCH_PAGE_SIZE {
+        bail!("step batch --limit must be in 1..={MAX_STEP_BATCH_PAGE_SIZE}");
+    }
+    let batch = step_batch_response(
+        client
+            .get(step_batch_url(base_url, Some(batch_id), false)?)
+            .query(&[("offset", offset), ("limit", u64::from(limit))]),
+        step_batch_deadline(10)?,
+    )
+    .await?;
+    validate_step_batch_observation(&batch, batch_id)?;
+    if batch.offset != offset
+        || batch.entries.len() > usize::from(limit)
+        || batch
+            .next_offset
+            .is_some_and(|next| next <= offset || next > batch.attempted_count)
+    {
+        bail!("step batch response changed the requested receipt page");
+    }
+    println!("{}", serde_json::to_string_pretty(&batch)?);
+    if let Some(next_offset) = batch.next_offset {
+        println!("  next receipt page: --offset {next_offset} --limit {limit}");
+    }
+    check_step_batch_receipts(&batch)?;
+    if matches!(&batch.phase, StepBatchPhase::Stopped) {
+        bail!(
+            "step batch stopped after {}/{} confirmed applications; blocking index: {:?}",
+            batch.applied_count,
+            batch.requested_count,
+            batch.blocking_index,
+        );
+    }
+    Ok(())
 }
 
 async fn speed_command(
@@ -2520,17 +3154,15 @@ async fn status_command(client: &Client, base_url: &str) -> Result<()> {
 }
 
 async fn shutdown_command(client: &Client, base_url: &str) -> Result<()> {
-    let url = join_url(base_url, "/api/control/shutdown");
-    let response = client.post(url).send().await?;
-    let status = response.status();
-    let body = response.text().await?;
-    if status.is_success() {
-        println!("{}", "✔ Shutdown command issued".green().bold());
-        println!("{body}");
-    } else {
-        bail!("shutdown failed ({status}): {body}");
-    }
-    Ok(())
+    issue_control_command(
+        client,
+        base_url,
+        "/api/control/shutdown",
+        "shutdown",
+        None,
+        None,
+    )
+    .await
 }
 
 async fn lookup_status_command(client: &Client, base_url: &str, id: &str) -> Result<()> {
@@ -2539,7 +3171,10 @@ async fn lookup_status_command(client: &Client, base_url: &str, id: &str) -> Res
     let status = response.status();
     let body = response.text().await?;
     if status.is_success() {
+        let receipt: CommandStatusDto =
+            serde_json::from_str(&body).context("failed to deserialize owner command status")?;
         println!("{body}");
+        check_command_receipt("status lookup", &receipt)?;
     } else {
         bail!("status lookup failed ({status}): {body}");
     }
@@ -2704,17 +3339,7 @@ async fn map_apply_command(
         .await
         .context("failed to parse command status response")?;
 
-    println!(
-        "{} id={}, app_state={}, journal_state={}, control_rev={}, scientific_rev={}",
-        "✔ Map apply command submitted:".green().bold(),
-        resp_status.command_id,
-        resp_status.application_state,
-        resp_status.journal_state,
-        resp_status.control_revision,
-        resp_status.scientific_revision
-    );
-
-    Ok(())
+    print_command_receipt(base_url, "map apply", &resp_status)
 }
 
 fn parse_region_cli(disc: Option<&str>, rect: Option<&str>) -> Result<scriptbots_core::Region> {
@@ -2863,12 +3488,263 @@ async fn intervene_command(
     .await
 }
 
+async fn narrative_runs(
+    client: &Client,
+    base_url: &str,
+    db: Option<PathBuf>,
+    query: NarrativeRunCatalogQuery,
+) -> Result<NarrativeRunCatalogDto> {
+    // Refuse invalid bounds/cursors before opening a file or contacting a peer.
+    validate_run_catalog_query(&query)?;
+    if let Some(db_path) = db {
+        return std::thread::Builder::new()
+            .name("control-cli-narrative-runs".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || execute_narrative_run_catalog(Some(db_path.as_path()), query))
+            .context("failed to spawn recorded-run catalog worker thread")?
+            .join()
+            .map_err(|error| anyhow::anyhow!("recorded-run catalog thread panicked: {error:?}"))?
+            .map_err(Into::into);
+    }
+    let request = client
+        .get(join_url(base_url, "/api/narrative/runs"))
+        .query(&query);
+    let page: NarrativeRunCatalogDto =
+        data_response_with_limit(request, MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES).await?;
+    if page.schema != NARRATIVE_RUN_CATALOG_SCHEMA {
+        bail!("unsupported recorded-run catalog response schema");
+    }
+    let (limit, _) = validate_run_catalog_query(&query)?;
+    if page.runs.len() > limit {
+        bail!("recorded-run catalog response exceeds the requested page size");
+    }
+    // Fixed-width canonical keys compare in the same order as storage's full-u64
+    // launch time and run ID. Refuse malformed or repeated pages before output.
+    let mut previous_cursor = query.cursor.clone();
+    let mut run_ids = BTreeSet::new();
+    for run in &page.runs {
+        if !run_ids.insert(run.run_id.as_str()) {
+            bail!("recorded-run catalog must contain distinct run identities");
+        }
+        let started = run
+            .started_at_unix_ms
+            .parse::<u64>()
+            .context("recorded-run catalog timestamp must be an unsigned decimal u64")?;
+        if started.to_string() != run.started_at_unix_ms {
+            bail!("recorded-run catalog timestamp must use canonical decimal notation");
+        }
+        let cursor = format!("{started:016x}:{}", run.run_id);
+        validate_run_catalog_query(&NarrativeRunCatalogQuery {
+            limit: None,
+            cursor: Some(cursor.clone()),
+        })?;
+        if previous_cursor
+            .as_ref()
+            .is_some_and(|previous| cursor.as_str() >= previous.as_str())
+        {
+            bail!("recorded-run catalog rows must be unique and strictly descending");
+        }
+        previous_cursor = Some(cursor);
+    }
+    if let Some(next_cursor) = &page.next_cursor {
+        validate_run_catalog_query(&NarrativeRunCatalogQuery {
+            limit: query.limit,
+            cursor: Some(next_cursor.clone()),
+        })?;
+        if page.runs.len() != limit || previous_cursor.as_deref() != Some(next_cursor.as_str()) {
+            bail!("recorded-run catalog continuation must match the last row of a full page");
+        }
+    }
+    Ok(page)
+}
+
+async fn narrative_population(
+    client: &Client,
+    base_url: &str,
+    db: Option<PathBuf>,
+    query: NarrativePopulationQuery,
+) -> Result<NarrativePopulationDto> {
+    validate_population_query(&query)?;
+    if let Some(db_path) = db {
+        return std::thread::Builder::new()
+            .name("control-cli-narrative-population".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || execute_narrative_population(Some(db_path.as_path()), query))
+            .context("failed to spawn recorded-population reader thread")?
+            .join()
+            .map_err(|error| anyhow::anyhow!("recorded-population reader panicked: {error:?}"))?
+            .map_err(Into::into);
+    }
+    let request = client.get(join_url(base_url, "/api/narrative/population")).query(&query);
+    let page: NarrativePopulationDto =
+        data_response_with_limit(request, MAX_NARRATIVE_POPULATION_RESPONSE_BYTES).await?;
+    validate_population_response(&page, &query)?;
+    Ok(page)
+}
+
+fn format_narrative_population(page: &NarrativePopulationDto) -> String {
+    let mut out = format!("Recorded population for run {}, island {}\n",
+        page.run_id.escape_debug(), page.island_id);
+    if let Some(through_tick) = &page.through_tick {
+        out.push_str(&format!("Recorded summaries through tick {} (inclusive)\n",
+            through_tick.escape_debug()));
+    }
+    out.push_str("TICK  POPULATION  BIRTHS  DEATHS  TOTAL ENERGY  MEAN ENERGY  MEAN HEALTH  EPOCH  CLOSED\n");
+    for row in &page.ticks {
+        out.push_str(&format!("{}  {}  {}  {}  {}  {}  {}  {}  {}\n",
+            row.tick.escape_debug(), row.agent_count.escape_debug(), row.births.escape_debug(),
+            row.deaths.escape_debug(), row.total_energy, row.average_energy, row.average_health,
+            row.epoch.escape_debug(), row.closed));
+    }
+    if page.ticks.is_empty() {
+        out.push_str("This recorded island has no retained population summaries.\n");
+    }
+    out.push_str(if page.truncated {
+        "Older recorded summaries were omitted from this bounded window.\n"
+    } else {
+        "No older summary was observed beyond this window.\n"
+    });
+    if let Some(next) = &page.next_through_tick {
+        out.push_str(&format!("For the next older window, keep the same run/island and use --through-tick {}\n",
+            next.escape_debug()));
+    }
+    out.push_str("Rows retain actual summary ticks and cadence gaps. Births/deaths are per recorded summary; this is not a complete lifecycle or durability certificate.\n");
+    out
+}
+
+async fn narrative_islands(
+    client: &Client,
+    base_url: &str,
+    db: Option<PathBuf>,
+    query: NarrativeIslandCatalogQuery,
+) -> Result<NarrativeIslandCatalogDto> {
+    validate_island_catalog_query(&query)?;
+    if let Some(db_path) = db {
+        return std::thread::Builder::new()
+            .name("control-cli-narrative-islands".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || execute_narrative_island_catalog(Some(db_path.as_path()), query))
+            .context("failed to spawn recorded-island catalog worker thread")?
+            .join()
+            .map_err(|error| anyhow::anyhow!("recorded-island catalog thread panicked: {error:?}"))?
+            .map_err(Into::into);
+    }
+    let request = client
+        .get(join_url(base_url, "/api/narrative/islands"))
+        .query(&query);
+    let page: NarrativeIslandCatalogDto =
+        data_response_with_limit(request, MAX_NARRATIVE_ISLAND_CATALOG_RESPONSE_BYTES).await?;
+    validate_island_catalog_response(&page, &query)?;
+    Ok(page)
+}
+
+fn format_narrative_islands(page: &NarrativeIslandCatalogDto) -> String {
+    let mut out = format!("Recorded islands for run {}\n", page.run_id.escape_debug());
+    if page.islands.is_empty() {
+        out.push_str("No recorded islands on this page.\n");
+    } else {
+        out.push_str("ISLAND  CONFIGURED  TICK ROWS  METRIC ROWS  NARRATIVE ROWS  OBSERVED TICKS  LABEL\n");
+        for island in &page.islands {
+            out.push_str(&format!(
+                "{}  {}  {}  {}  {}  {}..{}  {}\n",
+                island.island_id,
+                island.configured,
+                island.tick_count.escape_debug(),
+                island.metric_count.escape_debug(),
+                island.narrative_count.escape_debug(),
+                island.first_tick.as_deref().unwrap_or("-").escape_debug(),
+                island.last_tick.as_deref().unwrap_or("-").escape_debug(),
+                island.label.as_deref().unwrap_or("-").escape_debug(),
+            ));
+        }
+    }
+    out.push_str("Counts describe retained rows; they do not certify completion or durability.\n");
+    if let Some(after) = page.next_after_island_id {
+        out.push_str(&format!(
+            "Next page: --run-id {} --after-island-id {after}\n",
+            page.run_id.escape_debug(),
+        ));
+    }
+    out
+}
+
+fn format_narrative_runs(page: &NarrativeRunCatalogDto) -> String {
+    if page.runs.is_empty() {
+        return "No recorded runs on this page.\n".to_string();
+    }
+    let mut out = format!(
+        "{:<32} {:<16} {:<9} {:<24} {}\n",
+        "RUN ID", "STARTED (UNIX MS)", "DECLARED", "SCENARIO", "EXPERIMENT / VARIANT"
+    );
+    for run in &page.runs {
+        // Stored names are data, so keep terminal control characters escaped.
+        let scenario = run.scenario_id.escape_debug().to_string();
+        let experiment = run.experiment_id.as_deref().unwrap_or("-").escape_debug();
+        let variant = run.variant_id.as_deref().unwrap_or("-").escape_debug();
+        out.push_str(&format!(
+            "{:<32} {:<16} {:<9} {:<24} {} / {}\n",
+            run.run_id.escape_debug(),
+            run.started_at_unix_ms.escape_debug(),
+            run.reproducible_declared,
+            scenario,
+            experiment,
+            variant,
+        ));
+    }
+    out.push_str("DECLARED is the manifest's reproducibility flag, not replay verification.\n");
+    if let Some(cursor) = &page.next_cursor {
+        out.push_str(&format!("Next page: --cursor {}\n", cursor.escape_debug()));
+    }
+    out
+}
+
 async fn narrative_command(
     client: &Client,
     base_url: &str,
     sub: NarrativeSubcommand,
 ) -> Result<()> {
     match sub {
+        NarrativeSubcommand::Population { run_id, island_id, limit, through_tick, json, db } => {
+            let page = narrative_population(client, base_url, db,
+                NarrativePopulationQuery { run_id, island_id, limit, through_tick }).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&page)?);
+            } else {
+                print!("{}", format_narrative_population(&page));
+            }
+        }
+        NarrativeSubcommand::Islands { run_id, after_island_id, limit, json, db } => {
+            let page = narrative_islands(
+                client,
+                base_url,
+                db,
+                NarrativeIslandCatalogQuery { run_id, after_island_id, limit },
+            ).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&page)?);
+            } else {
+                print!("{}", format_narrative_islands(&page));
+            }
+        }
+        NarrativeSubcommand::Runs {
+            limit,
+            cursor,
+            json,
+            db,
+        } => {
+            let page = narrative_runs(
+                client,
+                base_url,
+                db,
+                NarrativeRunCatalogQuery { limit, cursor },
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&page)?);
+            } else {
+                print!("{}", format_narrative_runs(&page));
+            }
+        }
         NarrativeSubcommand::Search {
             query,
             from_tick,
@@ -2877,6 +3753,7 @@ async fn narrative_command(
             json,
             db,
             run_id,
+            island_id,
         } => {
             let hits: Vec<NarrativeSearchHitDto> = if let Some(ref db_path) = db {
                 let db_path = db_path.clone();
@@ -2893,6 +3770,7 @@ async fn narrative_command(
                                 to_tick,
                                 limit,
                                 run_id,
+                                island_id,
                             },
                         )
                     })
@@ -2905,6 +3783,9 @@ async fn narrative_command(
                 let mut req = client.get(url).query(&[("q", &query)]);
                 if let Some(run_id) = run_id {
                     req = req.query(&[("run_id", run_id)]);
+                }
+                if let Some(island_id) = island_id {
+                    req = req.query(&[("island_id", island_id)]);
                 }
                 if let Some(from) = from_tick {
                     let s = from.to_string();
@@ -2943,6 +3824,7 @@ async fn narrative_command(
             json,
             db,
             run_id,
+            island_id,
         } => {
             let hits: Vec<NarrativeSearchHitDto> = if let Some(ref db_path) = db {
                 let db_path = db_path.clone();
@@ -2957,6 +3839,7 @@ async fn narrative_command(
                                 tick,
                                 window,
                                 run_id,
+                                island_id,
                             },
                         )
                     })
@@ -2970,6 +3853,9 @@ async fn narrative_command(
                 let mut req = client.get(url);
                 if let Some(run_id) = run_id {
                     req = req.query(&[("run_id", run_id)]);
+                }
+                if let Some(island_id) = island_id {
+                    req = req.query(&[("island_id", island_id)]);
                 }
                 if let Some(w) = window {
                     let s = w.to_string();
@@ -3009,7 +3895,7 @@ async fn presets_apply(client: &Client, base_url: &str, name: &str) -> Result<()
     };
     let response = client.post(url).json(&body).send().await?;
     let receipt = parse_response(response).await?;
-    print_configuration_receipt(base_url, &format!("preset {name}"), &receipt)
+    print_command_receipt(base_url, &format!("preset {name}"), &receipt)
 }
 
 async fn screenshot_request(
@@ -3162,6 +4048,375 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
+    fn narrative_run_page_fixture() -> Value {
+        serde_json::json!({
+            "schema": "scriptbots.narrative-run-catalog.v1",
+            "runs": [{
+                "run_id": "0123456789abcdef0123456789abcdef",
+                "manifest_schema_version": 1,
+                "experiment_id": "study",
+                "variant_id": "control",
+                "scenario_id": "meadow",
+                "scenario_version": 1,
+                "started_at_unix_ms": "41",
+                "reproducible_declared": false
+            }],
+            "next_cursor": null
+        })
+    }
+
+    #[test]
+    fn narrative_run_catalog_cli_keeps_explicit_page_and_database_selection() -> Result<()> {
+        let cursor = "000000000000002a:ffffffffffffffffffffffffffffffff";
+        let parsed = Cli::try_parse_from([
+            "control",
+            "narrative",
+            "runs",
+            "--limit",
+            "32",
+            "--cursor",
+            cursor,
+            "--db",
+            "recorded.sqlite",
+            "--json",
+        ])?;
+        let Command::Narrative {
+            sub:
+                NarrativeSubcommand::Runs {
+                    limit,
+                    cursor: selected,
+                    db,
+                    json,
+                },
+        } = parsed.command
+        else {
+            panic!("recorded-run catalog command expected");
+        };
+        assert_eq!(limit, Some(32));
+        assert_eq!(selected.as_deref(), Some(cursor));
+        assert_eq!(db.as_deref(), Some(Path::new("recorded.sqlite")));
+        assert!(json);
+        let parsed = Cli::try_parse_from(["control", "narrative", "runs"])?;
+        assert!(matches!(
+            parsed.command,
+            Command::Narrative {
+                sub: NarrativeSubcommand::Runs {
+                    limit: None,
+                    cursor: None,
+                    db: None,
+                    json: false,
+                }
+            }
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn narrative_run_catalog_refuses_invalid_inputs_before_io() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let client = Client::new();
+        for query in [
+            NarrativeRunCatalogQuery {
+                limit: Some(0),
+                cursor: None,
+            },
+            NarrativeRunCatalogQuery {
+                limit: Some(33),
+                cursor: None,
+            },
+            NarrativeRunCatalogQuery {
+                limit: Some(1),
+                cursor: Some("not-a-cursor".into()),
+            },
+        ] {
+            for db in [
+                None,
+                Some(PathBuf::from("/not-opened-for-an-invalid-catalog-query")),
+            ] {
+                let error = narrative_runs(&client, &base, db, query.clone())
+                    .await
+                    .expect_err("invalid page must refuse before HTTP or file access");
+                assert!(
+                    !format!("{error:#}").contains("worker thread")
+                        && !format!("{error:#}").contains("request failed"),
+                    "{error:#}"
+                );
+            }
+        }
+        assert!(matches!(
+            listener.accept(),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn narrative_run_catalog_http_preserves_cursor_and_response_bounds() -> Result<()> {
+        let client = Client::new();
+        let cursor = "000000000000002a:ffffffffffffffffffffffffffffffff";
+        let expected = narrative_run_page_fixture();
+        let bytes = serde_json::to_vec(&expected)?;
+        let (base, worker) = data_wire_peer("200 OK", bytes.clone(), Some(bytes.len()));
+        let page = narrative_runs(
+            &client,
+            &base,
+            None,
+            NarrativeRunCatalogQuery {
+                limit: Some(1),
+                cursor: Some(cursor.into()),
+            },
+        )
+        .await?;
+        assert_eq!(serde_json::to_value(page)?, expected);
+        let request = worker.join().expect("run catalog wire peer")?;
+        let target = request.split_whitespace().nth(1).expect("HTTP target");
+        let url = reqwest::Url::parse(&format!("{base}{target}"))?;
+        assert_eq!(url.path(), "/api/narrative/runs");
+        let query: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(query.get("limit").map(String::as_str), Some("1"));
+        assert_eq!(query.get("cursor").map(String::as_str), Some(cursor));
+
+        let (base, worker) = data_wire_peer(
+            "200 OK",
+            b"{}".to_vec(),
+            Some(MAX_NARRATIVE_RUN_CATALOG_RESPONSE_BYTES + 1),
+        );
+        let error = narrative_runs(
+            &client,
+            &base,
+            None,
+            NarrativeRunCatalogQuery {
+                limit: None,
+                cursor: None,
+            },
+        )
+        .await
+        .expect_err("catalog client must enforce its smaller byte cap");
+        assert!(format!("{error:#}").contains("65536-byte client limit"));
+        worker.join().expect("oversized catalog wire peer")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn narrative_run_catalog_client_rejects_wrong_schema_and_page_shape() -> Result<()> {
+        let client = Client::new();
+        for mutation in [
+            "schema",
+            "rows",
+            "cursor",
+            "zero_id",
+            "uppercase_id",
+            "terminal_id",
+            "timestamp",
+            "overflow",
+            "continuation",
+        ] {
+            let mut body = narrative_run_page_fixture();
+            match mutation {
+                "schema" => body["schema"] = serde_json::json!("unsupported"),
+                "rows" => body["runs"] = serde_json::json!([body["runs"][0], body["runs"][0]]),
+                "cursor" => body["next_cursor"] = serde_json::json!("not-a-cursor"),
+                "zero_id" => {
+                    body["runs"][0]["run_id"] =
+                        serde_json::json!("00000000000000000000000000000000");
+                }
+                "uppercase_id" => {
+                    body["runs"][0]["run_id"] =
+                        serde_json::json!("0123456789ABCDEF0123456789ABCDEF");
+                }
+                "terminal_id" => {
+                    body["runs"][0]["run_id"] = serde_json::json!("\u{1b}[31m");
+                }
+                "timestamp" => body["runs"][0]["started_at_unix_ms"] = serde_json::json!("041"),
+                "overflow" => {
+                    body["runs"][0]["started_at_unix_ms"] =
+                        serde_json::json!("18446744073709551616");
+                }
+                "continuation" => {
+                    body["next_cursor"] =
+                        serde_json::json!("0000000000000028:0123456789abcdef0123456789abcdef");
+                }
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec(&body)?;
+            let (base, worker) = data_wire_peer("200 OK", bytes.clone(), Some(bytes.len()));
+            assert!(
+                narrative_runs(
+                    &client,
+                    &base,
+                    None,
+                    NarrativeRunCatalogQuery {
+                        limit: Some(1),
+                        cursor: None
+                    },
+                )
+                .await
+                .is_err(),
+                "invalid catalog {mutation} must not be displayed as a valid page"
+            );
+            worker.join().expect("invalid catalog wire peer")?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn narrative_run_catalog_client_refuses_repeated_or_reordered_pages() -> Result<()> {
+        let client = Client::new();
+        for mutation in [
+            "duplicate",
+            "same_id_different_time",
+            "ascending",
+            "before_cursor",
+            "short_continuation",
+        ] {
+            let mut body = narrative_run_page_fixture();
+            let mut query = NarrativeRunCatalogQuery {
+                limit: Some(2),
+                cursor: None,
+            };
+            match mutation {
+                "duplicate" => {
+                    body["runs"] = serde_json::json!([body["runs"][0], body["runs"][0]]);
+                }
+                "same_id_different_time" => {
+                    let first = body["runs"][0].clone();
+                    let mut earlier = first.clone();
+                    earlier["started_at_unix_ms"] = serde_json::json!("40");
+                    body["runs"] = serde_json::json!([first, earlier]);
+                }
+                "ascending" => {
+                    let first = body["runs"][0].clone();
+                    let mut later = first.clone();
+                    later["started_at_unix_ms"] = serde_json::json!("42");
+                    body["runs"] = serde_json::json!([first, later]);
+                }
+                "before_cursor" => {
+                    query.cursor = Some("0000000000000029:0123456789abcdef0123456789abcdef".into());
+                }
+                "short_continuation" => {
+                    body["next_cursor"] =
+                        serde_json::json!("0000000000000029:0123456789abcdef0123456789abcdef");
+                }
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec(&body)?;
+            let (base, worker) = data_wire_peer("200 OK", bytes.clone(), Some(bytes.len()));
+            assert!(
+                narrative_runs(&client, &base, None, query).await.is_err(),
+                "invalid catalog {mutation} must not be displayed as a valid page"
+            );
+            worker.join().expect("catalog ordering wire peer")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn narrative_run_catalog_table_preserves_ids_and_escapes_stored_names() -> Result<()> {
+        let mut body = narrative_run_page_fixture();
+        body["runs"][0]["scenario_id"] = serde_json::json!("meadow\n\u{1b}[31m");
+        body["next_cursor"] =
+            serde_json::json!("0000000000000029:0123456789abcdef0123456789abcdef");
+        let page: NarrativeRunCatalogDto = serde_json::from_value(body)?;
+        let table = format_narrative_runs(&page);
+        assert!(table.contains("0123456789abcdef0123456789abcdef"));
+        assert!(table.contains("meadow\\n"));
+        assert!(!table.contains('\u{1b}'));
+        assert!(table.contains("not replay verification"));
+        assert!(table.contains("Next page: --cursor 0000000000000029:"));
+
+        let mut direct = page;
+        direct.runs[0].run_id = "\u{1b}[31m".into();
+        direct.runs[0].started_at_unix_ms = "\u{1b}[32m".into();
+        direct.next_cursor = Some("\u{1b}[33m".into());
+        assert!(!format_narrative_runs(&direct).contains('\u{1b}'));
+        Ok(())
+    }
+
+    #[test]
+    fn narrative_cli_accepts_island_selection_and_rejects_out_of_range_ids() {
+        for (operation, argument) in [("search", "population"), ("around", "10")] {
+            for (selector, expected) in [
+                (None, None),
+                (Some("0"), Some(0)),
+                (Some("4294967295"), Some(u32::MAX)),
+            ] {
+                let mut arguments = vec!["control", "narrative", operation, argument];
+                if let Some(selector) = selector {
+                    arguments.extend(["--island-id", selector]);
+                }
+                let parsed = Cli::try_parse_from(arguments).expect("narrative island selector");
+                let Command::Narrative { sub } = parsed.command else {
+                    panic!("narrative command expected");
+                };
+                let island_id = match sub {
+                    NarrativeSubcommand::Search { island_id, .. }
+                    | NarrativeSubcommand::Around { island_id, .. } => island_id,
+                    other => panic!("expected an event query, got {other:?}"),
+                };
+                assert_eq!(island_id, expected);
+            }
+            for invalid in ["-1", "4294967296", "1.5", "island-a"] {
+                assert!(
+                    Cli::try_parse_from([
+                        "control",
+                        "narrative",
+                        operation,
+                        argument,
+                        "--island-id",
+                        invalid,
+                    ])
+                    .is_err(),
+                    "invalid {operation} island selector {invalid}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn narrative_cli_http_preserves_run_and_island_selection() -> Result<()> {
+        let client = Client::new();
+        let run_id = "0123456789abcdef0123456789abcdef";
+        for (operation, argument, path) in [
+            ("search", "population", "/api/narrative/search"),
+            ("around", "10", "/api/narrative/around/10"),
+        ] {
+            for selector in [None, Some("0"), Some("4294967295")] {
+                let mut arguments = vec![
+                    "control",
+                    "narrative",
+                    operation,
+                    argument,
+                    "--run-id",
+                    run_id,
+                    "--json",
+                ];
+                if let Some(selector) = selector {
+                    arguments.extend(["--island-id", selector]);
+                }
+                let parsed = Cli::try_parse_from(arguments)?;
+                let Command::Narrative { sub } = parsed.command else {
+                    panic!("narrative command expected");
+                };
+                let (base, worker) = data_wire_peer("200 OK", b"[]".to_vec(), Some(2));
+                narrative_command(&client, &base, sub).await?;
+                let request = worker.join().expect("narrative wire peer")?;
+                let target = request.split_whitespace().nth(1).expect("HTTP target");
+                let url = reqwest::Url::parse(&format!("{base}{target}"))?;
+                assert_eq!(url.path(), path);
+                let query: std::collections::BTreeMap<_, _> =
+                    url.query_pairs().into_owned().collect();
+                assert_eq!(query.get("run_id").map(String::as_str), Some(run_id));
+                assert_eq!(query.get("island_id").map(String::as_str), selector);
+                if operation == "search" {
+                    assert_eq!(query.get("q").map(String::as_str), Some("population"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn checkpoint_branch_cli_exposes_bounded_history_create_status_and_cancel() {
         let parsed = Cli::try_parse_from([
@@ -3217,6 +4472,7 @@ mod tests {
         let original = serde_json::json!({
             "checkpoint_id": "checkpoint-1", "branch_name": "food-treatment", "ticks": 2,
             "intervention": {"type": "ConfigPatch", "params": {"food_growth_rate": 0.0}},
+            "intervention_delay_ticks": 1,
             "idempotency_key": "branch-retry"
         });
         let mut bytes = serde_json::to_vec(&original)?;
@@ -3234,6 +4490,10 @@ mod tests {
             ("branch_name", serde_json::json!("../escape")),
             ("ticks", serde_json::json!(0)),
             ("ticks", serde_json::json!(MAX_CHECKPOINT_BRANCH_TICKS + 1)),
+            ("intervention_delay_ticks", serde_json::json!(2)),
+            ("intervention_delay_ticks", serde_json::json!(-1)),
+            ("intervention_delay_ticks", serde_json::json!(0.5)),
+            ("intervention_delay_ticks", serde_json::json!("1")),
             ("idempotency_key", serde_json::json!("  ")),
             ("interventon", serde_json::json!({})),
         ] {
@@ -3253,8 +4513,133 @@ mod tests {
             fs::write(&path, bytes)?;
             assert!(read_checkpoint_branch_request(&path, Some("retry")).is_err());
         }
+        let mut without_treatment = original;
+        without_treatment
+            .as_object_mut()
+            .unwrap()
+            .remove("intervention");
+        fs::write(&path, serde_json::to_vec(&without_treatment)?)?;
+        assert!(read_checkpoint_branch_request(&path, None).is_err());
         assert!(read_checkpoint_branch_request(directory.path(), None).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn experiment_cli_family_preserves_the_complete_requested_matrix() {
+        let parsed = Cli::try_parse_from([
+            "control",
+            "experiment",
+            "compare-family",
+            "study-1",
+            "--baseline",
+            "mlp",
+            "--challenger",
+            "dwraon,assembly",
+            "--metric",
+            "total_food,alive_agents",
+        ])
+        .expect("the complete family is one explicit CLI operation");
+        let Command::Experiment {
+            sub:
+                ExperimentSubcommand::CompareFamily {
+                    id,
+                    baseline,
+                    challengers,
+                    metrics,
+                },
+        } = parsed.command
+        else {
+            panic!("wrong command");
+        };
+        assert_eq!(id, "study-1");
+        assert_eq!(
+            experiment_family_body(&baseline, &challengers, &metrics).unwrap(),
+            serde_json::json!({
+                "baseline_variant": "mlp",
+                "challenger_variants": ["dwraon", "assembly"],
+                "metrics": ["total_food", "alive_agents"],
+            })
+        );
+        let repeated = Cli::try_parse_from([
+            "control",
+            "experiment",
+            "compare-family",
+            "study-1",
+            "--baseline",
+            "mlp",
+            "--challenger",
+            "dwraon",
+            "--challenger",
+            "assembly",
+            "--metric",
+            "total_food",
+            "--metric",
+            "alive_agents",
+        ])
+        .unwrap();
+        assert!(matches!(repeated.command, Command::Experiment {
+            sub: ExperimentSubcommand::CompareFamily { challengers, metrics, .. }
+        } if challengers == ["dwraon", "assembly"] && metrics == ["total_food", "alive_agents"]));
+        assert!(
+            Cli::try_parse_from([
+                "control",
+                "experiment",
+                "compare-family",
+                "study-1",
+                "--baseline",
+                "mlp",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "control",
+                "experiment",
+                "compare-family",
+                "study-1",
+                "--baseline",
+                "mlp",
+                "--challenger",
+                "dwraon",
+                "--metric",
+                "invented_fitness",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn experiment_cli_family_refuses_duplicate_or_oversized_families_before_http() {
+        let valid_metrics = vec!["total_food".to_owned()];
+        for challengers in [
+            Vec::new(),
+            vec!["baseline".into()],
+            vec!["food".into(), "food".into()],
+            vec![String::new()],
+            (0..=MAX_EXPERIMENT_COMPARISON_CHALLENGERS)
+                .map(|index| format!("arm-{index}"))
+                .collect(),
+        ] {
+            assert!(experiment_family_body("baseline", &challengers, &valid_metrics).is_err());
+        }
+        let challengers = vec!["food".to_owned()];
+        for metrics in [
+            Vec::new(),
+            vec!["total_food".into(), "total_food".into()],
+            vec!["invented_fitness".into()],
+        ] {
+            assert!(experiment_family_body("baseline", &challengers, &metrics).is_err());
+        }
+        assert!(experiment_family_body("", &challengers, &valid_metrics).is_err());
+        assert!(experiment_family_body(&"b".repeat(4096), &challengers, &valid_metrics).is_err());
+        let at_cap = (0..MAX_EXPERIMENT_COMPARISON_CHALLENGERS)
+            .map(|index| format!("arm-{index}"))
+            .collect::<Vec<_>>();
+        let all_metrics = EXPERIMENT_ENDPOINT_METRICS
+            .iter()
+            .map(|metric| (*metric).into())
+            .collect::<Vec<_>>();
+        assert!(experiment_family_body("baseline", &at_cap, &all_metrics).is_ok());
     }
 
     #[test]
@@ -3848,6 +5233,35 @@ mod tests {
         assert_eq!(comparison["mean_difference"], 0.0);
         assert_eq!(comparison["plan_digest"], completed["plan_digest"]);
         assert_eq!(comparison["descriptive_only"], false);
+        let family = experiment_request(
+            &client,
+            &server.base_url,
+            ExperimentSubcommand::CompareFamily {
+                id: "cli-study".into(),
+                baseline: "baseline".into(),
+                challengers: vec!["challenger".into()],
+                metrics: vec!["total_food".into(), "alive_agents".into()],
+            },
+            None,
+        )
+        .await?;
+        assert_eq!(family["schema_version"], 1);
+        assert_eq!(
+            family["challenger_variants"],
+            serde_json::json!(["challenger"])
+        );
+        assert_eq!(
+            family["metrics"],
+            serde_json::json!(["total_food", "alive_agents"])
+        );
+        assert_eq!(family["matched_seeds"], serde_json::json!([7, 11]));
+        assert_eq!(family["endpoint_tick"], 2);
+        assert_eq!(family["plan_digest"], completed["plan_digest"]);
+        assert_eq!(family["status_generation"], completed["generation"]);
+        assert_eq!(family["params"]["correction"], "benjamini_hochberg");
+        assert_eq!(family["comparisons"].as_array().unwrap().len(), 2);
+        assert_eq!(family["comparisons"][0]["metric"], "total_food");
+        assert_eq!(family["comparisons"][1]["metric"], "alive_agents");
         assert_completed_run_download(&client, &server, root.path(), &completed).await?;
         assert!(
             experiment_request(
@@ -4493,6 +5907,7 @@ mod tests {
                 "checkpoint_id": checkpoint.checkpoint_id,
                 "branch_name": "food-treatment", "ticks": 2,
                 "intervention": {"type": "ConfigPatch", "params": {"food_growth_rate": 0.0}},
+                "intervention_delay_ticks": 1,
                 "idempotency_key": "cli-branch-retry"
             }))?,
         )?;
@@ -4572,6 +5987,16 @@ mod tests {
         assert_eq!(report.checkpoint_tick, checkpoint.tick);
         assert_eq!(report.horizon_ticks, 2);
         assert_eq!(report.branch_reports.len(), 2);
+        let treatment = report
+            .branch_reports
+            .iter()
+            .find(|branch| branch.branch_id == "treatment")
+            .unwrap();
+        assert_eq!(treatment.command_applied_tick, Some(checkpoint.tick + 1));
+        assert_eq!(
+            treatment.first_divergence.as_ref().unwrap().tick,
+            checkpoint.tick + 2
+        );
         for branch in &report.branch_reports {
             assert_eq!(branch.terminal_sample.tick, completed.target_tick);
             assert!(branch.bundle_verified);
@@ -4991,6 +6416,453 @@ mod tests {
         }
     }
 
+    fn step_batch_fixture(phase: &str, completed: u64) -> Value {
+        serde_json::json!({
+            "batch_id": "sb1-0123456789abcdef-0000000000000001",
+            "session_id": "19",
+            "requested_count": 2,
+            "attempted_count": completed,
+            "admitted_count": completed,
+            "applied_count": completed,
+            "settled_count": completed,
+            "phase": phase,
+            "advancing": false,
+            "offset": 0,
+            "entries": [],
+        })
+    }
+
+    struct StepBatchOutput {
+        bytes: Vec<u8>,
+        identity_flushed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Write for StepBatchOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let text = String::from_utf8_lossy(&self.bytes);
+            if text.contains("sb1-0123456789abcdef-0000000000000001")
+                && text.contains("resume-step-batch")
+            {
+                self.identity_flushed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    fn step_batch_wire_peer(
+        replies: Vec<Value>,
+        identity_flushed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(String, std::thread::JoinHandle<Result<Vec<String>>>)> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || -> Result<Vec<String>> {
+            use std::io::BufRead;
+            let mut requests = Vec::new();
+            for body in replies {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                let mut reader = io::BufReader::new(stream.try_clone()?);
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line)? == 0 || request.len() > MAX_DATA_ERROR_BYTES {
+                        bail!("incomplete or excessive step batch request headers");
+                    }
+                    request.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if request
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains("/advance "))
+                {
+                    assert!(
+                        identity_flushed.load(std::sync::atomic::Ordering::SeqCst),
+                        "the recovery ID must reach flushed output before the first execution request"
+                    );
+                }
+                let size = request
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<u64>())
+                    })
+                    .transpose()?
+                    .unwrap_or(0);
+                if size > MAX_STEP_BATCH_PAGE_BYTES as u64 {
+                    bail!("excessive step batch request payload");
+                }
+                let mut payload = Vec::new();
+                reader.take(size).read_to_end(&mut payload)?;
+                request.push_str(std::str::from_utf8(&payload)?);
+                let encoded = serde_json::to_vec(&body)?;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    encoded.len(),
+                )?;
+                stream.write_all(&encoded)?;
+                stream.flush()?;
+                requests.push(request);
+            }
+            Ok(requests)
+        });
+        Ok((format!("http://{address}"), worker))
+    }
+
+    #[test]
+    fn step_batch_cli_preserves_positional_steps_and_exposes_exact_id_recovery() {
+        for arguments in [
+            vec!["control", "step", "2"],
+            vec!["control", "step", "--count", "2"],
+        ] {
+            let parsed = Cli::try_parse_from(arguments).unwrap();
+            let Command::Step {
+                count,
+                count_option,
+                wait_seconds,
+            } = parsed.command
+            else {
+                panic!("step command expected");
+            };
+            assert_eq!(count_option.or(count), Some(2));
+            assert_eq!(wait_seconds, 10);
+        }
+        assert!(Cli::try_parse_from(["control", "step", "2", "--count", "3"]).is_err());
+        for invalid in ["0", "301", "-1"] {
+            assert!(
+                Cli::try_parse_from([
+                    "control",
+                    "resume-step-batch",
+                    "saved-id",
+                    "--wait-seconds",
+                    invalid,
+                ])
+                .is_err()
+            );
+        }
+        let parsed = Cli::try_parse_from([
+            "control",
+            "lookup-step-batch",
+            "saved-id",
+            "--offset",
+            "31",
+            "--limit",
+            "1",
+        ])
+        .unwrap();
+        assert!(matches!(parsed.command,
+            Command::LookupStepBatch { id, offset: 31, limit: 1 } if id == "saved-id"));
+        assert!(
+            Cli::try_parse_from(["control", "lookup-step-batch", "saved-id", "--limit", "17",])
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_execution_flushes_identity_before_any_advance_and_keeps_reservation_key()
+    -> Result<()> {
+        let flushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut backpressure = step_batch_fixture("ready", 0);
+        backpressure["attempted_count"] = Value::from(1);
+        backpressure["entries"] = serde_json::json!([{
+            "index": 0, "command_id": "cmd-71", "submission_state": "not_admitted",
+            "observation_error": {
+                "code": "command_evidence_backpressure", "message": "no admission occurred",
+                "diagnostic_truncated": false,
+            },
+        }]);
+        let (base, peer) = step_batch_wire_peer(
+            vec![
+                step_batch_fixture("reserved", 0),
+                backpressure,
+                step_batch_fixture("ready", 1),
+                step_batch_fixture("complete", 2),
+            ],
+            Arc::clone(&flushed),
+        )?;
+        let mut output = StepBatchOutput {
+            bytes: Vec::new(),
+            identity_flushed: flushed,
+        };
+        create_and_drive_step_batch(
+            &Client::new(),
+            &base,
+            2,
+            Some("reserve-once"),
+            10,
+            &mut output,
+        )
+        .await?;
+        let requests = peer.join().expect("step batch peer joined")?;
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].starts_with("POST /api/control/step-batches HTTP/1.1\r\n"));
+        let (_, body) = requests[0].split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(body)?,
+            serde_json::json!({
+                "count": 2, "idempotency_key": "reserve-once",
+            })
+        );
+        for request in &requests[1..] {
+            assert!(request.starts_with(
+                "POST /api/control/step-batches/sb1-0123456789abcdef-0000000000000001/advance HTTP/1.1\r\n"
+            ));
+            assert!(request.ends_with("\r\n\r\n"));
+            assert!(!request.contains("reserve-once"));
+        }
+        let text = String::from_utf8(output.bytes)?;
+        assert!(text.contains("resume-step-batch"));
+        assert!(text.contains("lookup-step-batch"));
+        assert!(text.contains("\"applied_count\": 2"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_unknown_or_indeterminate_identity_never_creates_a_replacement() -> Result<()> {
+        let id = "sb1-0123456789abcdef-0000000000000001";
+        let mut uncertain = step_batch_fixture("indeterminate", 0);
+        uncertain["attempted_count"] = Value::from(1);
+        uncertain["entries"] = serde_json::json!([{
+            "index": 0, "command_id": "cmd-71", "submission_state": "indeterminate",
+            "observation_error": {
+                "code": "owner_timeout", "message": "admission response was lost",
+                "diagnostic_truncated": false,
+            },
+        }]);
+        for (status, body, expected) in [
+            (
+                "404 Not Found",
+                serde_json::json!({"message": "unknown batch scope"}),
+                "404",
+            ),
+            (
+                "200 OK",
+                uncertain,
+                "owner_timeout: admission response was lost",
+            ),
+        ] {
+            let bytes = serde_json::to_vec(&body)?;
+            let (base, peer) = data_wire_peer(status, bytes.clone(), Some(bytes.len()));
+            let mut output = Vec::new();
+            let error = drive_step_batch(
+                &Client::new(),
+                &base,
+                id,
+                step_batch_deadline(10)?,
+                None,
+                &mut output,
+            )
+            .await
+            .expect_err("the existing batch cannot be replaced");
+            assert!(format!("{error:#}").contains(expected));
+            let request = peer.join().expect("batch refusal peer joined")?;
+            assert!(request.starts_with(&format!(
+                "POST /api/control/step-batches/{id}/advance HTTP/1.1\r\n"
+            )));
+            assert!(request.ends_with("\r\n\r\n"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_completion_requires_observed_applications_and_both_failure_axes_survive() {
+        let mut value = step_batch_fixture("complete", 2);
+        value["applied_count"] = Value::from(1);
+        let incomplete: StepBatchDto = serde_json::from_value(value).unwrap();
+        assert!(validate_step_batch_observation(&incomplete, &incomplete.batch_id).is_err());
+
+        let mut value = step_batch_fixture("stopped", 0);
+        value["attempted_count"] = Value::from(1);
+        value["admitted_count"] = Value::from(1);
+        value["settled_count"] = Value::from(1);
+        value["entries"] = serde_json::json!([{
+            "index": 0, "command_id": "cmd-71", "submission_state": "observed",
+            "receipt": {
+                "command_id": "cmd-71", "admission_sequence": 5,
+                "application_state": "failed", "journal_state": "failed",
+                "application_failure": {"code":"world_step", "message":"sensing failed", "diagnostic_truncated":false},
+                "journal_failure": {"code":"disk_full", "message":"journal failed", "diagnostic_truncated":false},
+                "control_revision": 7, "scientific_revision": 11, "config_revision": 3,
+            },
+        }]);
+        let stopped: StepBatchDto = serde_json::from_value(value).unwrap();
+        let message = check_step_batch_receipts(&stopped).unwrap_err().to_string();
+        assert!(message.contains("application failed: world_step: sensing failed"));
+        assert!(message.contains("journal failed: disk_full: journal failed"));
+    }
+
+    #[tokio::test]
+    async fn batch_http_deadline_also_bounds_a_stalled_response_body() -> Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let worker = std::thread::spawn(move || -> Result<()> {
+            use std::io::BufRead;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut reader = io::BufReader::new(stream.try_clone()?);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line)? == 0 {
+                    bail!("request headers missing");
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")?;
+            stream.flush()?;
+            std::thread::sleep(Duration::from_secs(1));
+            Ok(())
+        });
+        let error = step_batch_response(
+            Client::new().get(format!("http://{address}")),
+            Instant::now() + Duration::from_millis(200),
+        )
+        .await
+        .expect_err("body reading must share the overall deadline");
+        assert!(error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+        }));
+        worker.join().expect("stalled peer joined")?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_lookup_reads_only_the_requested_receipt_page() -> Result<()> {
+        let mut value = step_batch_fixture("complete", 2);
+        value["offset"] = Value::from(1);
+        let bytes = serde_json::to_vec(&value)?;
+        let (base, peer) = data_wire_peer("200 OK", bytes.clone(), Some(bytes.len()));
+        let id = value["batch_id"].as_str().unwrap();
+        lookup_step_batch_command(&Client::new(), &format!("{base}/prefix"), id, 1, 1).await?;
+        let request = peer.join().expect("lookup peer joined")?;
+        assert!(request.starts_with(&format!(
+            "GET /prefix/api/control/step-batches/{id}?offset=1&limit=1 HTTP/1.1\r\n"
+        )));
+        Ok(())
+    }
+
+    fn owner_receipt_for_cli(application_state: &str, journal_state: &str) -> CommandStatusDto {
+        serde_json::from_value(serde_json::json!({
+            "command_id": "cmd-71",
+            "admission_sequence": 5,
+            "application_state": application_state,
+            "journal_state": journal_state,
+            "control_revision": 7,
+            "scientific_revision": 11,
+            "config_revision": 3,
+        }))
+        .expect("complete owner receipt fixture")
+    }
+
+    #[test]
+    fn receipt_checks_allow_pending_and_successful_owner_outcomes() {
+        for (application, journal) in [
+            ("admitted", "pending"),
+            ("applied", "pending"),
+            ("applied", "committed_volatile"),
+            ("applied", "durable"),
+        ] {
+            let mut receipt = owner_receipt_for_cli(application, journal);
+            if application == "applied" {
+                receipt.applied_tick = Some(41);
+            }
+            assert!(check_command_receipt("step", &receipt).is_ok());
+        }
+    }
+
+    #[test]
+    fn receipt_checks_keep_applied_boundary_when_only_journal_failed() {
+        let mut receipt = owner_receipt_for_cli("applied", "failed");
+        receipt.applied_tick = Some(41);
+        receipt.journal_failure = Some(scriptbots_app::control::CommandFailureDto {
+            code: "disk_full".into(),
+            message: "the journal could not commit".into(),
+            diagnostic_truncated: false,
+        });
+        let message = check_command_receipt("step", &receipt)
+            .expect_err("journal failure must fail the CLI")
+            .to_string();
+        assert!(message.contains("application=applied, journal=failed"));
+        assert!(message.contains("applied at tick 41 (control 7, scientific 11, config 3)"));
+        assert!(message.contains("journal failed: disk_full: the journal could not commit"));
+        assert!(!message.contains("application failed"));
+    }
+
+    #[test]
+    fn receipt_checks_preserve_both_failures_and_owner_rejection() {
+        let mut receipt = owner_receipt_for_cli("failed", "failed");
+        receipt.application_failure = Some(scriptbots_app::control::CommandFailureDto {
+            code: "science_refused".into(),
+            message: "transition incomplete".into(),
+            diagnostic_truncated: true,
+        });
+        receipt.journal_failure = Some(scriptbots_app::control::CommandFailureDto {
+            code: "disk_full".into(),
+            message: "journal unavailable".into(),
+            diagnostic_truncated: false,
+        });
+        let message = check_command_receipt("step", &receipt)
+            .expect_err("both failures must fail the CLI")
+            .to_string();
+        assert!(message.contains(
+            "application failed: science_refused: transition incomplete [diagnostic truncated]"
+        ));
+        assert!(message.contains("journal failed: disk_full: journal unavailable"));
+        assert!(!message.contains("applied at tick"));
+
+        let mut rejected = owner_receipt_for_cli("rejected", "committed_volatile");
+        rejected.rejection_reason = Some(serde_json::json!({
+            "code": "config_revision_conflict", "expected": 2, "actual": 3,
+        }));
+        let message = check_command_receipt("patch", &rejected)
+            .expect_err("owner rejection must fail the CLI")
+            .to_string();
+        assert!(message.contains("application rejected:"));
+        assert!(message.contains("config_revision_conflict"));
+        assert!(message.contains("\"expected\":2"));
+        assert!(message.contains("\"actual\":3"));
+    }
+
     /// The CLI must recover the pollable id from a real receipt body.
     ///
     /// This is what closes the loop: the CLI already shipped `status <id>`
@@ -5345,8 +7217,15 @@ mod tests {
         let bytes_before = fs::read(database)?;
         let ledger_before = read_ledger(database)?;
 
-        let error = export_command(ExportKind::Metrics, database.to_path_buf(), output, None)
-            .expect_err("an export destination aliasing the database must be rejected");
+        let error = export_command(
+            ExportKind::Metrics,
+            database.to_path_buf(),
+            output,
+            None,
+            None,
+            None,
+        )
+        .expect_err("an export destination aliasing the database must be rejected");
         let rendered = format!("{error:#}");
         assert!(
             rendered.contains("refusing to export CSV"),
@@ -5373,40 +7252,256 @@ mod tests {
             database.clone(),
             full_export.clone(),
             None,
+            None,
+            None,
         )?;
+        let reader = StorageReader::open(database.to_str().context("fixture database path")?)?;
+        let run_id = reader.run_id().to_string();
+        reader.close()?;
         export_command(
             ExportKind::Metrics,
             database,
             limited_export.clone(),
             Some(4),
+            None,
+            None,
         )?;
 
         let (header, rows) = read_csv(&full_export)?;
-        assert_eq!(header, ["tick", "name", "value"]);
+        assert_eq!(header, ["run_id", "island_id", "tick", "name", "value"]);
         assert_eq!(
             rows,
             [
-                ["10", "alpha", "10.125000"],
-                ["10", "zeta", "10.875000"],
-                ["20", "alpha", "20.125000"],
-                ["20", "zeta", "20.875000"],
-                ["30", "alpha", "30.125000"],
-                ["30", "zeta", "30.875000"],
+                [run_id.as_str(), "0", "10", "alpha", "10.125000"],
+                [run_id.as_str(), "0", "10", "zeta", "10.875000"],
+                [run_id.as_str(), "0", "20", "alpha", "20.125000"],
+                [run_id.as_str(), "0", "20", "zeta", "20.875000"],
+                [run_id.as_str(), "0", "30", "alpha", "30.125000"],
+                [run_id.as_str(), "0", "30", "zeta", "30.875000"],
             ]
         );
 
         let (header, rows) = read_csv(&limited_export)?;
-        assert_eq!(header, ["tick", "name", "value"]);
+        assert_eq!(header, ["run_id", "island_id", "tick", "name", "value"]);
         assert_eq!(
             rows,
             [
-                ["20", "alpha", "20.125000"],
-                ["20", "zeta", "20.875000"],
-                ["30", "alpha", "30.125000"],
-                ["30", "zeta", "30.875000"],
+                [run_id.as_str(), "0", "20", "alpha", "20.125000"],
+                [run_id.as_str(), "0", "20", "zeta", "20.875000"],
+                [run_id.as_str(), "0", "30", "alpha", "30.125000"],
+                [run_id.as_str(), "0", "30", "zeta", "30.875000"],
             ]
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn metrics_export_selects_run_and_island_before_limiting_rows() -> Result<()> {
+        fn metric_batch(tick: u64, value: f64) -> PersistenceBatch {
+            PersistenceBatch {
+                summary: TickSummary {
+                    tick: Tick(tick),
+                    agent_count: 0,
+                    births: 0,
+                    deaths: 0,
+                    total_energy: 0.0,
+                    average_energy: 0.0,
+                    average_health: 0.0,
+                    max_age: 0,
+                    spike_hits: 0,
+                },
+                epoch: 1,
+                closed: false,
+                metrics: vec![MetricSample::new("probe", value)],
+                events: Vec::new(),
+                agents: Vec::new(),
+                births: Vec::new(),
+                deaths: Vec::new(),
+                replay_events: Vec::new(),
+                narrative_events: Vec::new(),
+                genomes: Vec::new(),
+            }
+        }
+
+        let directory = tempdir()?;
+        let database = directory.path().join("island-runs.sqlite");
+        let path = database.to_str().context("fixture path")?;
+        let first_run = RunId::new(201);
+        let second_run = RunId::new(202);
+        let mut storage = Storage::create_new_file_for_run(
+            path,
+            scriptbots_storage::RunManifestRecord::unattributed(first_run),
+        )?;
+        for tick in 1_u32..=3 {
+            let zero = metric_batch(u64::from(tick), f64::from(tick));
+            let seven = metric_batch(u64::from(tick), 100.0 + f64::from(tick));
+            storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+        }
+        storage.persist_for_island(&metric_batch(9, 9.0), IslandId(0))?;
+        storage.close()?;
+        let mut storage = Storage::append_run(
+            path,
+            scriptbots_storage::RunManifestRecord::unattributed(second_run),
+        )?;
+        storage.persist_for_island(&metric_batch(3, 900.0), IslandId(7))?;
+        storage.close()?;
+
+        // Default scope still refuses older foreign-island evidence even when a one-row
+        // page would contain only island zero. Explicit selection is required.
+        for run_id in [first_run, second_run] {
+            let out = directory
+                .path()
+                .join(format!("{run_id}-unscoped-ticks.csv"));
+            let error = export_command(
+                ExportKind::Ticks,
+                database.clone(),
+                out.clone(),
+                Some(1),
+                Some(run_id),
+                None,
+            )
+            .expect_err("tick CSV cannot represent multiple or nonzero islands");
+            assert!(format!("{error:#}").contains("recent_ticks.island_scope"));
+            assert!(!out.exists(), "refused tick CSV must not be published");
+        }
+
+        for (run_id, island, expected) in [
+            (first_run, 7, vec![(2, "102.000000"), (3, "103.000000")]),
+            (first_run, 0, vec![(3, "3.000000"), (9, "9.000000")]),
+            (second_run, 7, vec![(3, "900.000000")]),
+        ] {
+            let out = directory.path().join(format!("{run_id}-{island}.csv"));
+            export_command(
+                ExportKind::Metrics,
+                database.clone(),
+                out.clone(),
+                Some(2),
+                Some(run_id),
+                Some(IslandId(island)),
+            )?;
+            let (header, rows) = read_csv(&out)?;
+            assert_eq!(header, ["run_id", "island_id", "tick", "name", "value"]);
+            let expected: Vec<Vec<String>> = expected
+                .into_iter()
+                .map(|(tick, value)| {
+                    vec![
+                        run_id.to_string(),
+                        island.to_string(),
+                        tick.to_string(),
+                        "probe".to_owned(),
+                        value.to_owned(),
+                    ]
+                })
+                .collect();
+            assert_eq!(rows, expected);
+        }
+
+        for (label, run_id, island) in [
+            ("ambiguous-run", None, Some(IslandId(7))),
+            ("ambiguous-island", Some(first_run), None),
+            ("missing-run", Some(RunId::new(303)), Some(IslandId(7))),
+            ("missing-island", Some(first_run), Some(IslandId(6))),
+            ("absent-zero", Some(second_run), Some(IslandId(0))),
+        ] {
+            let out = directory.path().join(format!("{label}.csv"));
+            assert!(
+                export_command(
+                    ExportKind::Metrics,
+                    database.clone(),
+                    out.clone(),
+                    Some(1),
+                    run_id,
+                    island,
+                )
+                .is_err(),
+                "{label} must refuse"
+            );
+            assert!(!out.exists(), "refusal must not publish {label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scalar_exports_accept_exact_scope_and_reject_invalid_selectors() -> Result<()> {
+        let run_id = RunId::new(201).to_string();
+        for kind in ["metrics", "ticks"] {
+            for island in ["0", "4294967295"] {
+                let parsed = Cli::try_parse_from([
+                    "scriptbots-control",
+                    "export",
+                    kind,
+                    "--db",
+                    "run.sqlite",
+                    "--out",
+                    "rows.csv",
+                    "--run-id",
+                    &run_id,
+                    "--island-id",
+                    island,
+                ])?;
+                assert!(matches!(parsed.command, Command::Export {
+                    run_id: Some(id), island_id: Some(selected), ..
+                } if id == RunId::new(201) && selected.to_string() == island));
+            }
+            for raw in ["-1", "4294967296", "all"] {
+                assert!(
+                    Cli::try_parse_from([
+                        "scriptbots-control",
+                        "export",
+                        kind,
+                        "--db",
+                        "run.sqlite",
+                        "--out",
+                        "rows.csv",
+                        "--island-id",
+                        raw,
+                    ])
+                    .is_err()
+                );
+            }
+            for raw in ["201", "000000000000000000000000000000C9", "not-a-run"] {
+                assert!(
+                    Cli::try_parse_from([
+                        "scriptbots-control",
+                        "export",
+                        kind,
+                        "--db",
+                        "run.sqlite",
+                        "--out",
+                        "rows.csv",
+                        "--run-id",
+                        raw,
+                    ])
+                    .is_err()
+                );
+            }
+        }
+        let directory = tempdir()?;
+        let missing = directory.path().join("missing.sqlite");
+        let out = directory.path().join("refused.csv");
+        let error = export_command(
+            ExportKind::DomainEvents,
+            missing.clone(),
+            out.clone(),
+            None,
+            None,
+            Some(IslandId(0)),
+        )
+        .expect_err("a domain-event export must not silently ignore the island selector");
+        assert!(error.to_string().contains("only for metrics and ticks"));
+        let error = export_command(
+            ExportKind::Metrics,
+            missing.clone(),
+            out.clone(),
+            None,
+            Some(RunId::new(0)),
+            None,
+        )
+        .expect_err("zero is not a durable run identity");
+        assert!(error.to_string().contains("nonzero"));
+        assert!(!missing.exists());
+        assert!(!out.exists());
         Ok(())
     }
 
@@ -5425,13 +7520,27 @@ mod tests {
             database.clone(),
             full_export.clone(),
             None,
+            None,
+            None,
         )?;
-        export_command(ExportKind::Ticks, database, limited_export.clone(), Some(2))?;
+        let reader = StorageReader::open(database.to_str().context("fixture database path")?)?;
+        let run_id = reader.run_id().to_string();
+        reader.close()?;
+        export_command(
+            ExportKind::Ticks,
+            database,
+            limited_export.clone(),
+            Some(2),
+            None,
+            None,
+        )?;
 
         let (header, rows) = read_csv(&full_export)?;
         assert_eq!(
             header,
             [
+                "run_id",
+                "island_id",
                 "tick",
                 "epoch",
                 "closed",
@@ -5447,6 +7556,8 @@ mod tests {
             rows,
             [
                 [
+                    run_id.as_str(),
+                    "0",
                     "10",
                     "1",
                     "false",
@@ -5458,6 +7569,8 @@ mod tests {
                     "0.500000",
                 ],
                 [
+                    run_id.as_str(),
+                    "0",
                     "20",
                     "2",
                     "false",
@@ -5469,6 +7582,8 @@ mod tests {
                     "0.750000",
                 ],
                 [
+                    run_id.as_str(),
+                    "0",
                     "30",
                     "3",
                     "true",
@@ -5483,11 +7598,106 @@ mod tests {
         );
 
         let (header, rows) = read_csv(&limited_export)?;
-        assert_eq!(header[0], "tick");
+        assert_eq!(header[2], "tick");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0][0], "20");
-        assert_eq!(rows[1][0], "30");
+        assert_eq!(rows[0][0], run_id);
+        assert_eq!(rows[0][1], "0");
+        assert_eq!(rows[0][2], "20");
+        assert_eq!(rows[1][0], run_id);
+        assert_eq!(rows[1][1], "0");
+        assert_eq!(rows[1][2], "30");
 
+        Ok(())
+    }
+
+    #[test]
+    fn tick_export_filters_run_and_island_before_selecting_its_window() -> Result<()> {
+        let directory = tempdir()?;
+        let database = directory.path().join("island-ticks.sqlite");
+        let path = database.to_str().context("fixture database path")?;
+        let first_run = RunId::new(501);
+        let second_run = RunId::new(502);
+        let mut storage = Storage::create_new_file_for_run(
+            path,
+            scriptbots_storage::RunManifestRecord::unattributed(first_run),
+        )?;
+        for tick in [10, 20, 30] {
+            let zero = fixture_batch(tick);
+            let mut seven = fixture_batch(tick);
+            seven.summary.agent_count += 1_000;
+            seven.summary.total_energy += 1_000.0;
+            storage.persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])?;
+        }
+        storage.close()?;
+        let mut storage = Storage::append_run(
+            path,
+            scriptbots_storage::RunManifestRecord::unattributed(second_run),
+        )?;
+        let mut other = fixture_batch(20);
+        other.summary.agent_count = 9_999;
+        other.summary.total_energy = 5_000.0;
+        storage.persist_for_island(&other, IslandId(7))?;
+        storage.close()?;
+
+        for (run, island, expected) in [
+            (
+                first_run,
+                0,
+                vec![("20", "22", "20.500000"), ("30", "32", "30.500000")],
+            ),
+            (
+                first_run,
+                7,
+                vec![("20", "1022", "1020.500000"), ("30", "1032", "1030.500000")],
+            ),
+            (second_run, 7, vec![("20", "9999", "5000.000000")]),
+        ] {
+            let out = directory.path().join(format!("ticks-{run}-{island}.csv"));
+            export_command(
+                ExportKind::Ticks,
+                database.clone(),
+                out.clone(),
+                Some(2),
+                Some(run),
+                Some(IslandId(island)),
+            )?;
+            let (header, rows) = read_csv(&out)?;
+            assert_eq!(header.len(), 11);
+            assert_eq!(&header[..3], ["run_id", "island_id", "tick"]);
+            assert_eq!(rows.len(), expected.len());
+            for (row, (tick, population, energy)) in rows.iter().zip(expected) {
+                assert_eq!(row[0], run.to_string());
+                assert_eq!(row[1], island.to_string());
+                assert_eq!(row[2], tick);
+                assert_eq!(row[5], population);
+                assert_eq!(row[8], energy);
+            }
+        }
+        for (label, run, island) in [
+            ("ambiguous-run", None, Some(IslandId(7))),
+            ("ambiguous-island", Some(first_run), None),
+            ("unknown-island", Some(first_run), Some(IslandId(8))),
+            ("unknown-run", Some(RunId::new(503)), Some(IslandId(7))),
+            ("missing-zero", Some(second_run), Some(IslandId(0))),
+        ] {
+            let out = directory.path().join(format!("{label}.csv"));
+            assert!(
+                export_command(
+                    ExportKind::Ticks,
+                    database.clone(),
+                    out.clone(),
+                    Some(1),
+                    run,
+                    island,
+                )
+                .is_err(),
+                "{label} must refuse"
+            );
+            assert!(
+                !out.exists(),
+                "refused tick export must not publish {label}"
+            );
+        }
         Ok(())
     }
 
@@ -5543,8 +7753,15 @@ mod tests {
         }
         fs::write(&output, b"existing export must survive")?;
 
-        let error = export_command(ExportKind::Metrics, database, output.clone(), None)
-            .expect_err("an existing export path must be rejected");
+        let error = export_command(
+            ExportKind::Metrics,
+            database,
+            output.clone(),
+            None,
+            None,
+            None,
+        )
+        .expect_err("an existing export path must be rejected");
         assert!(format!("{error:#}").contains("exports require a new path"));
         assert_eq!(fs::read(&output)?, b"existing export must survive");
         Ok(())
@@ -5592,8 +7809,15 @@ mod tests {
         let database = directory.path().join("missing.sqlite");
         let output = directory.path().join("metrics.csv");
 
-        let error = export_command(ExportKind::Metrics, database, output.clone(), Some(0))
-            .expect_err("--last 0 must be rejected");
+        let error = export_command(
+            ExportKind::Metrics,
+            database,
+            output.clone(),
+            Some(0),
+            None,
+            None,
+        )
+        .expect_err("--last 0 must be rejected");
 
         assert_eq!(
             error.to_string(),
@@ -5609,8 +7833,15 @@ mod tests {
         let database = directory.path().join("missing.sqlite");
         let output = directory.path().join("ticks.csv");
 
-        let error = export_command(ExportKind::Ticks, database.clone(), output.clone(), None)
-            .expect_err("a missing database must not be created by a read-only export");
+        let error = export_command(
+            ExportKind::Ticks,
+            database.clone(),
+            output.clone(),
+            None,
+            None,
+            None,
+        )
+        .expect_err("a missing database must not be created by a read-only export");
         let rendered = format!("{error:#}");
 
         assert!(

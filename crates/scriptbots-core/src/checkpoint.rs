@@ -8,8 +8,9 @@
 //! configuration-audit revision, UI selection, mutation-log prose, chart history, narrative
 //! history, or renderer state. The separate [`WorldHostCheckpointV1`] companion carries
 //! core-owned auxiliary science and observational continuity for the runtime's full host
-//! artifact; it does not
-//! change the science-only wire contract or reconstruct storage ownership.
+//! artifact. Imported map state, non-fitness selection history, and the communication-scrambling
+//! RNG require that companion; standalone capture and restore refuse to silently drop them.
+//! The companion does not change the science-only wire contract or reconstruct storage ownership.
 //! Keeping that boundary explicit prevents a core round trip from being advertised as a storage
 //! or application recovery feature.
 
@@ -50,7 +51,7 @@ use thiserror::Error;
 
 /// Strict schema carried by the first world checkpoint envelope.
 pub const WORLD_CHECKPOINT_V1_SCHEMA: &str = "scriptbots.world-checkpoint.v1.3";
-/// Codec revision for [`WorldCheckpointV1`].
+/// Codec revision for legacy and differential-drive [`WorldCheckpointV1`] data.
 ///
 /// Any serialized field or variant layout, nested live DTO layout, or canonicalization change
 /// requires a codec bump. A change to future-state coverage or field meaning requires a new
@@ -60,6 +61,8 @@ pub const WORLD_CHECKPOINT_V1_SCHEMA: &str = "scriptbots.world-checkpoint.v1.3";
 // omissions left holes in the positional payload; the science-state coverage is unchanged.
 pub const WORLD_CHECKPOINT_V1_CODEC_VERSION: u16 = 8;
 const WORLD_CHECKPOINT_V1_CODEC: &str = "postcard+blake3-v8";
+const SOLID_WORLD_CHECKPOINT_CODEC_VERSION: u16 = 9;
+const SOLID_WORLD_CHECKPOINT_CODEC: &str = "postcard+blake3-v9";
 
 /// Maximum complete checkpoint wire accepted by the decoder.
 ///
@@ -207,6 +210,24 @@ impl WorldHostCheckpointV1 {
     #[must_use]
     pub const fn persistence_discarded_records_at(&self) -> Option<Tick> {
         self.persistence_discarded_records_at
+    }
+
+    /// Whether the paired science component can restore without this companion.
+    ///
+    /// Enabled archive features and retained behavioral statistics require the full artifact,
+    /// even after an operator has disabled the archive or returned to Fitness selection.
+    /// The science component alone cannot reveal history it does not serialize.
+    pub fn validate_standalone_projection(
+        &self,
+        science: &WorldCheckpointV1,
+    ) -> Result<(), WorldCheckpointError> {
+        self.validate(science)?;
+        science.validate_standalone_restore()?;
+        ensure_standalone_checkpoint_features(
+            &self.config,
+            science.state.map_metadata.is_some() || self.temperature.is_some(),
+            self.archive.is_some() || !self.agent_stats.is_empty() || self.novelty_state.is_some(),
+        )
     }
 
     /// Validate this companion against its independently validated science checkpoint.
@@ -717,6 +738,14 @@ pub enum WorldCheckpointError {
         /// Human-readable description of the violated invariant.
         detail: String,
     },
+    /// A future-affecting feature needs state carried only by the full host companion.
+    #[error(
+        "science-only checkpoint cannot preserve {feature}; capture and restore the full host checkpoint with its continuity companion"
+    )]
+    RequiresHostContinuity {
+        /// Feature whose continuation state is outside the standalone science format.
+        feature: &'static str,
+    },
     /// Core checkpoint capture does not own or reconstruct persistence sessions.
     #[error(
         "checkpoint capture requires persistence_interval=0; found {persistence_interval} (product persistence/resume belongs to the later runtime replay layer)"
@@ -802,6 +831,28 @@ pub enum WorldCheckpointError {
     /// The embedded V1.6 source digest violated its own contract.
     #[error(transparent)]
     DigestContract(#[from] WorldDigestV1ContractError),
+}
+
+const fn ensure_standalone_checkpoint_features(
+    config: &ScriptBotsConfig,
+    has_map_state: bool,
+    has_quality_diversity_history: bool,
+) -> Result<(), WorldCheckpointError> {
+    let feature = if has_map_state {
+        "imported map state"
+    } else if !matches!(
+        config.selection_mode,
+        crate::EvolutionSelectionMode::Fitness
+    ) {
+        "selection history"
+    } else if config.communication_scramble {
+        "communication scrambling RNG"
+    } else if config.archive_enabled || has_quality_diversity_history {
+        "quality-diversity history"
+    } else {
+        return Ok(());
+    };
+    Err(WorldCheckpointError::RequiresHostContinuity { feature })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1121,10 +1172,18 @@ impl WorldCheckpointV1 {
                 maximum: MAX_WORLD_CHECKPOINT_PAYLOAD_BYTES,
             });
         }
+        let (codec_version, codec) = if self.state.config.locomotion_model.has_solid_contacts() {
+            (
+                SOLID_WORLD_CHECKPOINT_CODEC_VERSION,
+                SOLID_WORLD_CHECKPOINT_CODEC,
+            )
+        } else {
+            (WORLD_CHECKPOINT_V1_CODEC_VERSION, WORLD_CHECKPOINT_V1_CODEC)
+        };
         let wire = WorldCheckpointWireV1 {
             schema: WORLD_CHECKPOINT_V1_SCHEMA.to_owned(),
-            codec_version: WORLD_CHECKPOINT_V1_CODEC_VERSION,
-            codec: WORLD_CHECKPOINT_V1_CODEC.to_owned(),
+            codec_version,
+            codec: codec.to_owned(),
             payload_blake3: *blake3::hash(&payload).as_bytes(),
             payload,
         };
@@ -1169,16 +1228,20 @@ impl WorldCheckpointV1 {
                 expected: WORLD_CHECKPOINT_V1_SCHEMA,
             });
         }
-        if wire.codec_version != WORLD_CHECKPOINT_V1_CODEC_VERSION {
-            return Err(WorldCheckpointError::CodecVersion {
-                found: wire.codec_version,
-                expected: WORLD_CHECKPOINT_V1_CODEC_VERSION,
-            });
-        }
-        if wire.codec != WORLD_CHECKPOINT_V1_CODEC {
+        let expected_codec = match wire.codec_version {
+            WORLD_CHECKPOINT_V1_CODEC_VERSION => WORLD_CHECKPOINT_V1_CODEC,
+            SOLID_WORLD_CHECKPOINT_CODEC_VERSION => SOLID_WORLD_CHECKPOINT_CODEC,
+            found => {
+                return Err(WorldCheckpointError::CodecVersion {
+                    found,
+                    expected: WORLD_CHECKPOINT_V1_CODEC_VERSION,
+                });
+            }
+        };
+        if wire.codec != expected_codec {
             return Err(WorldCheckpointError::CodecIdentity {
                 found: wire.codec,
-                expected: WORLD_CHECKPOINT_V1_CODEC,
+                expected: expected_codec,
             });
         }
         if *blake3::hash(&wire.payload).as_bytes() != wire.payload_blake3 {
@@ -1200,6 +1263,14 @@ impl WorldCheckpointV1 {
                     detail: error.to_string(),
                 }
             })?;
+        if state.config.locomotion_model.has_solid_contacts()
+            != (wire.codec_version == SOLID_WORLD_CHECKPOINT_CODEC_VERSION)
+        {
+            return contract_error(
+                "config.locomotion_model",
+                "the movement model does not match the checkpoint codec",
+            );
+        }
         if !trailing.is_empty() {
             return Err(WorldCheckpointError::TrailingBytes {
                 layer: "payload",
@@ -1243,6 +1314,34 @@ impl WorldCheckpointV1 {
     #[must_use]
     pub const fn config(&self) -> &ScriptBotsConfig {
         &self.state.config
+    }
+
+    /// Validate the data contract and whether this component can restore without a host companion.
+    ///
+    /// Components embedded in full host artifacts still encode and decode normally when their
+    /// omitted auxiliary science requires [`WorldState::restore_host_checkpoint_v1`]. Executable
+    /// brain-registry compatibility is checked separately at the actual restore boundary.
+    pub fn validate_standalone_restore(&self) -> Result<(), WorldCheckpointError> {
+        self.validate_contract()?;
+        ensure_standalone_checkpoint_features(
+            &self.state.config,
+            self.state.map_metadata.is_some(),
+            false,
+        )?;
+        // Painting can retain effective fertility that cannot be reconstructed from the
+        // terrain and configuration alone. The full host companion carries those profiles;
+        // a standalone component must refuse before it advertises a restorable artifact.
+        let terrain = self.state.terrain.restore()?;
+        let profiles = FoodCellProfile::compute(&self.state.config, &terrain);
+        let cadence = TickCadence::from_config(&self.state.config);
+        if crate::derived_transition_digest_v1(&cadence, &profiles)
+            != self.state.source_digest.derived_transition
+        {
+            return Err(WorldCheckpointError::RequiresHostContinuity {
+                feature: "derived transition state",
+            });
+        }
+        Ok(())
     }
 
     /// Complete data-only registry recipe the host must reproduce before restoration.
@@ -1335,6 +1434,15 @@ impl WorldCheckpointV1 {
         }
         validate_environment_checkpoint(state)?;
         validate_agent_checkpoint(state)?;
+        if !WorldState::solid_spawn_layout(
+            &state.config,
+            state.agents.iter().map(|agent| agent.data.position),
+        ) {
+            return contract_error(
+                "agents.position",
+                "solid creature bodies overlap or leave the world",
+            );
+        }
         validate_agent_rng_checkpoint(state)?;
         validate_origin_checkpoint(state)?;
         for (index, effect) in state.active_effects.iter().enumerate() {
@@ -1665,12 +1773,30 @@ impl WorldState {
         Ok(world)
     }
 
+    /// Restore complete science for detached observation without resuming a persistence owner.
+    ///
+    /// Saved-frame review and bounded historical reconstruction use the full auxiliary state,
+    /// but discard their own persistence output. Only the recording interval is normalized;
+    /// no configuration command, revision increment or derived-state refresh is invented.
+    /// This projection does not continue the captured owner's journal or admission authority.
+    pub fn restore_host_science_projection_v1(
+        science: &WorldCheckpointV1,
+        continuity: &WorldHostCheckpointV1,
+        registry: BrainRegistry,
+    ) -> Result<Self, WorldCheckpointError> {
+        let mut world = Self::restore_host_checkpoint_v1(science, continuity, registry)?;
+        world.config.persistence_interval = 0;
+        Ok(world)
+    }
+
     /// Capture a strict V1 checkpoint at a quiescent, persistence-disabled science boundary.
     ///
     /// Bound legacy runners are rejected because they have no versioned genome/evaluator-state
     /// reconstruction contract. Registered but unused legacy families may remain in a mixed
     /// roster because automatic selection becomes protocol-only once an admitted family exists.
     /// A legacy-only roster is rejected whenever automatic population construction is enabled.
+    /// Features whose future depends on the host companion require
+    /// [`Self::capture_host_checkpoint_parts_v1`] instead.
     pub fn checkpoint_v1(&self) -> Result<WorldCheckpointV1, WorldCheckpointError> {
         if self.config.persistence_interval != 0 {
             return Err(WorldCheckpointError::PersistenceEnabled {
@@ -1684,7 +1810,27 @@ impl WorldState {
                 found: self.persistence_boundary,
             });
         }
-        self.capture_checkpoint_inner(self.config.clone())
+        ensure_standalone_checkpoint_features(
+            &self.config,
+            self.map_metadata.is_some() || self.temperature.is_some(),
+            self.archive.is_some() || !self.agent_stats.is_empty() || self.novelty_state.is_some(),
+        )?;
+        let checkpoint = self.capture_checkpoint_inner(self.config.clone())?;
+        checkpoint.validate_standalone_restore()?;
+        Ok(checkpoint)
+    }
+
+    /// Capture the science component and required host continuity at one quiescent boundary.
+    ///
+    /// This preserves imported map scalars, selection history and communication RNG state that
+    /// the standalone science format cannot carry. Both parts must be retained and restored
+    /// together with [`Self::restore_host_checkpoint_v1`]. Capture never drains deferred output.
+    pub fn capture_host_checkpoint_parts_v1(
+        &self,
+    ) -> Result<(WorldCheckpointV1, WorldHostCheckpointV1), WorldCheckpointError> {
+        let science = self.capture_checkpoint_component_quiescent()?;
+        let continuity = self.capture_host_continuity_v1(&science)?;
+        Ok((science, continuity))
     }
 
     /// Capture a V1 checkpoint from a quiescent world whose persistence boundary is resolved.
@@ -1695,7 +1841,21 @@ impl WorldState {
     /// The captured checkpoint envelope contractually normalizes `config.persistence_interval` to 0
     /// so that restored worlds can be independently bound to a new persistence session via
     /// [`Self::bind_continuation_persistence`].
+    /// Features requiring auxiliary host science must use [`Self::capture_host_checkpoint_parts_v1`].
     pub fn capture_checkpoint_quiescent(&self) -> Result<WorldCheckpointV1, WorldCheckpointError> {
+        ensure_standalone_checkpoint_features(
+            &self.config,
+            self.map_metadata.is_some() || self.temperature.is_some(),
+            self.archive.is_some() || !self.agent_stats.is_empty() || self.novelty_state.is_some(),
+        )?;
+        let checkpoint = self.capture_checkpoint_component_quiescent()?;
+        checkpoint.validate_standalone_restore()?;
+        Ok(checkpoint)
+    }
+
+    fn capture_checkpoint_component_quiescent(
+        &self,
+    ) -> Result<WorldCheckpointV1, WorldCheckpointError> {
         let expected_boundary_open = PersistenceBoundaryStatus::Open { tick: self.tick };
         let expected_boundary_sealed = PersistenceBoundaryStatus::Sealed { tick: self.tick };
         if self.persistence_boundary != expected_boundary_open
@@ -1716,6 +1876,19 @@ impl WorldState {
         config: ScriptBotsConfig,
     ) -> Result<WorldCheckpointV1, WorldCheckpointError> {
         self.ensure_checkpoint_has_no_deferred_host_output()?;
+        if self.sense_provider.is_some() {
+            return contract_error(
+                "host.sense_provider",
+                "caller-installed executable sensing is not checkpoint data".to_owned(),
+            );
+        }
+        #[cfg(feature = "economy-faults")]
+        if self.resource_ledger.fault.is_some() {
+            return contract_error(
+                "host.resource_fault",
+                "injected economy fault cannot become continuation state".to_owned(),
+            );
+        }
         let source_digest = self.world_digest_v1()?;
 
         let mut ordered = self
@@ -1803,7 +1976,11 @@ impl WorldState {
         brain_registry: BrainRegistry,
         host_continuity: Option<&WorldHostCheckpointV1>,
     ) -> Result<Self, WorldCheckpointError> {
-        checkpoint.validate_contract()?;
+        if host_continuity.is_some() {
+            checkpoint.validate_contract()?;
+        } else {
+            checkpoint.validate_standalone_restore()?;
+        }
         let state = &checkpoint.state;
         let prepared_registry = brain_registry.checkpoint_v1();
         if prepared_registry != state.registry {
@@ -1830,6 +2007,7 @@ impl WorldState {
         // preallocating an imported host-history capacity would let a tiny checkpoint request an
         // enormous allocation even though history is intentionally outside this format.
         let mut construction_config = state.config.clone();
+        construction_config.locomotion_model = crate::LocomotionModel::Legacy;
         construction_config.world_width = construction_config.food_cell_size;
         construction_config.world_height = construction_config.food_cell_size;
         construction_config.history_capacity = 1;
@@ -2700,10 +2878,16 @@ fn validate_agent_checkpoint(state: &WorldCheckpointStateV1) -> Result<(), World
                         "genome provenance cannot originate after the checkpoint tick",
                     );
                 }
-                if genome.provenance().parents != saved.runtime.lineage {
+                // Whole-agent inheritance can include an incompatible body partner.
+                // Only the compatible brain-material contributors are in the envelope.
+                let [brain_primary, brain_secondary] = genome.provenance().parents;
+                let [body_primary, body_secondary] = saved.runtime.lineage;
+                if brain_primary != body_primary
+                    || brain_secondary.is_some_and(|uid| Some(uid) != body_secondary)
+                {
                     return contract_error(
                         format!("{path}.brain.genome.provenance.parents"),
-                        "genome provenance parents must match runtime lineage",
+                        "each brain-material parent must match its runtime lineage slot",
                     );
                 }
                 validate_lineage(
@@ -3657,6 +3841,379 @@ mod tests {
         );
     }
 
+    fn assert_requires_host_continuity<T>(
+        result: Result<T, WorldCheckpointError>,
+        expected: &'static str,
+    ) {
+        match result {
+            Err(WorldCheckpointError::RequiresHostContinuity { feature }) => {
+                assert_eq!(feature, expected);
+            }
+            Err(error) => panic!("expected host continuity refusal for {expected}: {error}"),
+            Ok(_) => panic!("standalone checkpoint unexpectedly accepted {expected}"),
+        }
+    }
+
+    #[test]
+    fn standalone_checkpoint_requires_host_history_and_communication_rng() {
+        for (selection_mode, communication_scramble, feature) in [
+            (
+                crate::EvolutionSelectionMode::Novelty,
+                false,
+                "selection history",
+            ),
+            (
+                crate::EvolutionSelectionMode::Curiosity { w: 0.5 },
+                false,
+                "selection history",
+            ),
+            (
+                crate::EvolutionSelectionMode::Fitness,
+                true,
+                "communication scrambling RNG",
+            ),
+        ] {
+            let (mut original, key) = world_with_checkpoint_family();
+            let mut config = original.config.clone();
+            config.reproduction_energy_threshold = f32::MAX;
+            config.archive_enabled = true;
+            config.archive_interval = 1;
+            config.archive_min_lifetime_ticks = 1;
+            config.selection_mode = selection_mode;
+            config.communication_mi_interval = 1;
+            config.communication_mi_window = 4;
+            config.communication_scramble = communication_scramble;
+            config.communication_scramble_seed = Some(0xc011_7105);
+            original
+                .apply_config_update(config)
+                .expect("actual auxiliary science configuration");
+            for _ in 0..2 {
+                let agent = original
+                    .try_spawn_agent(AgentData::default())
+                    .expect("actual protocol founder");
+                assert!(original.bind_agent_brain(agent, key).unwrap());
+            }
+            assert_requires_host_continuity(original.checkpoint_v1(), feature);
+            let scramble_before = original
+                .communication_scramble_stream
+                .as_ref()
+                .map(crate::SmallRngStream::state);
+
+            let mut source_session = original
+                .bind_persistence(Box::new(crate::NullPersistence))
+                .unwrap();
+            source_session
+                .step(&mut original)
+                .expect("advance actual auxiliary science state");
+            assert_eq!(original.agent_count(), 2);
+            assert_eq!(original.agent_stats.len(), 2);
+            assert_eq!(original.communication_emitted_history.len(), 1);
+            if communication_scramble {
+                assert_ne!(
+                    original
+                        .communication_scramble_stream
+                        .as_ref()
+                        .map(crate::SmallRngStream::state),
+                    scramble_before,
+                    "the source must consume the omitted scramble stream"
+                );
+            } else {
+                assert!(original.novelty_state.is_some());
+            }
+            assert_requires_host_continuity(original.capture_checkpoint_quiescent(), feature);
+
+            let (science, companion) = original
+                .capture_host_checkpoint_parts_v1()
+                .expect("full host capture retains auxiliary science");
+            let wire = science
+                .encode()
+                .expect("embedded science component encoding");
+            let decoded = WorldCheckpointV1::decode(&wire)
+                .expect("embedded science component remains a valid wire");
+            assert_requires_host_continuity(decoded.validate_standalone_restore(), feature);
+            assert_requires_host_continuity(
+                WorldState::restore_checkpoint_v1(&decoded, prepared_checkpoint_registry()),
+                feature,
+            );
+            let mut restored = WorldState::restore_host_checkpoint_v1(
+                &decoded,
+                &companion,
+                prepared_checkpoint_registry(),
+            )
+            .expect("full host continuation remains supported");
+            assert_host_auxiliary_state_equal(&original, &restored);
+            let mut restored_session = restored
+                .bind_persistence(Box::new(crate::NullPersistence))
+                .unwrap();
+            source_session.step(&mut original).unwrap();
+            restored_session.step(&mut restored).unwrap();
+            assert_host_auxiliary_state_equal(&original, &restored);
+            assert_protocol_state_equal(&original, &restored);
+            assert_eq!(
+                original.world_digest_v1().unwrap(),
+                restored.world_digest_v1().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one populated Fitness archive proves faithful resurrection, detached review and retained history after the feature is disabled"
+    )]
+    fn full_checkpoint_preserves_fitness_archive_and_detached_science_review() {
+        let (mut original, key) = world_with_checkpoint_family();
+        let mut config = original.config.clone();
+        config.persistence_interval = 2;
+        config.reproduction_energy_threshold = f32::MAX;
+        config.archive_enabled = true;
+        config.archive_interval = 1;
+        config.archive_min_lifetime_ticks = 1;
+        original.apply_config_update(config).unwrap();
+        assert_eq!(
+            original.config.selection_mode,
+            crate::EvolutionSelectionMode::Fitness
+        );
+        for _ in 0..2 {
+            let agent = original.try_spawn_agent(AgentData::default()).unwrap();
+            assert!(original.bind_agent_brain(agent, key).unwrap());
+        }
+        let mut source_session = original
+            .bind_persistence(Box::new(crate::NullPersistence))
+            .unwrap();
+        for _ in 0..2 {
+            source_session.step(&mut original).unwrap();
+        }
+        assert_eq!(source_session.last_admitted_tick(), Some(Tick(2)));
+        assert!(original.archive.as_ref().unwrap().coverage_count() > 0);
+        assert_eq!(original.agent_stats.len(), 2);
+        assert!(
+            original
+                .agent_stats
+                .values()
+                .all(|stats| stats.ticks_observed == 2)
+        );
+        assert_requires_host_continuity(
+            original.capture_checkpoint_quiescent(),
+            "quality-diversity history",
+        );
+        let (science, companion) = original.capture_host_checkpoint_parts_v1().unwrap();
+        assert_requires_host_continuity(
+            science.validate_standalone_restore(),
+            "quality-diversity history",
+        );
+        assert_requires_host_continuity(
+            companion.validate_standalone_projection(&science),
+            "quality-diversity history",
+        );
+        let mut restored = WorldState::restore_host_checkpoint_v1(
+            &science,
+            &companion,
+            prepared_checkpoint_registry(),
+        )
+        .unwrap();
+        let mut projected = WorldState::restore_host_science_projection_v1(
+            &science,
+            &companion,
+            prepared_checkpoint_registry(),
+        )
+        .unwrap();
+        assert_eq!(projected.config.persistence_interval, 0);
+        assert_eq!(restored.config.persistence_interval, 2);
+        assert_eq!(projected.config_revision, original.config_revision);
+        assert_eq!(
+            serde_json::to_value(&projected.config_audit).unwrap(),
+            serde_json::to_value(&original.config_audit).unwrap(),
+            "review must not invent an operator configuration event"
+        );
+        assert_host_auxiliary_state_equal(&original, &projected);
+        let mut archive_loss = WorldState::restore_host_science_projection_v1(
+            &science,
+            &companion,
+            prepared_checkpoint_registry(),
+        )
+        .unwrap();
+        let mut restored_session = restored
+            .bind_persistence(Box::new(crate::NullPersistence))
+            .unwrap();
+        // All branches leave the admitted cut before accepting an external
+        // arrival. The next step after that admission persists the resurrection.
+        source_session.step(&mut original).unwrap();
+        restored_session.step(&mut restored).unwrap();
+        projected.step().unwrap();
+        archive_loss.step().unwrap();
+        assert_eq!(
+            original.persistence_boundary,
+            PersistenceBoundaryStatus::Open { tick: Tick(3) }
+        );
+        archive_loss.archive = Some(
+            crate::MapElitesArchive::new(
+                archive_loss.config.archive_space.clone(),
+                archive_loss.config.archive_quality_metric,
+                archive_loss.config.archive_min_lifetime_ticks,
+                archive_loss.config.archive_max_bytes,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            original.world_digest_v1().unwrap(),
+            archive_loss.world_digest_v1().unwrap()
+        );
+        for world in [
+            &mut original,
+            &mut restored,
+            &mut projected,
+            &mut archive_loss,
+        ] {
+            world
+                .enqueue_intervention(Intervention::SpawnFromArchive {
+                    selector: crate::CellSelector::TopKByQuality(1),
+                    placement: crate::Placement::Seeded {
+                        region: Region::All,
+                        seed: 0x51a7,
+                    },
+                    headroom: Some(1),
+                    herbivore_tendency: Some(0.7),
+                })
+                .unwrap();
+        }
+        source_session.step(&mut original).unwrap();
+        restored_session.step(&mut restored).unwrap();
+        projected.step().unwrap();
+        archive_loss.step().unwrap();
+        assert_eq!(source_session.last_admitted_tick(), Some(Tick(4)));
+        assert_eq!(restored_session.last_admitted_tick(), Some(Tick(4)));
+        assert_eq!(
+            original.agent_count(),
+            3,
+            "the saved elite must actually resurrect"
+        );
+        assert_eq!(
+            archive_loss.agent_count(),
+            2,
+            "an empty replacement archive loses the resurrection"
+        );
+        for exact in [&restored, &projected] {
+            assert_protocol_state_equal(&original, exact);
+            assert_host_auxiliary_state_equal(&original, exact);
+            assert_eq!(
+                original.world_digest_v1().unwrap(),
+                exact.world_digest_v1().unwrap()
+            );
+        }
+        assert_ne!(
+            original.world_digest_v1().unwrap(),
+            archive_loss.world_digest_v1().unwrap()
+        );
+
+        // Disabling the feature leaves accumulated behavior available if it is re-enabled.
+        // Only the full companion can tell the catalog that these disabled settings still
+        // require a complete artifact.
+        let mut disabled = original.config.clone();
+        disabled.archive_enabled = false;
+        disabled.persistence_interval = 0;
+        original.apply_config_update(disabled).unwrap();
+        assert!(original.archive.is_none());
+        assert!(!original.agent_stats.is_empty());
+        assert_requires_host_continuity(
+            original.capture_checkpoint_quiescent(),
+            "quality-diversity history",
+        );
+        let (disabled_science, disabled_companion) =
+            original.capture_host_checkpoint_parts_v1().unwrap();
+        disabled_science.validate_standalone_restore().unwrap();
+        assert_requires_host_continuity(
+            disabled_companion.validate_standalone_projection(&disabled_science),
+            "quality-diversity history",
+        );
+        let mut resumed = WorldState::restore_host_checkpoint_v1(
+            &disabled_science,
+            &disabled_companion,
+            prepared_checkpoint_registry(),
+        )
+        .unwrap();
+        assert_eq!(resumed.agent_stats, original.agent_stats);
+        let mut enabled = original.config.clone();
+        enabled.archive_enabled = true;
+        enabled.persistence_interval = 1;
+        original.apply_config_update(enabled.clone()).unwrap();
+        resumed.apply_config_update(enabled).unwrap();
+        let mut resumed_session = resumed
+            .bind_persistence(Box::new(crate::NullPersistence))
+            .unwrap();
+        source_session.step(&mut original).unwrap();
+        resumed_session.step(&mut resumed).unwrap();
+        assert_host_auxiliary_state_equal(&original, &resumed);
+        assert_eq!(
+            original.world_digest_v1().unwrap(),
+            resumed.world_digest_v1().unwrap()
+        );
+    }
+
+    #[test]
+    fn every_checkpoint_capture_refuses_unserialized_executable_sensing() {
+        struct ExternalSenseProvider;
+
+        impl crate::SenseProvider for ExternalSenseProvider {
+            fn compute_accumulators(
+                &mut self,
+                _world: &WorldState,
+                handles: &[AgentId],
+            ) -> Result<Vec<crate::sense_fixed::SenseAccum>, crate::SenseProviderError>
+            {
+                Ok(handles
+                    .iter()
+                    .map(|_| crate::sense_fixed::SenseAccum::default())
+                    .collect())
+            }
+        }
+
+        let (mut world, _) = world_with_checkpoint_family();
+        world.set_sense_provider(Box::new(ExternalSenseProvider));
+        for result in [
+            world.checkpoint_v1(),
+            world.capture_checkpoint_quiescent(),
+            world
+                .capture_host_checkpoint_parts_v1()
+                .map(|(science, _)| science),
+        ] {
+            assert!(matches!(
+                result,
+                Err(WorldCheckpointError::Contract { path, .. })
+                    if path == "host.sense_provider"
+            ));
+        }
+        assert!(world.has_sense_provider());
+        assert!(world.clear_sense_provider().is_some());
+        world
+            .checkpoint_v1()
+            .expect("normal sensing remains restorable");
+    }
+
+    #[cfg(feature = "economy-faults")]
+    #[test]
+    fn every_checkpoint_capture_refuses_an_active_science_fault() {
+        let (mut world, _) = world_with_checkpoint_family();
+        world.inject_ledger_fault(crate::LedgerFault::ScaleMetabolismDrainBy10);
+        for result in [
+            world.checkpoint_v1(),
+            world.capture_checkpoint_quiescent(),
+            world
+                .capture_host_checkpoint_parts_v1()
+                .map(|(science, _)| science),
+        ] {
+            assert!(matches!(
+                result,
+                Err(WorldCheckpointError::Contract { path, .. })
+                    if path == "host.resource_fault"
+            ));
+        }
+        assert_eq!(
+            world.current_ledger_fault(),
+            Some(crate::LedgerFault::ScaleMetabolismDrainBy10)
+        );
+    }
+
     #[test]
     fn host_companion_preserves_nonempty_executable_brains_audit_rng_and_next_stage_digests() {
         let (mut original, key) = world_with_checkpoint_family();
@@ -3740,12 +4297,21 @@ mod tests {
             .apply_config_update(next_config)
             .expect("actual config mutation and audit");
         for at in 1..=2 {
-            let science = original
-                .capture_checkpoint_quiescent()
-                .expect("actual settled science boundary");
-            let companion = original
-                .capture_host_continuity_v1(&science)
-                .expect("actual full companion");
+            assert_requires_host_continuity(
+                original.capture_checkpoint_quiescent(),
+                "imported map state",
+            );
+            let (science, companion) = original
+                .capture_host_checkpoint_parts_v1()
+                .expect("actual full checkpoint boundary");
+            assert_requires_host_continuity(
+                science.validate_standalone_restore(),
+                "imported map state",
+            );
+            assert_requires_host_continuity(
+                WorldState::restore_checkpoint_v1(&science, prepared_checkpoint_registry()),
+                "imported map state",
+            );
             let encoded =
                 serde_json::to_vec(&companion).expect("data-only host companion encoding");
             let decoded: WorldHostCheckpointV1 =
@@ -3788,6 +4354,24 @@ mod tests {
             restored_session
                 .restore_admission_cursor(&restored, source_session.last_admitted_tick())
                 .expect("captured acknowledged admission cursor");
+            let mut temperature_loss = WorldState::restore_host_checkpoint_v1(
+                &science,
+                &decoded,
+                prepared_checkpoint_registry(),
+            )
+            .expect("negative control starts from an exact full continuation");
+            temperature_loss.temperature = None;
+            assert_eq!(
+                original.world_digest_v1().unwrap(),
+                temperature_loss.world_digest_v1().unwrap(),
+                "the current science digest cannot detect loss of map temperature"
+            );
+            let mut temperature_session = temperature_loss
+                .bind_persistence(Box::new(crate::NullPersistence))
+                .unwrap();
+            temperature_session
+                .restore_admission_cursor(&temperature_loss, source_session.last_admitted_tick())
+                .unwrap();
             let mut perturbed = WorldState::restore_host_checkpoint_v1(
                 &science,
                 &decoded,
@@ -3811,6 +4395,7 @@ mod tests {
             let mut left_trace = crate::WorldStepTracer::default();
             let mut right_trace = crate::WorldStepTracer::default();
             let mut negative_trace = crate::WorldStepTracer::default();
+            let mut temperature_trace = crate::WorldStepTracer::default();
             source_session
                 .step_traced(&mut original, &mut left_trace)
                 .expect("next source production stages");
@@ -3820,6 +4405,9 @@ mod tests {
             negative_session
                 .step_traced(&mut perturbed, &mut negative_trace)
                 .expect("actual negative production stages");
+            temperature_session
+                .step_traced(&mut temperature_loss, &mut temperature_trace)
+                .expect("actual omitted-temperature production stages");
             let left = left_trace.latest().expect("actual source stage trace");
             let right = right_trace
                 .latest()
@@ -3838,6 +4426,12 @@ mod tests {
                 left.first_divergence(negative_trace.latest().unwrap())
                     .unwrap(),
                 Some(crate::WorldStepTracePoint::Sense)
+            );
+            assert_eq!(
+                left.first_divergence(temperature_trace.latest().unwrap())
+                    .unwrap(),
+                Some(crate::WorldStepTracePoint::Sense),
+                "dropping map temperature changes the next actual sensory transition"
             );
         }
     }

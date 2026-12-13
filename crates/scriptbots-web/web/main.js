@@ -2,19 +2,23 @@ import initWasm, * as wasm from "./pkg/scriptbots_web.js";
 import { CanvasRenderer } from "./renderers/canvas.js";
 import { WebGpuRenderer } from "./renderers/webgpu.js";
 import { environmentDescription } from "./renderers/environment.js";
-import { RemoteStreamClient } from "./remote.js";
-import { BrowserContinuationStore, BrowserRecoveryController } from "./continuation-store.js";
+import { MAX_REPLAY_PACKAGE_BYTES, RemoteStreamClient, RemoteStepBatchController, remoteCommandHistoryView, remotePauseDockState, describeRemoteOwnerFault, describeRemoteCommandReceipt } from "./remote.js";
+import { BrowserContinuationStore, BrowserRecoveryController, RemoteCommandRecoveryStore, pauseStoredContinuation } from "./continuation-store.js";
 import { InspectionController, pickAgent, renderInspector, renderInspectorSource,
   validateBrainInspection, renderBrainInspector, renderBrainSource } from "./inspector.js";
 import { GenomeInspectionController, renderGenomeInspector, renderGenomeSource } from "./genome.js";
+import { attachLocalStudy } from "./local-study-view.js";
 import { InterventionController, renderInterventions, validateInterventionAction } from "./interventions.js";
-import { NarrativeController, renderNarrative, renderNarrativeSource } from "./narrative.js";
+import { NarrativeController, bindNarrativeInvestigation, renderNarrative, renderNarrativeSource } from "./narrative.js";
 import { validateContinuationBrains, validateLaunchInfo, launchInfoText, renderBuildComparison } from "./recipes.js";
-import { CheckpointLabController, renderCheckpointLab } from "./checkpoint-lab.js";
+import { CheckpointLabController, renderCheckpointLab, archiveStudyTreatment } from "./checkpoint-lab.js";
 import { ExperimentController } from "./experiments.js";
-import { readExperimentForm, renderExperimentLab, experimentObservationExport } from "./experiment-view.js";
-import { renderStudyReport } from "./study-report.js";
+import { initializeExperimentArmEditor, initializeExperimentSweepEditor, initializeExperimentPlanEditor,
+  initializeExperimentRecoveryControls, readExperimentForm, renderExperimentLab, experimentFamilyMetrics,
+  experimentObservationExport } from "./experiment-view.js";
+import { renderStudyReport, renderStudyTrajectories } from "./study-report.js";
 import { WorldViewport, WorldDrag, MIN_WORLD_ZOOM, MAX_WORLD_ZOOM } from "./world-view.js";
+import { bindPauseRules } from "./pause-rules.js";
 
 const {
   init_sim,
@@ -64,6 +68,9 @@ const deathsEl = document.getElementById("metric-deaths");
 const energyEl = document.getElementById("metric-energy");
 const healthEl = document.getElementById("metric-health");
 const resetButton = document.getElementById("reset-btn");
+const localOwnerState = document.getElementById("local-owner-state");
+let localOwnerStatus = null;
+let localClockFailure = null;
 const brainPresetSelect = document.getElementById("brain-preset");
 const checkpointSaveButton = document.getElementById("checkpoint-save");
 const checkpointLoadInput = document.getElementById("checkpoint-load");
@@ -104,6 +111,27 @@ const remoteResume = document.getElementById("remote-resume");
 const remoteStep = document.getElementById("remote-step");
 const remoteRefresh = document.getElementById("remote-refresh");
 const remoteRetry = document.getElementById("remote-retry");
+const remoteCommandHistory = document.getElementById("remote-command-history");
+const remoteCommandHistorySummary = document.getElementById("remote-command-history-summary");
+const remoteCommandRecoveryStatus = document.getElementById("remote-command-recovery-status");
+const remoteCommandRecoveryConnect = document.getElementById("remote-command-recovery-connect");
+const remoteCommandRecoverySave = document.getElementById("remote-command-recovery-save");
+const remoteCommandRecoveryClear = document.getElementById("remote-command-recovery-clear");
+const remoteBatchCount = document.getElementById("remote-batch-count");
+const remoteBatchRun = document.getElementById("remote-batch-run");
+const remoteBatchResume = document.getElementById("remote-batch-resume");
+const remoteBatchPause = document.getElementById("remote-batch-pause");
+const remoteBatchId = document.getElementById("remote-batch-id");
+const remoteBatchOpen = document.getElementById("remote-batch-open");
+const remoteBatchClear = document.getElementById("remote-batch-clear");
+const remoteBatchRecoveryRefresh = document.getElementById("remote-batch-recovery-refresh");
+const remoteBatchRefresh = document.getElementById("remote-batch-refresh");
+const remoteBatchFirst = document.getElementById("remote-batch-first");
+const remoteBatchLatest = document.getElementById("remote-batch-latest");
+const remoteBatchNext = document.getElementById("remote-batch-next");
+const remoteBatchStatus = document.getElementById("remote-batch-status");
+const remoteBatchProgress = document.getElementById("remote-batch-progress");
+const remoteBatchReceipts = document.getElementById("remote-batch-receipts");
 
 const mismatchBannerEl = document.getElementById("mismatch-banner");
 const permalinkInput = document.getElementById("permalink-input");
@@ -157,6 +185,7 @@ const perfWindow = {
 };
 
 let simHandle = null;
+let localStudyPaused = false;
 let wasmInitialized = false;
 let simulationGeneration = 0;
 let speedMultiplier = Number(stepsSlider.value);
@@ -168,16 +197,33 @@ let remoteMode = false;
 let remoteClient = null;
 let remoteFrame = null;
 let remoteConnected = false;
-let lastRemoteRequestId = null;
-let lastRemoteCommandId = null;
-let lastRemoteStatusRequestId = null;
+const remoteOwnerState = document.getElementById("remote-owner-state");
+let selectedRemoteRequestId = null;
+let remoteCommandNotice = null;
+const remoteCommandRecovery = new RemoteCommandRecoveryStore(() => window.sessionStorage);
+const initialRemoteRecovery = remoteCommandRecovery.read();
+if (initialRemoteRecovery.record?.commands.length) remoteUrl.value = initialRemoteRecovery.endpoint;
+const remoteStepBatch = new RemoteStepBatchController({
+  getClient: () => remoteMode ? remoteClient : null,
+  canAdvance: () => remoteOwnerAllowsMutation() && !reviewedCheckpoint,
+  onChange: renderRemoteStepBatch,
+  tabStorage: () => window.sessionStorage,
+});
 
 const experimentPanel = document.getElementById("experiment-lab");
 const experimentForm = document.getElementById("experiment-form");
 const experimentFormError = document.getElementById("experiment-form-error");
+if (experimentForm) {
+  initializeExperimentArmEditor(experimentForm);
+  initializeExperimentSweepEditor(experimentForm);
+  initializeExperimentPlanEditor(experimentForm, {
+    saveDownload: (download) => saveExperimentDownload(() => download),
+  });
+}
 let experimentExportUrl = null;
 let experimentDownloadUrl = null;
 const experiments = new ExperimentController({
+  tabStorage: () => window.sessionStorage,
   list: (request, signal) => remoteClient.listExperiments({ ...request, signal }),
   create: (request, signal) => remoteClient.createExperiment(request, { signal }),
   status: (request, signal) => remoteClient.experimentStatus(request.experimentId, { sessionId: request.sessionId, signal }),
@@ -185,10 +231,12 @@ const experiments = new ExperimentController({
   resume: (request, signal) => remoteClient.resumeExperiment(request.experimentId, { sessionId: request.sessionId, signal }),
   retryFailed: (request, signal) => remoteClient.retryFailedExperiment(request.experimentId, { ...request, signal }),
   compare: (request, signal) => remoteClient.compareExperiment(request.experimentId, { ...request, signal }),
+  compareFamily: (request, signal) => remoteClient.compareExperimentFamily(request.experimentId, { ...request, signal }),
   artifacts: (request, signal) => remoteClient.experimentRunArtifacts(request.experimentId, request.runId, { ...request, signal }),
   download: (request, signal) => remoteClient.downloadArtifact(request.artifactId, { ...request, signal }),
   onChange: (controller) => renderExperimentLab(experimentPanel, controller),
 });
+initializeExperimentRecoveryControls(experimentPanel, experiments);
 
 function updateExperimentVisibility() {
   const observed = remoteFrame && lastPaintedFrame?.sessionId === remoteFrame.identity.sessionId
@@ -245,6 +293,7 @@ for (const [id, action] of [
   ["catalog-first", () => experiments.firstPage()],
   ["catalog-next", () => experiments.nextPage()],
   ["retry", () => experiments.retryLaunch()],
+  ["forget", () => experiments.forgetLaunch()],
   ["refresh", () => experiments.refreshStatus(true)],
   ["cancel", () => experiments.cancel()],
   ["resume", () => experiments.resume()],
@@ -259,11 +308,18 @@ for (const [id, action] of [
     challengerVariant: document.getElementById("experiment-compare-challenger").value,
     metric: document.getElementById("experiment-metric").value,
   })],
+  ["compare-family", () => experiments.compareFamily({
+    baselineVariant: document.getElementById("experiment-family-baseline").value,
+    metrics: experimentFamilyMetrics(experimentPanel),
+  })],
 ]) {
   document.getElementById("experiment-" + id)?.addEventListener("click", () => { void experimentAction(action); });
 }
 for (const id of ["compare-baseline", "compare-challenger", "metric"]) {
   document.getElementById("experiment-" + id)?.addEventListener("change", () => experiments.clearComparison());
+}
+for (const id of ["family-baseline", "family-metrics"]) {
+  document.getElementById("experiment-" + id)?.addEventListener("change", () => renderExperimentLab(experimentPanel, experiments));
 }
 document.getElementById("experiment-export")?.addEventListener("click", () => {
   const status = document.getElementById("experiment-export-status");
@@ -289,15 +345,22 @@ const labForm = document.getElementById("lab-branch-form");
 const labFormError = document.getElementById("lab-form-error");
 const labDownloadStatus = document.getElementById("lab-download-status");
 const labReportPanel = document.getElementById("lab-study-report");
+const labTrajectoryPanel = document.getElementById("lab-study-trajectories");
 let labDownloadUrl = null;
 let labPollTimer = null;
 const checkpointLab = new CheckpointLabController({
+  tabStorage: () => window.sessionStorage,
   list: (request, signal) => remoteClient.listCheckpoints({ ...request, signal }),
   listStudies: (request, signal) => remoteClient.listCheckpointBranches({ ...request, signal }),
   save: (request, signal) => remoteClient.saveCheckpoint(request, { signal }),
   review: (request, signal) => remoteClient.checkpointCanvas(request.checkpoint.checkpoint_id, {
     sessionId: request.sessionId, expected: request.checkpoint, signal,
   }),
+  replay: (request, signal) => remoteClient.checkpointReplay(request.checkpoint.checkpoint_id, {
+    sessionId: request.sessionId, expected: request.checkpoint, targetTick: request.targetTick, signal,
+  }),
+  packageReplay: ({ file, sessionId, targetTick }, signal) => remoteClient.reviewReplayPackage(file, { sessionId, targetTick, signal }),
+  eventReplay: (request, signal) => remoteClient.eventReplay(request.targetTick, { sessionId: request.sessionId, signal }),
   launch: (request, signal) => remoteClient.launchCheckpointBranch(request, { signal }),
   status: (request, signal) => remoteClient.checkpointBranchStatus(request.branchId, { sessionId: request.sessionId, signal }),
   cancel: (request, signal) => remoteClient.cancelCheckpointBranch(request.branchId, { sessionId: request.sessionId, signal }),
@@ -307,23 +370,51 @@ const checkpointLab = new CheckpointLabController({
   }),
   onChange: (controller) => {
     renderCheckpointLab(checkpointLabPanel, controller);
+    const eventActions = document.getElementById("narrative-event-actions");
+    if (eventActions) eventActions.disabled = !canReviewNarrativeEvent(controller);
     updateLocalTransferControl(controller);
+    renderPackageControls(controller);
     renderStudyReport(labReportPanel, controller.reportModel);
+    renderStudyTrajectories(labTrajectoryPanel, controller.trajectoryModel);
     synchronizeCheckpointView(controller);
   },
 });
 
+function renderPackageControls(controller) {
+  const file = document.getElementById("lab-package-file")?.files?.[0];
+  const submit = document.getElementById("lab-package-submit");
+  if (submit) submit.disabled = !controller.canOperate || !file || file.size < 1 || file.size > MAX_REPLAY_PACKAGE_BYTES;
+  const download = document.getElementById("lab-package-download");
+  if (download) download.disabled = !controller.canOperate || !controller.selected || !!controller.canvasPreview?.recording;
+  const helper = document.getElementById("lab-package-helper");
+  if (helper) helper.textContent = controller.enabled && controller.source
+    ? "Reconstruction host: " + controller.source.token + " · session " + controller.source.sessionId
+    : "Connect to a native host and open the checkpoint Lab to reconstruct a file.";
+}
+
 function updateLocalTransferControl(controller = checkpointLab) {
   const button = document.getElementById("lab-checkpoint-local");
-  if (button) button.disabled = !controller.canOperate || !controller.selected || checkpointLoadPending
+  if (button) button.disabled = !controller.canImportLocally || checkpointLoadPending
     || !remoteMode || !remoteConnected || !wasmInitialized || document.hidden
     || typeof wasm.import_world_checkpoint !== "function" || typeof wasm.world_checkpoint_byte_limit !== "function";
 }
 
-function updateCheckpointLabVisibility() {
-  const observed = remoteFrame && lastPaintedLiveFrame?.sessionId === remoteFrame.identity.sessionId
+function canReadCheckpointLab() {
+  return remoteMode && remoteConnected && !document.hidden && !!remoteFrame
+    && lastPaintedLiveFrame?.sessionId === remoteFrame.identity.sessionId
     && lastPaintedLiveFrame.simulationGeneration === simulationGeneration;
-  checkpointLab.setEnabled(remoteMode && remoteConnected && !!observed && !!checkpointLabPanel?.open && !document.hidden);
+}
+
+function canReviewNarrativeEvent(controller) {
+  return canReadCheckpointLab() && !controller.busy && controller.source?.sessionId === remoteFrame.identity.sessionId
+    && controller.source?.token === remoteClient?.url;
+}
+
+function updateCheckpointLabVisibility({ poll = true } = {}) {
+  checkpointLab.setOwnerWritable(remoteOwnerAllowsMutation());
+  checkpointLab.setEnabled(canReadCheckpointLab() && !!checkpointLabPanel?.open, poll);
+  const eventActions = document.getElementById("narrative-event-actions");
+  if (eventActions) eventActions.disabled = !canReviewNarrativeEvent(checkpointLab);
 }
 
 function observeCheckpointLab(frame) {
@@ -333,21 +424,40 @@ function observeCheckpointLab(frame) {
   }
 }
 
+function checkpointProvenance(preview) {
+  const checkpoint = preview?.checkpoint;
+  const verification = preview?.verification ?? (checkpoint ? { kind: "saved_cut" } : null);
+  return { checkpointId: checkpoint?.checkpoint_id ?? "", sourceTick: checkpoint ? String(checkpoint.tick) : "",
+    targetTick: preview?.targetTick ?? (checkpoint ? String(checkpoint.tick) : ""),
+    sourceSessionId: preview?.sourceSessionId ?? "", sourceWorldDigestV1: checkpoint?.world_digest_v1 ?? "",
+    verificationKind: verification?.kind ?? "",
+    verifiedThroughTick: preview?.recording?.verifiedThroughTick ?? verification?.verifiedThroughTick ?? "",
+    capturedCurrentDigest: preview?.recording?.capturedCurrentDigest ?? verification?.capturedCurrentDigest ?? "",
+    packageSha256: preview?.recording?.packageSha256 ?? "", helperSessionId: preview?.recording?.helperSessionId ?? "",
+    // Only a saved-cut view has its own recorded world digest. Interval evidence
+    // authenticates the source and captured endpoint, not a separate target hash.
+    worldDigestV1: verification?.kind === "saved_cut" ? checkpoint.world_digest_v1 : "" };
+}
+
 function renderCheckpointView() {
-  const pending = checkpointLab.operation?.kind === "Saved-world review unavailable"
-    && !checkpointLab.operation.abort.signal.aborted;
+  const pending = checkpointLab.reviewPending && !checkpointLab.operation.abort.signal.aborted;
   if (checkpointView) checkpointView.hidden = !reviewedCheckpoint && !pending;
-  if (checkpointReturnLive) checkpointReturnLive.textContent = reviewedCheckpoint ? "Return to live" : "Cancel saved-world review";
+  if (checkpointReturnLive) checkpointReturnLive.textContent = reviewedCheckpoint ? "Return to live" : "Cancel historical review";
   if (!checkpointViewStatus) return;
   const checkpoint = reviewedCheckpoint?.checkpoint;
+  const provenance = checkpointProvenance(reviewedCheckpoint);
   const painted = checkpoint && lastPaintedFrame?.presentationGeneration === presentationGeneration;
+  const description = provenance.verificationKind === "captured_interval"
+    ? `historical tick ${provenance.targetTick} from checkpoint ${provenance.checkpointId}, saved at tick ${provenance.sourceTick}; source world digest ${provenance.sourceWorldDigestV1}. The complete interval was verified through captured current tick ${provenance.verifiedThroughTick}, digest ${provenance.capturedCurrentDigest}. No separate target digest is asserted`
+    : `saved checkpoint ${checkpoint?.checkpoint_id} at tick ${checkpoint?.tick}; world digest ${checkpoint?.world_digest_v1}`;
+  const recording = reviewedCheckpoint?.recording;
+  const origin = recording ? ` Package ${recording.packageSha256}, recorded session ${reviewedCheckpoint.sourceSessionId}. Reconstruction host ${recording.endpoint}, session ${recording.helperSessionId}. File verified through tick ${recording.verifiedThroughTick}, endpoint digest ${recording.capturedCurrentDigest}.` : "";
   const message = checkpoint
-    ? `${painted ? "Reviewing" : "Preparing"} saved checkpoint ${checkpoint.checkpoint_id} at tick ${checkpoint.tick}; world digest ${checkpoint.world_digest_v1}. This is a reconstructed scientific state. Live controls and creature inspection are unavailable here. ${remoteConnected ? "The server and its event timeline continue independently." : "The server is disconnected; this saved view is retained."}`
-    : "Reconstructing the selected saved world. The current canvas stays visible until the saved state is ready.";
+    ? `${painted ? "Reviewing" : "Preparing"} ${description}.${origin} This is a reconstructed scientific state. Live controls and creature inspection are unavailable here. ${remoteConnected ? "The server and its event timeline continue independently." : "The server is disconnected; this historical view is retained."}`
+    : "Reconstructing the selected historical world. The current canvas stays visible until the requested state is ready.";
   if (checkpointViewStatus.textContent !== message) checkpointViewStatus.textContent = message;
-  Object.assign(checkpointViewStatus.dataset, { state: checkpoint ? painted ? "ready" : "preparing" : "loading",
-    checkpointId: checkpoint?.checkpoint_id ?? "", tick: checkpoint ? String(checkpoint.tick) : "",
-    sourceSessionId: reviewedCheckpoint?.sourceSessionId ?? "", worldDigestV1: checkpoint?.world_digest_v1 ?? "" });
+  Object.assign(checkpointViewStatus.dataset, provenance,
+    { state: checkpoint ? painted ? "ready" : "preparing" : "loading", tick: provenance.targetTick });
 }
 
 function synchronizeCheckpointView(controller) {
@@ -369,15 +479,15 @@ function synchronizeCheckpointView(controller) {
     if (reviewedCheckpoint) {
       for (const id of ["inspector-status", "brain-status", "genome-status"]) {
         const status = document.getElementById(id);
-        if (status) status.textContent = "Saved-world review: return to live to inspect the current population.";
+        if (status) status.textContent = "Historical review: return to live to inspect the current population.";
       }
     }
     document.getElementById("sim-container").dataset.view = reviewedCheckpoint ? "checkpoint" : "live";
     canvas.setAttribute("aria-label", reviewedCheckpoint
-      ? "Saved checkpoint canvas. Drag to pan, scroll to zoom, Home fits the world. Return to live to inspect creatures."
+      ? "Historical world canvas. Drag to pan, scroll to zoom, Home fits the world. Return to live to inspect creatures."
       : "Simulation canvas. Click a creature to inspect; drag to pan; scroll or plus/minus to zoom; arrows pan; Home fits; F follows; Escape clears selection.");
     const metricsHeading = document.getElementById("metrics-heading");
-    if (metricsHeading) metricsHeading.textContent = reviewedCheckpoint ? "Saved World Metrics" : "Live Metrics";
+    if (metricsHeading) metricsHeading.textContent = reviewedCheckpoint ? "Historical World Metrics" : "Live Metrics";
     resetPerformanceWindows(reviewedCheckpoint?.frame.snapshot ?? remoteFrame?.snapshot);
     updateRemoteControls();
   }
@@ -407,9 +517,18 @@ function readLabTreatment() {
     case "temperature": return { type: "TemperatureShift", params: {
       discomfort_rate: number("lab-discomfort"), comfort_band: number("lab-comfort-band"),
     } };
+    case "cooperation": {
+      const partnerChance = document.getElementById("lab-partner-chance").value.trim();
+      return { type: "Cooperation", params: {
+        food_sharing_rate: number("lab-sharing-rate"), food_transfer_rate: number("lab-transfer-rate"),
+        food_sharing_distance: number("lab-sharing-distance"),
+        reproduction_partner_chance: partnerChance === "" ? null : Number(partnerChance),
+      } };
+    }
     case "closed_world": return { type: "ClosedWorld", params: {
       closed: document.getElementById("lab-closed").value === "true",
     } };
+    case "archive": return archiveStudyTreatment(number("lab-archive-count"), number("lab-archive-seed"));
     default: throw new Error("Choose a supported study treatment");
   }
 }
@@ -433,9 +552,39 @@ async function offerLabDownload(operation) {
   }
 }
 
+const packageFile = document.getElementById("lab-package-file");
+const packageTick = document.getElementById("lab-package-tick");
+function editPackageTarget() {
+  if (checkpointLab.packageReviewPending) {
+    checkpointLab.invalidate();
+    checkpointLab.notice = "The selected file or target changed. Send the file again to reconstruct it.";
+    checkpointLab.emit();
+  }
+  renderPackageControls(checkpointLab);
+}
+packageFile?.addEventListener("change", () => {
+  packageTick.value = "";
+  editPackageTarget();
+  const file = packageFile.files?.[0];
+  if (file && (!file.size || file.size > MAX_REPLAY_PACKAGE_BYTES)) {
+    checkpointLab.notice = "Choose a replay package between 1 byte and 32 MiB.";
+    checkpointLab.emit();
+  }
+});
+packageTick?.addEventListener("input", editPackageTarget);
+document.getElementById("lab-package-submit")?.addEventListener("click", () => {
+  void checkpointLab.reviewPackage(packageFile.files?.[0], packageTick.value.trim());
+});
+document.getElementById("lab-package-download")?.addEventListener("click", () => {
+  if (!checkpointLab.canOperate || !checkpointLab.selected || checkpointLab.canvasPreview?.recording) return;
+  const checkpoint = checkpointLab.selected, sessionId = checkpointLab.source.sessionId;
+  void offerLabDownload(() => checkpointLab.run("Download replay package",
+    (signal) => remoteClient.downloadReplayPackage(checkpoint, { sessionId, signal }),
+    (blob) => ({ blob, filename: "scriptbots-" + checkpoint.checkpoint_id + ".sbreplay" })));
+});
 checkpointReturnLive?.addEventListener("click", () => checkpointLab.returnToLive());
 document.getElementById("lab-checkpoint-local")?.addEventListener("click", async () => {
-  if (!remoteMode || !remoteConnected || !checkpointLab.canOperate || !checkpointLab.selected
+  if (!remoteMode || !remoteConnected || !checkpointLab.canImportLocally
       || checkpointLoadPending || !wasmInitialized || document.hidden
       || typeof wasm.import_world_checkpoint !== "function" || typeof wasm.world_checkpoint_byte_limit !== "function") return;
   const client = remoteClient;
@@ -455,7 +604,7 @@ document.getElementById("lab-checkpoint-local")?.addEventListener("click", async
     }
     // Restore and validate every candidate read before releasing the old local
     // owner or disconnecting the server. Rejection leaves both sources usable.
-    const installed = installContinuation(result.bytes, String(result.checkpoint.tick), true);
+    const installed = installContinuation(result.bytes, { expectedTick: String(result.checkpoint.tick), scientificCheckpoint: true });
     returnToLocalSimulation();
     worldCheckpointStatus.textContent = `Imported server checkpoint ${result.checkpoint.checkpoint_id} at tick ${installed.frame.identity.tick}; this new browser session is paused. The server continues independently; its commands, schedule and durable history are not transferred.`;
     document.getElementById("world-checkpoint-transfer").open = true;
@@ -475,8 +624,10 @@ labForm?.addEventListener("submit", async (event) => {
   if (!labForm.reportValidity()) return;
   try {
     labFormError.textContent = "";
+    const intervention = readLabTreatment();
     await checkpointLab.launch({ branchName: document.getElementById("lab-branch-name").value,
-      ticks: Number(document.getElementById("lab-branch-ticks").value), intervention: readLabTreatment() });
+      ticks: Number(document.getElementById("lab-branch-ticks").value), intervention,
+      interventionDelayTicks: intervention === null ? 0 : Number(document.getElementById("lab-treatment-delay").value) });
   } catch (error) {
     labFormError.textContent = String(error.message || error).slice(0, 512);
   }
@@ -487,7 +638,13 @@ for (const [id, action] of [
   ["lab-history-next", () => checkpointLab.nextHistoryPage()],
   ["lab-checkpoint-save", () => checkpointLab.save()],
   ["lab-checkpoint-retry", () => checkpointLab.retrySave()],
+  ["lab-recovery-refresh", () => checkpointLab.refreshRecovery()],
   ["lab-checkpoint-review", () => checkpointLab.reviewSelected()],
+  ["lab-replay-seek", () => checkpointLab.seekReplay()],
+  ["lab-replay-back-ten", () => checkpointLab.stepReplayTick(-10)],
+  ["lab-replay-back-one", () => checkpointLab.stepReplayTick(-1)],
+  ["lab-replay-forward-one", () => checkpointLab.stepReplayTick(1)],
+  ["lab-replay-forward-ten", () => checkpointLab.stepReplayTick(10)],
   ["lab-checkpoint-refresh", () => checkpointLab.refresh(true)],
   ["lab-checkpoint-first", () => checkpointLab.firstPage()],
   ["lab-checkpoint-next", () => checkpointLab.nextPage()],
@@ -495,6 +652,7 @@ for (const [id, action] of [
   ["lab-branch-refresh", () => checkpointLab.refreshBranch(true)],
   ["lab-branch-cancel", () => checkpointLab.cancelBranch()],
   ["lab-report-preview", () => checkpointLab.previewReport()],
+  ["lab-trajectories-preview", () => checkpointLab.previewTrajectories()],
   ["lab-artifact-refresh", () => checkpointLab.refreshArtifacts(true)],
   ["lab-artifact-first", () => checkpointLab.firstArtifactPage()],
   ["lab-artifact-next", () => checkpointLab.nextArtifactPage()],
@@ -505,6 +663,18 @@ for (const [id, action] of [
   });
 }
 document.getElementById("lab-checkpoint-select")?.addEventListener("change", (event) => checkpointLab.select(event.target.value));
+document.getElementById("lab-recovery-select")?.addEventListener("change", (event) => checkpointLab.selectRecoveryReference(event.target.value));
+for (const [id, forget, description] of [
+  ["lab-checkpoint-forget", () => checkpointLab.forgetSave(), "the original checkpoint save"],
+  ["lab-branch-forget", () => checkpointLab.forgetLaunch(), "the original study"],
+  ["lab-recovery-forget", () => checkpointLab.forgetRecoveryReference(), "the selected original request"],
+]) document.getElementById(id)?.addEventListener("click", () => {
+  if (window.confirm(`Forget the retry reference for ${description}? It may already have run or may still finish. This does not cancel server work. Inspect retained checkpoints and studies before submitting another request.`)) forget();
+});
+document.getElementById("lab-replay-tick")?.addEventListener("input", (event) => checkpointLab.editReplayTick(event.target.value));
+document.getElementById("lab-replay-tick")?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); void checkpointLab.seekReplay(); }
+});
 document.getElementById("lab-history-select")?.addEventListener("change", async (event) => {
   try { await checkpointLab.selectStudy(event.target.value); }
   catch (error) { if (labFormError) labFormError.textContent = String(error.message || error).slice(0, 512); }
@@ -514,24 +684,44 @@ document.getElementById("lab-checkpoint-download")?.addEventListener("click", ()
 document.getElementById("lab-report-download")?.addEventListener("click", () => { void offerLabDownload(() => checkpointLab.downloadReport()); });
 document.getElementById("lab-artifact-download")?.addEventListener("click", () => { void offerLabDownload(() => checkpointLab.downloadSelectedArtifact()); });
 function startLabPolling() {
-  if (labPollTimer === null) labPollTimer = setInterval(() => { void checkpointLab.poll(); void experiments.poll(); }, 1000);
+  if (labPollTimer === null) labPollTimer = setInterval(() => {
+    void remoteClient?.pollOwnerStatus();
+    void checkpointLab.poll(); void experiments.poll();
+  }, 1000);
 }
-window.addEventListener("pageshow", () => { updateCheckpointLabVisibility(); updateExperimentVisibility(); startLabPolling(); });
+window.addEventListener("pageshow", () => { updateRemoteOwnerPolling(); updateCheckpointLabVisibility(); updateExperimentVisibility(); startLabPolling(); });
 updateLabTreatmentFields();
 renderCheckpointLab(checkpointLabPanel, checkpointLab);
 renderStudyReport(labReportPanel, checkpointLab.reportModel);
+renderStudyTrajectories(labTrajectoryPanel, checkpointLab.trajectoryModel);
 startLabPolling();
 
 const narrativePanel = document.getElementById("narrative-timeline");
+const narrativeInvestigation = bindNarrativeInvestigation(document.getElementById("narrative-investigation"));
+function updateNarrativeInvestigation() {
+  const session = remoteMode && remoteConnected && !document.hidden && remoteFrame?.identity.sessionId;
+  narrativeInvestigation.setSource(session ? remoteClient : null, session || null);
+}
+function reviewNarrativeEvent(event) {
+  if (!canReviewNarrativeEvent(checkpointLab) || event.sessionId !== checkpointLab.source.sessionId) return;
+  checkpointLabPanel.open = true;
+  // Let the user's replay take the single read slot before automatic catalog polling.
+  updateCheckpointLabVisibility({ poll: false });
+  void checkpointLab.reviewEvent(event);
+  document.getElementById("lab-notice")?.focus();
+}
 const narrative = new NarrativeController({
   read: (afterEvent, sessionId) => {
     if (!simHandle?.narrativePage) throw new Error("This WASM package does not expose scientific narrative history; rebuild the browser package");
     return simHandle.narrativePage(afterEvent, sessionId);
   },
-  onChange: (controller) => renderNarrative(narrativePanel, controller),
+  onChange: (controller) => renderNarrative(narrativePanel, controller, reviewNarrativeEvent),
   onFrame: (controller) => renderNarrativeSource(narrativePanel, controller),
 });
-const updateNarrativeVisibility = () => narrative.setEnabled(!document.hidden);
+const updateNarrativeVisibility = () => {
+  narrative.setEnabled(!document.hidden);
+  updateNarrativeInvestigation();
+};
 updateNarrativeVisibility();
 document.addEventListener("visibilitychange", updateNarrativeVisibility);
 document.getElementById("narrative-refresh")?.addEventListener("click", () => { void narrative.refresh(true); });
@@ -589,7 +779,67 @@ for (const [id, kind, direction] of [["locus-prev", "locus", -1], ["locus-next",
 const interventionPanel = document.getElementById("intervention-toolbox");
 const interventionField = (id) => document.getElementById(`intervention-${id}`);
 let interventionRegionContext = null;
-let interventionResumeSpeed = 1;
+let resumeSpeed = speedMultiplier || 1;
+const renderPauseRules = bindPauseRules(document.getElementById("owner-pause-rules"), {
+  read: pauseRuleObservation,
+  apply: ({ owner, sessionId, configRevision, rules }) => {
+    const now = pauseRuleObservation();
+    if (!now.writable || now.owner !== owner || now.sessionId !== sessionId || now.configRevision !== configRevision) {
+      throw new Error("The live owner or its configuration changed. Load the current rules.");
+    }
+    if (remoteMode) {
+      const requestId = sendRemoteControl("pause_rules", { sessionId, expectedConfigRevision: configRevision, rules });
+      if (!requestId) throw new Error(remoteCommandNotice?.message ?? "Could not submit pause rules.");
+      return "Pause rules submitted. The retained command shows the server outcome.";
+    }
+    simHandle.setPauseRules(rules);
+    observeLocalOwner();
+    return "Pause rules applied.";
+  },
+  playback: (action) => {
+    if (remoteMode) sendRemoteControl(action === "run" ? "resume" : action);
+    else controlLocalPlayback(action);
+  },
+});
+
+function pauseRuleObservation() {
+  const native = remoteMode;
+  const owner = native ? remoteClient : simHandle;
+  const status = native ? remoteClient?.ownerStatus : localOwnerStatus;
+  const sessionId = native ? remoteClient?.tracker.sessionId : status?.identity.sessionId;
+  const current = !native || remoteConnected && remoteClient?.ownerStatusAvailable
+    && remoteClient.ownerStatusEnabled && sessionId === status?.identity.sessionId;
+  const live = current && !reviewedCheckpoint;
+  const nativePlayback = native
+    ? remotePauseDockState(status, remoteClient?.controlRequests() ?? [], sessionId) : null;
+  return {
+    owner, sessionId, configRevision: live ? status?.identity.configRevision : null,
+    rules: live ? status?.pauseRules : null, reason: live ? status?.autoPauseReason : null,
+    paused: live ? (native ? nativePlayback.paused : status?.paused) : null,
+    playbackPending: nativePlayback?.playbackPending,
+    writable: live && !document.hidden && (native ? remoteOwnerAllowsMutation() : localOwnerAllowsCommands()
+      && !checkpointLoadPending && typeof simHandle.setPauseRules === "function"),
+    pending: nativePlayback?.rulesPending,
+  };
+}
+
+function controlLocalPlayback(action) {
+  if (remoteMode || document.hidden || !localOwnerAllowsCommands()) throw new Error("Wait for the live browser owner.");
+  if (action === "step") {
+    if (localOwnerStatus?.paused !== true && simHandle.frame().playback?.paused !== true) {
+      throw new Error("Pause the local owner before stepping.");
+    }
+    simHandle.tick(1);
+    observeLocalOwner();
+  } else {
+    if (speedMultiplier > 0) resumeSpeed = speedMultiplier;
+    speedMultiplier = action === "pause" ? 0 : resumeSpeed;
+    stepsSlider.value = String(speedMultiplier);
+    // Only an explicit Run action may override a latched owner condition.
+    applyPlaybackSpeed(action === "run");
+  }
+  lastPaintedFrame = null;
+}
 let interventions;
 function createInterventionController(remote) {
   return new InterventionController({
@@ -628,8 +878,12 @@ interventions = localInterventions;
 let localInterventionOwner = null;
 let remoteInterventionEndpoint = null;
 let interventionNeedsAttach = false;
-const updateInterventionVisibility = () => interventions.setEnabled(!reviewedCheckpoint && Boolean(interventionPanel?.open)
-  && !document.hidden && !interventionNeedsAttach && (!remoteMode || (remoteConnected && remoteFrame !== null)));
+const updateInterventionVisibility = () => {
+  interventions.setMutationAllowed(remoteMode ? remoteOwnerAllowsMutation() : localOwnerAllowsCommands());
+  interventions.setEnabled(!reviewedCheckpoint && Boolean(interventionPanel?.open)
+    && !document.hidden && !interventionNeedsAttach
+    && (remoteMode ? remoteConnected && remoteFrame !== null : localOwnerAllowsCommands()));
+};
 function observeInterventions(frame) {
   if (interventionNeedsAttach) {
     // A verified source must also have painted before it can stage an experiment.
@@ -667,27 +921,37 @@ interventionField("use-selected")?.addEventListener("click", () => {
   interventionField("y").value = String(creature.position[1]);
   interventionField("form-error").textContent = "";
 });
+function readInterventionAction(frame) {
+  const kind = interventionField("kind").value;
+  let action;
+  if (kind === "set_closed_world") action = { kind, closed: interventionField("closed").value === "true" };
+  else {
+    const region = interventionField("region").value === "all" ? { shape: "all" }
+      : { shape: "disc", x: interventionNumber("x"), y: interventionNumber("y"), radius: interventionNumber("radius") };
+    const world = frame?.snapshot.world;
+    if (region.shape === "disc" && region.radius > Math.min(world.width, world.height) / 2) {
+      throw new Error("Disc radius cannot exceed half the smaller world dimension");
+    }
+    action = { kind, region };
+    if (["drought", "embargo"].includes(kind)) action.ticks = interventionNumber("ticks");
+    if (kind === "drought") action.growth_scale = interventionNumber("growth-scale");
+    if (kind === "bloom") action.amount = interventionNumber("amount");
+    if (kind === "meteor") Object.assign(action, { lethality: interventionNumber("lethality"), scorch: interventionNumber("scorch") });
+  }
+  return validateInterventionAction(action);
+}
+const localStudyPanel = document.getElementById("local-study");
+const localStudy = localStudyPanel && attachLocalStudy(localStudyPanel, {
+  getOwner: () => simHandle,
+  getAction: readInterventionAction,
+  getLimit: () => wasm.checkpoint_byte_limit(),
+  createWorker: () => new Worker(new URL("./local-study-worker.js", import.meta.url), { type: "module" }),
+});
 interventionField("form")?.addEventListener("submit", async (event) => {
   event.preventDefault();
   interventionField("form-error").textContent = "";
   try {
-    const kind = interventionField("kind").value;
-    let action;
-    if (kind === "set_closed_world") action = { kind, closed: interventionField("closed").value === "true" };
-    else {
-      const region = interventionField("region").value === "all" ? { shape: "all" }
-        : { shape: "disc", x: interventionNumber("x"), y: interventionNumber("y"), radius: interventionNumber("radius") };
-      const world = interventions.frame?.snapshot.world;
-      if (region.shape === "disc" && region.radius > Math.min(world.width, world.height) / 2) {
-        throw new Error("Disc radius cannot exceed half the smaller world dimension");
-      }
-      action = { kind, region };
-      if (["drought", "embargo"].includes(kind)) action.ticks = interventionNumber("ticks");
-      if (kind === "drought") action.growth_scale = interventionNumber("growth-scale");
-      if (kind === "bloom") action.amount = interventionNumber("amount");
-      if (kind === "meteor") Object.assign(action, { lethality: interventionNumber("lethality"), scorch: interventionNumber("scorch") });
-    }
-    await interventions.stage(validateInterventionAction(action));
+    await interventions.stage(readInterventionAction(interventions.frame));
   } catch (error) { interventionField("form-error").textContent = `Action was not submitted: ${error.message || error}`; }
 });
 interventionField("retry")?.addEventListener("click", () => { void interventions.retry(); });
@@ -702,17 +966,7 @@ for (const action of ["pause", "step", "resume"]) {
     interventionField("form-error").textContent = "";
     if (remoteMode) { sendRemoteControl(action); return; }
     try {
-      if (!simHandle) throw new Error("Wait for the local owner to start");
-      if (action === "step") {
-        if (simHandle.frame().playback?.paused !== true) throw new Error("Pause the local owner before stepping this experiment");
-        simHandle.tick(1);
-      } else {
-        if (action === "pause" && speedMultiplier > 0) interventionResumeSpeed = speedMultiplier;
-        speedMultiplier = action === "pause" ? 0 : interventionResumeSpeed;
-        stepsSlider.value = String(speedMultiplier);
-        applyPlaybackSpeed();
-      }
-      lastPaintedFrame = null;
+      controlLocalPlayback(action === "resume" ? "run" : action);
     } catch (error) { interventionField("form-error").textContent = `Playback request failed: ${error.message || error}`; }
   });
 }
@@ -896,15 +1150,22 @@ document.addEventListener("keydown", (event) => {
 });
 
 stepsSlider.addEventListener("input", () => {
-  if (remoteMode) return;
+  if (remoteMode || !localOwnerAllowsCommands()) return;
+  if (speedMultiplier > 0) resumeSpeed = speedMultiplier;
   speedMultiplier = Number(stepsSlider.value);
-  applyPlaybackSpeed();
-  appendLog(`Simulation speed set to ${speedMultiplier}×`);
+  try {
+    applyPlaybackSpeed();
+    if (localOwnerAllowsCommands()) appendLog(localOwnerStatus.autoPauseReason && speedMultiplier > 0
+      ? `Selected ${speedMultiplier}× for the next Run. ${localOwnerStatus.autoPauseReason}`
+      : `Simulation speed set to ${speedMultiplier}×`);
+  } catch (error) { appendLog(`Simulation speed change stopped: ${error.message || error}`); }
 });
 
 document.addEventListener("visibilitychange", () => {
-  applyPlaybackSpeed();
+  try { applyPlaybackSpeed(); }
+  catch (error) { appendLog(`Simulation clock stopped: ${error.message || error}`); }
   updateCheckpointControls();
+  updateRemoteOwnerPolling();
 });
 
 populationSlider.addEventListener("input", () => {
@@ -942,6 +1203,131 @@ function hasPresentationFrame() {
   return remoteMode ? reviewedCheckpoint !== null || remoteFrame !== null : simHandle !== null;
 }
 
+function readOwnerStatus(handle, expectedSessionId) {
+  if (typeof handle.ownerStatus !== "function") {
+    throw new Error("This browser package cannot report owner health; reload an updated package");
+  }
+  const status = handle.ownerStatus();
+  const identity = status?.identity;
+  const fields = ["sessionId", "publicationRevision", "scientificRevision", "controlRevision", "configRevision", "tick"];
+  const exact = (value, bits) => typeof value === "string"
+    && value.length <= (bits === 128 ? 39 : 20) && /^(0|[1-9][0-9]*)$/.test(value)
+    && BigInt(value) < (1n << BigInt(bits));
+  if (status?.schema !== "scriptbots.browser-owner-status.v1" || !identity
+      || fields.some((field) => !exact(identity[field], field === "sessionId" ? 128 : 64))
+      || (expectedSessionId !== null && identity.sessionId !== expectedSessionId)
+      || !["running", "stopping", "stopped"].includes(status.lifecycle)
+      || !["ready_now", "deadline", "wake_only", "draining", "terminated", "faulted"].includes(status.driveInterest)
+      || !["healthy", "blocked", "faulted"].includes(status.health)
+      || (status.health === "blocked" ? typeof status.blocker !== "string" : status.blocker !== null)) {
+    throw new Error("The browser package returned an invalid or foreign owner status");
+  }
+  const fault = status.fault;
+  if (status.health === "faulted" ? !fault || !["scientific", "journal", "protocol"].includes(fault.kind)
+      || typeof fault.code !== "string" || typeof fault.message !== "string"
+      || (fault.kind === "scientific" && !exact(fault.tick, 64))
+      || (fault.kind === "journal" && (!exact(fault.session_id, 128) || !exact(fault.batch_sequence, 64)))
+    : fault !== null) {
+    throw new Error("The browser package returned an invalid owner fault");
+  }
+  return status;
+}
+
+function localOwnerAllowsCommands() {
+  return !!simHandle && !localClockFailure && localOwnerStatus?.lifecycle === "running"
+    && localOwnerStatus.health !== "faulted";
+}
+
+function localOwnerNeedsDrive() {
+  return !!simHandle && !localClockFailure && localOwnerStatus
+    && !["faulted", "terminated"].includes(localOwnerStatus.driveInterest);
+}
+
+function renderLocalOwnerStatus() {
+  renderPauseRules();
+  if (!localOwnerState) return;
+  const status = localOwnerStatus;
+  const fault = status?.fault;
+  const state = fault ? status.driveInterest === "draining" && !localClockFailure ? "draining" : "faulted"
+    : localClockFailure ? "clock_error" : status?.lifecycle ?? "unavailable";
+  localOwnerState.hidden = remoteMode || !simHandle || (state === "running" && !localClockFailure);
+  localOwnerState.dataset.state = state;
+  localOwnerState.dataset.sessionId = status?.identity.sessionId ?? "";
+  localOwnerState.dataset.tick = status?.identity.tick ?? "";
+  localOwnerState.dataset.faultCode = fault?.code ?? "";
+  if (localOwnerState.hidden) return;
+  const boundary = fault?.kind === "scientific" ? `tick ${fault.tick}`
+    : fault?.kind === "journal" ? `journal batch ${fault.session_id}/${fault.batch_sequence}`
+    : `tick ${status?.identity.tick ?? "unknown"}`;
+  const diagnosis = fault ? `${fault.kind} fault at ${boundary} (${fault.code}): ${fault.message}`
+    : localClockFailure ? `clock stopped at ${boundary}: ${localClockFailure}`
+    : `owner ${status?.lifecycle ?? "unavailable"} at ${boundary}`;
+  const action = state === "draining"
+    ? "No further science will run. Waiting for the retained journal evidence to settle."
+    : "The current world remains available to view and inspect. Load a saved continuation or use Reset Simulation to start another world.";
+  localOwnerState.textContent = `Local simulation ${diagnosis.slice(0, 2048)}. ${action} Existing browser saves are retained.`;
+}
+
+function observeLocalOwner() {
+  localOwnerStatus = readOwnerStatus(simHandle, localOwnerStatus?.identity.sessionId ?? null);
+  renderLocalOwnerStatus();
+  updateCheckpointControls();
+  updateInterventionVisibility();
+}
+
+function stopLocalClock(error) {
+  try { localOwnerStatus = readOwnerStatus(simHandle, localOwnerStatus?.identity.sessionId ?? null); }
+  catch (_) { /* The original drive failure remains the diagnosis if its status cannot be read. */ }
+  localClockFailure = String(error?.message || error).slice(0, 2048);
+  if (simulationTimer !== null) clearTimeout(simulationTimer);
+  simulationTimer = null;
+  renderLocalOwnerStatus();
+  updateCheckpointControls();
+  updateInterventionVisibility();
+}
+
+function remoteOwnerAllowsMutation() {
+  return remoteMode && remoteConnected && remoteClient?.ownerAllowsMutation === true;
+}
+
+function updateRemoteOwnerPolling() {
+  remoteClient?.setOwnerStatusEnabled(remoteMode && remoteConnected && !document.hidden);
+}
+
+function renderRemoteOwnerStatus() {
+  if (!remoteOwnerState) return;
+  remoteOwnerState.hidden = !remoteMode;
+  const status = remoteClient?.ownerStatus;
+  const current = remoteConnected && remoteClient?.ownerStatusAvailable === true
+    && remoteClient.ownerStatusEnabled && status?.identity.sessionId === remoteClient.tracker.sessionId;
+  const state = !current ? "unavailable" : status.health === "faulted" ? "faulted"
+    : status.lifecycle !== "running" ? status.lifecycle : status.health;
+  remoteOwnerState.dataset.state = state;
+  remoteOwnerState.dataset.sessionId = status?.identity.sessionId ?? "";
+  remoteOwnerState.dataset.tick = status?.identity.tick ?? "";
+  remoteOwnerState.dataset.publicationRevision = status?.identity.publicationRevision ?? "";
+  remoteOwnerState.dataset.faultCode = status?.fault?.code ?? "";
+  remoteOwnerState.dataset.faultTick = status?.fault?.kind === "scientific" ? status.fault.tick : "";
+  const displayed = paintedWorld()?.frame.identity;
+  remoteOwnerState.dataset.displayedTick = displayed?.tick ?? "";
+  remoteOwnerState.dataset.displayedSessionId = displayed?.sessionId ?? "";
+  remoteOwnerState.dataset.displayedView = displayed ? reviewedCheckpoint ? "checkpoint" : "live" : "unavailable";
+  let description = "Waiting for a current owner observation. Live-world commands are disabled.";
+  if (status) {
+    const fault = status.fault;
+    description = fault ? describeRemoteOwnerFault(status)
+      : `Owner ${status.lifecycle}, ${status.health}${status.blocker ? ` (${status.blocker})` : ""}; ${status.playback.paused ? "paused" : "running"} at tick ${status.identity.tick}.`;
+    description = `${current ? "Observed" : "Last observed"} ${description}`;
+    if (fault) description += displayed
+      ? ` Displayed ${reviewedCheckpoint ? "historical" : "live"} world: tick ${displayed.tick}, session ${displayed.sessionId}.`
+      : " No current canvas frame is available.";
+    if (!current) description += " Current owner health is unavailable; live-world commands are disabled.";
+    else if (!remoteOwnerAllowsMutation()) description += " Live-world commands are disabled. Inspection and saved checkpoint transfer remain available.";
+  }
+  if (remoteClient?.ownerStatusError) description += ` Status read failed: ${remoteClient.ownerStatusError}`;
+  if (remoteOwnerState.textContent !== description) remoteOwnerState.textContent = description;
+}
+
 function updateRemoteControls() {
   updateInterventionVisibility();
   updateCheckpointLabVisibility();
@@ -951,33 +1337,167 @@ function updateRemoteControls() {
     if (input) input.disabled = remoteMode;
   }
   remoteLocal.disabled = !remoteMode;
-  remoteReconnect.disabled = !remoteMode || !remoteClient || remoteConnected;
-  for (const button of [remotePause, remoteResume, remoteStep]) button.disabled = !remoteConnected || !!reviewedCheckpoint;
-  remoteRefresh.disabled = !remoteConnected || !lastRemoteCommandId;
-  remoteRetry.disabled = !remoteConnected || !!reviewedCheckpoint || !lastRemoteRequestId;
+  for (const button of [remotePause, remoteResume, remoteStep]) button.disabled = !remoteOwnerAllowsMutation() || !!reviewedCheckpoint;
+  renderRemoteCommandHistory();
+  renderRemoteCommandRecovery();
+  remoteStepBatch.syncAuthority();
+  renderRemoteStepBatch();
   captureButton.disabled = !hasPresentationFrame() || !!captureRequest || !!encodingRequest;
   remoteOverlay.hidden = !remoteMode || !!remoteFrame || !!reviewedCheckpoint;
   renderCheckpointView();
+  renderLocalOwnerStatus();
+  renderRemoteOwnerStatus();
   updateCheckpointControls();
   updateWorldNavigation();
+}
+
+function renderRemoteCommandHistory() {
+  const view = remoteCommandHistoryView(remoteClient, selectedRemoteRequestId);
+  // A connected socket can lose a lookup reply. Cursor reconnect preserves
+  // the selected original and releases the old connection's pending read.
+  remoteReconnect.disabled = !remoteMode || !remoteClient || (remoteConnected && !view.lookupPending);
+  selectedRemoteRequestId = view.selectedRequestId;
+  const options = view.entries.length ? view.entries.map((entry) => ({
+    value: entry.requestId,
+    text: `${entry.command} · ${entry.receipt
+      ? `${entry.receipt.application_state} / ${entry.receipt.journal_state}`
+      : "outcome unconfirmed"}${entry.settled ? "" : " (unresolved)"} · ${entry.requestId}`,
+  })) : [{ value: "", text: "No retained remote commands" }];
+  // Keep an open selector stable while unrelated live frames arrive.
+  if (remoteCommandHistory.options.length !== options.length || options.some((option, index) =>
+    remoteCommandHistory.options[index].value !== option.value || remoteCommandHistory.options[index].text !== option.text)) {
+    const fragment = document.createDocumentFragment();
+    for (const item of options) {
+      const option = document.createElement("option");
+      option.value = item.value;
+      option.textContent = item.text;
+      fragment.append(option);
+    }
+    remoteCommandHistory.replaceChildren(fragment);
+  }
+  if (remoteCommandHistory.value !== (view.selectedRequestId ?? "")) remoteCommandHistory.value = view.selectedRequestId ?? "";
+  remoteCommandHistory.disabled = view.entries.length === 0;
+  remoteRefresh.disabled = !view.canRefresh;
+  remoteRetry.disabled = !view.canRecover;
+  remoteCommandHistorySummary.dataset.retainedCount = String(view.entries.length);
+  remoteCommandHistorySummary.dataset.unresolvedCount = String(view.unresolvedCount);
+  let summary = view.entries.length
+    ? `${view.entries.length}/32 retained commands; ${view.unresolvedCount} unresolved. Choose any retained command to inspect or recover its outcome.`
+    : "No remote commands in this page. Saved unresolved references can be reopened below; no commands are repeated.";
+  if (view.lookupPending) summary += " An outcome lookup is pending; wait for its reply or reconnect before another lookup.";
+  else if (view.selected && !view.canRecover) summary += " Reconnect to the same owner to recover this command's outcome.";
+  if (remoteCommandHistorySummary.textContent !== summary) remoteCommandHistorySummary.textContent = summary;
+  const selected = view.selected;
+  remoteReceipt.dataset.requestId = selected?.requestId ?? "";
+  remoteReceipt.dataset.commandId = selected?.commandId ?? "";
+  let description = selected ? selected.receipt
+    ? `${selected.command} (${selected.requestId}), owner ${selected.sessionId}. ${describeRemoteCommandReceipt(selected.receipt)}`
+    : `Sent ${selected.command} (${selected.requestId}); awaiting the server's receipt. Owner ${selected.sessionId}. Outcome remains unconfirmed.`
+    : "";
+  if (selected?.error) {
+    description += ` Last ${selected.error.operation === "status" || selected.error.operation === "status_by_key" ? "outcome lookup" : "command response"} ${selected.error.status}: ${selected.error.message}.`;
+    description += selected.settled ? " The retained owner receipt above remains available."
+      : " Missing evidence does not authorize resending the mutation.";
+  }
+  if (view.lookupPending && view.lookupTargetRequestId === selected?.requestId) {
+    description += " Recovering this command's outcome; the command will not be resent.";
+  }
+  if (remoteCommandNotice?.requestId === view.selectedRequestId) description += ` ${remoteCommandNotice.message}`;
+  if (remoteReceipt.textContent !== description.trim()) remoteReceipt.textContent = description.trim();
+  return view;
+}
+
+function retainRemoteCommandRecovery(client) {
+  // This callback runs before WebSocket.send and after each owner observation.
+  // Storage failure leaves the exact original in the client for read-only recovery.
+  remoteCommandRecovery.save(client);
+  renderRemoteCommandRecovery();
+}
+
+function renderRemoteCommandRecovery() {
+  const state = remoteCommandRecovery.state;
+  const unresolved = remoteClient?.controlRequests().filter((entry) => !entry.settled).length ?? 0;
+  remoteCommandRecoveryStatus.dataset.state = state.status;
+  remoteCommandRecoveryStatus.dataset.count = String(state.count);
+  remoteCommandRecoveryStatus.dataset.endpoint = state.endpoint ?? "";
+  let message = state.count > 0
+    ? `${state.status === "saved" ? "Saved in this tab" : "Last observed saved reference"}: ${state.count} unresolved command${state.count === 1 ? "" : "s"} for ${state.endpoint}. Reloading does not reconnect or repeat commands. Reconnect explicitly, then select a command and recover its outcome.`
+    : "Unresolved playback and pause-rule command references are saved in this tab before sending. Reload restores lookup keys only; server outcomes must be read again. Closing the tab or clearing browser storage can remove these references.";
+  if (state.warning) message += ` ${state.warning}`;
+  if (unresolved && state.status !== "saved") message += ` ${unresolved} unresolved reference${unresolved === 1 ? " remains" : "s remain"} in this page.`;
+  if (remoteCommandRecoveryStatus.textContent !== message) remoteCommandRecoveryStatus.textContent = message;
+  remoteCommandRecoveryConnect.disabled = !wasmInitialized || !(state.count > 0 || unresolved > 0);
+  remoteCommandRecoverySave.hidden = !state.warning;
+  remoteCommandRecoverySave.disabled = !remoteClient?.controlRequests().length;
+  remoteCommandRecoveryClear.disabled = !remoteClient?.controlRequests().length && state.status === "empty";
+}
+
+function renderRemoteStepBatch() {
+  const batch = remoteStepBatch;
+  const pending = !!batch.pending;
+  const live = remoteOwnerAllowsMutation() && !reviewedCheckpoint;
+  const readable = batch.connected && !!batch.batchId && !pending;
+  remoteBatchCount.disabled = !batch.canStart;
+  remoteBatchRun.disabled = !live || !batch.canStart;
+  remoteBatchResume.disabled = !live || !batch.canResume;
+  remoteBatchPause.disabled = !batch.pending?.continuation;
+  remoteBatchRefresh.disabled = !readable;
+  remoteBatchFirst.disabled = !readable || !batch.page?.offset;
+  remoteBatchLatest.disabled = !readable || !batch.page?.attempted_count;
+  remoteBatchNext.disabled = !readable || batch.page?.next_offset == null;
+  remoteBatchId.disabled = pending;
+  if (remoteBatchId.dataset.boundId !== (batch.batchId ?? "")) {
+    remoteBatchId.value = batch.batchId ?? "";
+    remoteBatchId.dataset.boundId = batch.batchId ?? "";
+  }
+  remoteBatchOpen.disabled = !remoteMode || !remoteConnected || pending || !remoteBatchId.value;
+  remoteBatchClear.disabled = !batch.canClearReference;
+  remoteBatchRecoveryRefresh.disabled = !batch.canRefreshReference;
+  const savedConflict = batch.conflictingSavedReference;
+  const conflictSummary = savedConflict
+    ? `Reread saved conflict: endpoint ${savedConflict.source.url}; owner session ${savedConflict.source.sessionId}; request key ${savedConflict.creation?.idempotency_key ?? "not retained"}; requested steps ${savedConflict.creation?.count ?? "not retained"}; batch ID ${savedConflict.batchId ?? "not retained"}. This saved reference is separate from the current reference shown below. A successful Clear Batch Reference first removes this saved conflict and keeps the current reference. Server work remains unchanged.`
+    : "";
+  remoteBatchStatus.textContent = [batch.notice, batch.recoveryWarning, conflictSummary].filter(Boolean).join(" ");
+  remoteBatchStatus.dataset.state = batch.missing ? "missing" : batch.page?.phase ?? (batch.source ? "unconfirmed" : "idle");
+  const page = batch.page;
+  remoteBatchProgress.textContent = page
+    ? `Batch ${batch.batchId}; session ${batch.source.sessionId}. ${page.applied_count}/${page.requested_count} applied; ${page.attempted_count} attempted; ${page.admitted_count} admitted; ${page.settled_count} settled. State: ${page.phase}${page.advancing ? " (advance in progress)" : ""}.${page.blocking_index == null ? "" : ` Waiting at step ${page.blocking_index + 1}.`}`
+    : batch.creation ? `Requested ${batch.creation.count} steps; owner session ${batch.source.sessionId}. The creation request is retained unchanged until its outcome is known.`
+      : batch.batchId ? `Retained batch ID: ${batch.batchId}; owner session ${batch.source.sessionId}; no current receipt page.` : "";
+  remoteBatchReceipts.replaceChildren();
+  for (const entry of page?.entries ?? []) {
+    const item = document.createElement("li");
+    const error = entry.observation_error;
+    item.textContent = `Step ${entry.index + 1}: ${entry.receipt ? describeRemoteCommandReceipt(entry.receipt)
+      : `submission ${entry.submission_state}; command ${entry.command_id}; no authoritative receipt available.`}${error
+      ? ` Receipt observation (${error.code}): ${error.message}${error.diagnostic_truncated ? " [diagnostic truncated]" : ""}.` : ""}`;
+    remoteBatchReceipts.appendChild(item);
+  }
 }
 
 function updateCheckpointControls() {
   updateLocalTransferControl();
   const supportsContinuation = activeBrainPreset !== "wander";
   const recoveryBusy = browserRecovery?.pending === true;
+  const runningOwner = localOwnerAllowsCommands();
+  localStudy?.setAvailable(!remoteMode && localStudyPaused && runningOwner && localOwnerStatus.health === "healthy"
+    && supportsContinuation && !checkpointLoadPending && !browserStorePending && !recoveryBusy
+    && typeof wasm.checkpoint_byte_limit === "function" && typeof Worker === "function",
+    wasmInitialized && typeof wasm.checkpoint_byte_limit === "function" && typeof Worker === "function"
+      && !!globalThis.crypto?.subtle);
+  stepsSlider.disabled = remoteMode || !runningOwner;
   if (brainPresetSelect) brainPresetSelect.disabled = remoteMode;
   resetButton.disabled = remoteMode || brainPresetSelect?.value === "mixed_continuation";
-  if (checkpointSaveButton) checkpointSaveButton.disabled = remoteMode || !simHandle || checkpointLoadPending || !supportsContinuation;
+  if (checkpointSaveButton) checkpointSaveButton.disabled = remoteMode || !runningOwner || checkpointLoadPending || !supportsContinuation;
   if (checkpointLoadInput) checkpointLoadInput.disabled = remoteMode || !wasmInitialized || checkpointLoadPending || browserStorePending || recoveryBusy;
-  if (worldCheckpointExport) worldCheckpointExport.disabled = remoteMode || !simHandle || !supportsContinuation
+  if (worldCheckpointExport) worldCheckpointExport.disabled = remoteMode || !runningOwner || !supportsContinuation
     || checkpointLoadPending || browserStorePending || recoveryBusy || typeof simHandle.worldCheckpoint !== "function"
     || typeof wasm.world_checkpoint_byte_limit !== "function";
   if (worldCheckpointImport) worldCheckpointImport.disabled = remoteMode || !wasmInitialized
     || checkpointLoadPending || browserStorePending || recoveryBusy || typeof wasm.import_world_checkpoint !== "function"
     || typeof wasm.world_checkpoint_byte_limit !== "function";
   const storageBusy = remoteMode || !browserContinuationStore || checkpointLoadPending || browserStorePending || recoveryBusy;
-  if (browserSaveButton) browserSaveButton.disabled = storageBusy || !simHandle || !supportsContinuation;
+  if (browserSaveButton) browserSaveButton.disabled = storageBusy || !runningOwner || !supportsContinuation;
   if (browserRestoreButton) browserRestoreButton.disabled = storageBusy;
   if (checkpointCapability) checkpointCapability.textContent = remoteMode
     ? "These continuation controls apply to your local browser world. Return to Local Simulation to use them."
@@ -988,7 +1508,7 @@ function updateCheckpointControls() {
           ? "This world starts with MLP, DWRAON and Assembly founders in repeating order. Share its recipe to restart or save a continuation to retain its evolution."
           : `This saved world retains ${activeBrainFamilies.join(" + ")} brain families, including any extinct family. Resume or save it to continue; choose a new-world preset before resetting.`
         : "This local world supports saved continuations. Loading a continuation preserves its brain family and resumes paused.";
-  browserRecovery?.setAvailable(!remoteMode && !!simHandle && supportsContinuation && !document.hidden
+  browserRecovery?.setAvailable(!remoteMode && runningOwner && supportsContinuation && !document.hidden
     && !queuedReset && !checkpointLoadPending && !browserStorePending);
   renderRecoveryControls();
   updateRecipeControls();
@@ -997,15 +1517,16 @@ function updateCheckpointControls() {
 function renderRecoveryControls() {
   const busy = browserStorePending || checkpointLoadPending;
   const conflict = browserRecovery?.error?.code === "conflict";
-  const unobserved = browserRecovery?.error?.code === "unobserved";
+  const unobserved = browserRecovery?.error?.code === "unobserved"
+    || browserRecovery?.error?.recoveryObservationRequired === true;
   if (recoveryEnabled) {
     recoveryEnabled.checked = browserRecovery?.enabled === true;
-    recoveryEnabled.disabled = !browserRecovery || remoteMode || !simHandle || activeBrainPreset === "wander" || busy;
+    recoveryEnabled.disabled = !browserRecovery || remoteMode || !localOwnerAllowsCommands() || activeBrainPreset === "wander" || busy;
   }
   if (recoveryRestoreButton) recoveryRestoreButton.disabled = remoteMode || !wasmInitialized
     || !browserContinuationStore || busy || browserRecovery?.pending === true;
   if (recoveryRetryButton) {
-    recoveryRetryButton.disabled = remoteMode || !browserRecovery?.enabled
+    recoveryRetryButton.disabled = remoteMode || !localOwnerAllowsCommands() || !browserRecovery?.enabled
       || !browserRecovery.error || busy || browserRecovery.pending;
     recoveryRetryButton.textContent = conflict || unobserved ? "Use this world for recovery" : "Retry Recovery";
   }
@@ -1014,6 +1535,7 @@ function renderRecoveryControls() {
   if (browserRecovery?.pending) state = browserRecovery.enabled ? "Saving a recovery checkpoint…" : "Cancelling the previous world's recovery write…";
   else if (conflict || unobserved) state = `Recovery stopped: ${browserRecovery.error.message} Restore the saved recovery world, or choose Use this world for recovery to replace the shared recovery with this world's next checkpoint.`;
   else if (browserRecovery?.error) state = `Recovery stopped: ${browserRecovery.error.message} Use Retry Recovery after resolving the error.`;
+  else if (browserRecovery?.enabled && !localOwnerAllowsCommands()) state = "Recovery is paused because the local simulation stopped. Its last confirmed save is retained.";
   else if (browserRecovery?.enabled) state = browserRecovery.available
     ? "Recovery is on: saving changed owner state at most once every 30 seconds."
     : "Recovery is on, with new saves suspended while the page is hidden or another save/load is active.";
@@ -1031,10 +1553,11 @@ function receiveRemoteFrame(frame) {
     const browserFrame = { schema: "scriptbots.browser-frame.v1", identity: frame.identity,
       snapshot: frame.payload, environment: frame.environment, playback: frame.playback };
     validateFrameIdentity(browserFrame);
-    if (reviewedCheckpoint && reviewedCheckpoint.sourceSessionId !== frame.identity.sessionId) {
+    if (reviewedCheckpoint && (reviewedCheckpoint.recording?.helperSessionId ?? reviewedCheckpoint.sourceSessionId) !== frame.identity.sessionId) {
       checkpointLab.reset("The connected host changed; choose a checkpoint from the new session.");
     }
     remoteFrame = browserFrame;
+    updateNarrativeInvestigation();
     if (frame.coalescedPublications !== "0") {
       remoteStatus.textContent = `Connected — latest publication ${frame.identity.publicationRevision}; skipped ${frame.coalescedPublications} intermediate publications.`;
     }
@@ -1048,6 +1571,7 @@ function receiveRemoteState(state) {
   if (!remoteMode) return;
   const hadFrame = remoteFrame !== null;
   remoteConnected = state.state === "connected";
+  updateRemoteOwnerPolling();
   narrative.setConnection(remoteConnected ? null
     : `Server history is not live: ${String(state.message || state.state).slice(0, 512)}. Retained events describe the earlier observation.`);
   if (!remoteConnected) {
@@ -1058,6 +1582,7 @@ function receiveRemoteState(state) {
     lastPaintedFrame = null;
     lastPaintedLiveFrame = null;
   }
+  updateNarrativeInvestigation();
   remoteStatus.dataset.state = state.state;
   remoteStatus.textContent = state.message || state.state;
   if (["disconnected", "error", "session_changed"].includes(state.state) && hadFrame) {
@@ -1072,21 +1597,13 @@ function receiveRemoteState(state) {
 
 function receiveRemoteReceipt(reply) {
   if (!remoteMode) return;
-  if (reply.request_id !== lastRemoteRequestId && reply.request_id !== lastRemoteStatusRequestId) {
-    appendLog(`Earlier remote request ${reply.request_id}: ${reply.type === "receipt"
-      ? `${reply.receipt.application_state}; journal ${reply.receipt.journal_state}`
-      : `${reply.status}: ${reply.message}`}`);
-    return;
-  }
-  if (reply.type === "receipt") {
-    const receipt = reply.receipt;
-    lastRemoteCommandId = receipt.command_id;
-    remoteReceipt.textContent = `Command ${receipt.command_id}: application ${receipt.application_state}; journal ${receipt.journal_state}.`;
-    if (receipt.rejection_reason) remoteReceipt.textContent += ` ${JSON.stringify(receipt.rejection_reason)}`;
-  } else {
-    remoteReceipt.textContent = `Command response ${reply.status}: ${reply.message}`;
-  }
-  appendLog(remoteReceipt.textContent);
+  const view = remoteCommandHistoryView(remoteClient, selectedRemoteRequestId);
+  const target = reply.request_id === view.lookupRequestId ? view.lookupTargetRequestId : reply.request_id;
+  if (remoteCommandNotice?.requestId === target) remoteCommandNotice = null;
+  appendLog(`Remote request ${reply.request_id}: ${reply.type === "receipt"
+    ? describeRemoteCommandReceipt(reply.receipt) : `${reply.status}: ${reply.message}`}`);
+  // Every reply updates its own retained entry. Rendering reads only the
+  // explicitly selected original, including when another request replies late.
   updateRemoteControls();
 }
 
@@ -1102,12 +1619,36 @@ function connectRemote() {
       onFrame: receiveRemoteFrame,
       onState: receiveRemoteState,
       onReceipt: receiveRemoteReceipt,
+      onOwnerStatus: (client) => { if (remoteMode && remoteClient === client) updateRemoteControls(); },
+      onControlHistoryChange: retainRemoteCommandRecovery,
     });
+    const saved = remoteCommandRecovery.state;
+    const unresolved = remoteClient?.controlRequests().some((entry) => !entry.settled);
+    if ((unresolved && remoteClient.url !== nextClient.url)
+        || (saved.count > 0 && saved.endpoint !== nextClient.url)) {
+      throw new Error("Unresolved commands belong to another server. Reconnect to their original endpoint or explicitly forget their references before switching servers.");
+    }
+    if (remoteClient?.url === nextClient.url) {
+      // Preserve trusted in-memory observations across fresh subscriptions,
+      // including endpoints whose private parameters must never enter storage.
+      nextClient.inheritControlHistory(remoteClient);
+    } else if (saved.count > 0) {
+      nextClient.restoreControlRecovery(saved.raw);
+    }
     // Freeze local science before changing the active source. The saved local
     // owner is resumed only by the user's explicit Return to Local action.
     if (!remoteMode && simHandle) {
-      driveSimulation();
-      simHandle.setSpeed(0);
+      if (localOwnerNeedsDrive()) {
+        try { driveSimulation(); }
+        catch (error) { if (!localClockFailure) throw error; }
+      }
+      if (localOwnerStatus?.health === "faulted" && localOwnerNeedsDrive()) {
+        throw new Error("The local owner is still settling its fault journal. Connect after it stops draining.");
+      }
+      if (localOwnerAllowsCommands()) {
+        simHandle.setSpeed(0);
+        observeLocalOwner();
+      }
     }
     if (simulationTimer !== null) clearTimeout(simulationTimer);
     simulationTimer = null;
@@ -1121,18 +1662,20 @@ function connectRemote() {
     }
     remoteClient = nextClient;
     installedClient = true;
+    retainRemoteCommandRecovery(nextClient);
+    localStudy?.reset();
     remoteMode = true;
     recoveryReadStatus = "";
     browserRecovery?.attach(null);
     remoteConnected = false;
     remoteFrame = null;
-    lastRemoteRequestId = null;
-    lastRemoteCommandId = null;
-    lastRemoteStatusRequestId = null;
+    selectedRemoteRequestId = null;
+    remoteCommandNotice = null;
     simulationGeneration += 1;
     presentationGeneration += 1;
     lastPaintedLiveFrame = null;
     narrative.reset("remote");
+    updateNarrativeInvestigation();
     inspector.reset();
     brainInspector.reset();
     genomeInspector.reset();
@@ -1170,12 +1713,14 @@ function returnToLocalSimulation() {
   remoteMode = false;
   browserRecovery?.attach(simHandle);
   remoteConnected = false;
-  remoteClient = null;
+  // Keep disconnected command evidence available even when tab storage is
+  // unavailable. Returning to local never discards an uncertain server action.
   remoteFrame = null;
   simulationGeneration += 1;
   presentationGeneration += 1;
   lastPaintedLiveFrame = null;
   narrative.reset("local");
+  updateNarrativeInvestigation();
   inspector.reset();
   brainInspector.reset();
   genomeInspector.reset();
@@ -1192,46 +1737,103 @@ function returnToLocalSimulation() {
   remotePlayback.textContent = "";
   remoteReceipt.textContent = "";
   resetPerformanceWindows();
-  applyPlaybackSpeed();
+  try { applyPlaybackSpeed(); }
+  catch (error) { appendLog(`Local owner remains stopped: ${error.message || error}`); }
   localInterventions.emit();
   updateRemoteControls();
   scheduleSimulation();
 }
 remoteLocal.addEventListener("click", returnToLocalSimulation);
 
-function sendRemoteControl(command) {
-  try {
-    if (reviewedCheckpoint) throw new Error("Return to live before controlling the server");
-    lastRemoteCommandId = null;
-    lastRemoteStatusRequestId = null;
-    lastRemoteRequestId = remoteClient.sendControl(command);
-    remoteReceipt.textContent = `Sent ${command} (${lastRemoteRequestId}); awaiting the server's receipt.`;
-    updateRemoteControls();
-  } catch (error) {
-    if (error.requestId) {
-      lastRemoteRequestId = error.requestId;
-      remoteReceipt.textContent = `Command delivery unconfirmed (${error.requestId}): ${error.message}. Reconnect and retry with the same ID.`;
-    } else {
-      remoteReceipt.textContent = `Command was not sent: ${error.message}`;
-    }
-    updateRemoteControls();
+remoteCommandRecoveryConnect.addEventListener("click", () => {
+  const endpoint = remoteClient?.controlRequests().some((entry) => !entry.settled)
+    ? remoteClient.url : remoteCommandRecovery.state.endpoint;
+  if (!endpoint) return;
+  remoteUrl.value = endpoint;
+  connectRemote();
+});
+remoteCommandRecoverySave.addEventListener("click", () => {
+  remoteCommandRecovery.read();
+  if (remoteClient) retainRemoteCommandRecovery(remoteClient);
+  else renderRemoteCommandRecovery();
+});
+remoteCommandRecoveryClear.addEventListener("click", () => {
+  // Explicit forgetting disconnects first-class command recovery too, so a
+  // late receipt cannot silently recreate references the user just discarded.
+  const state = remoteCommandRecovery.clear();
+  if (state.status !== "empty") { renderRemoteCommandRecovery(); return; }
+  remoteClient?.disconnect();
+  remoteClient = null;
+  remoteConnected = false;
+  selectedRemoteRequestId = null;
+  remoteCommandNotice = null;
+  if (remoteMode) {
+    remoteStatus.dataset.state = "disconnected";
+    remoteStatus.textContent = "Command references forgotten. No server command was cancelled or repeated. Connect explicitly to continue.";
   }
+  updateRemoteControls();
+});
+
+function sendRemoteControl(command, options = {}) {
+  let requestId = null;
+  try {
+    if (!remoteOwnerAllowsMutation()) throw new Error("Wait for a current running owner before sending live-world commands");
+    if (reviewedCheckpoint) throw new Error("Return to live before controlling the server");
+    remoteCommandNotice = null;
+    requestId = remoteClient.sendControl(command, options);
+    selectedRemoteRequestId = requestId;
+  } catch (error) {
+    if (error.requestId) selectedRemoteRequestId = error.requestId;
+    remoteCommandNotice = { requestId: selectedRemoteRequestId, message: error.requestId
+      ? `Command delivery unconfirmed: ${error.message}. Reconnect and recover its outcome; the command will not be resent.`
+      : `Command was not sent: ${error.message}` };
+  }
+  updateRemoteControls();
+  return requestId;
 }
 
 remotePause.addEventListener("click", () => sendRemoteControl("pause"));
 remoteResume.addEventListener("click", () => sendRemoteControl("resume"));
 remoteStep.addEventListener("click", () => sendRemoteControl("step"));
-remoteRefresh.addEventListener("click", () => {
-  try { lastRemoteStatusRequestId = remoteClient.sendControl("status", { commandId: lastRemoteCommandId }); }
-  catch (error) { remoteReceipt.textContent = `Outcome lookup failed: ${error.message}`; }
+async function performRemoteBatch(operation) {
+  try { await operation(); }
+  catch (error) { remoteStepBatch.notice = String(error.message || error); }
+  renderRemoteStepBatch();
+}
+remoteBatchRun.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.start(Number(remoteBatchCount.value))));
+remoteBatchResume.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.resume()));
+remoteBatchPause.addEventListener("click", () => remoteStepBatch.pause());
+remoteBatchOpen.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.open(remoteBatchId.value)));
+remoteBatchClear.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.clearReference()));
+remoteBatchRecoveryRefresh.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.refreshReference()));
+remoteBatchRefresh.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.refresh()));
+remoteBatchFirst.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.refresh(0)));
+remoteBatchLatest.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.refresh(Math.max(0, remoteStepBatch.page.attempted_count - 1))));
+remoteBatchNext.addEventListener("click", () => performRemoteBatch(() => remoteStepBatch.refresh(remoteStepBatch.page.next_offset)));
+remoteBatchId.addEventListener("input", renderRemoteStepBatch);
+remoteCommandHistory.addEventListener("change", () => {
+  selectedRemoteRequestId = remoteCommandHistory.value || null;
+  remoteCommandNotice = null;
+  renderRemoteCommandHistory();
 });
-remoteRetry.addEventListener("click", () => {
+
+function recoverSelectedRemoteCommand(refreshOnly = false) {
+  const view = remoteCommandHistoryView(remoteClient, selectedRemoteRequestId);
   try {
-    if (reviewedCheckpoint) throw new Error("Return to live before retrying a server command");
-    remoteClient.retryControl(lastRemoteRequestId);
-    remoteReceipt.textContent = `Retried the same command identity (${lastRemoteRequestId}); awaiting the server's receipt.`;
-  } catch (error) { remoteReceipt.textContent = `Retry failed: ${error.message}`; }
-});
+    if (!view.canRecover || (refreshOnly && !view.canRefresh)) {
+      throw new Error(view.lookupPending ? "An outcome lookup is already pending; wait or reconnect"
+        : "Select a retained command and connect to its original owner");
+    }
+    remoteCommandNotice = null;
+    if (refreshOnly) remoteClient.sendControl("status", { commandId: view.selected.commandId });
+    else remoteClient.retryControl(view.selectedRequestId);
+  } catch (error) {
+    remoteCommandNotice = { requestId: view.selectedRequestId, message: `Outcome recovery failed: ${error.message}` };
+  }
+  renderRemoteCommandHistory();
+}
+remoteRefresh.addEventListener("click", () => recoverSelectedRemoteCommand(true));
+remoteRetry.addEventListener("click", () => recoverSelectedRemoteCommand());
 
 function resetPerformanceWindows(snapshot = null) {
   const now = performance.now();
@@ -1318,6 +1920,11 @@ function validateFrameIdentity(frame) {
 }
 
 function observePresentedLiveFrame(frame) {
+  const paused = frame.playback?.paused === true;
+  if (!remoteMode && localStudyPaused !== paused) {
+    localStudyPaused = paused;
+    updateCheckpointControls();
+  }
   lastPaintedLiveFrame = { simulationGeneration, sessionId: frame.identity.sessionId };
   inspector.observe(frame, simulationGeneration);
   brainInspector.observe(frame, simulationGeneration);
@@ -1384,7 +1991,7 @@ function drawSnapshot(frame, historical = false) {
         environmentStatus.dataset.layer = environmentLayer?.value ?? "combined";
       }
       rendererStatus.dataset.view = historical ? "checkpoint" : "live";
-      rendererStatus.dataset.checkpointId = historical ? reviewedCheckpoint.checkpoint.checkpoint_id : "";
+      Object.assign(rendererStatus.dataset, checkpointProvenance(historical ? reviewedCheckpoint : null));
       renderCheckpointView();
       captureAdmittedFrame(frame.identity);
       if (!historical) observePresentedLiveFrame(frame);
@@ -1441,9 +2048,12 @@ function captureAdmittedFrame(frameIdentity) {
     const identity = { ...frameIdentity };
     const capturedView = lastPaintedFrame.view;
     const checkpoint = reviewedCheckpoint?.checkpoint;
+    const provenance = checkpointProvenance(reviewedCheckpoint);
+    const interval = provenance.verificationKind === "captured_interval";
     const backend = rendererStatus.dataset.renderer;
     const filename = checkpoint
-      ? `scriptbots-checkpoint-${checkpoint.checkpoint_id}-t${checkpoint.tick}-${checkpoint.world_digest_v1}-${backend}.png`
+      ? interval ? `scriptbots-replay-${checkpoint.checkpoint_id}-from${provenance.sourceTick}-t${identity.tick}-${backend}.png`
+        : `scriptbots-checkpoint-${checkpoint.checkpoint_id}-t${checkpoint.tick}-${checkpoint.world_digest_v1}-${backend}.png`
       : `scriptbots-session-${identity.sessionId}-p${identity.publicationRevision}-s${identity.scientificRevision}-c${identity.controlRevision}-g${identity.configRevision}-t${identity.tick}-${backend}.png`;
     request.encoding = true;
     encodingRequest = request;
@@ -1472,12 +2082,13 @@ function captureAdmittedFrame(frameIdentity) {
         link.href = captureUrl;
         link.download = filename;
         link.click();
-        Object.assign(captureStatus.dataset, identity, { renderer: backend, state: "ready", filename,
-          view: checkpoint ? "checkpoint" : "live", checkpointId: checkpoint?.checkpoint_id ?? "",
-          worldDigestV1: checkpoint?.world_digest_v1 ?? "", cameraZoom: String(capturedView.zoom),
+        Object.assign(captureStatus.dataset, identity, provenance, { renderer: backend, state: "ready", filename,
+          view: checkpoint ? "checkpoint" : "live", cameraZoom: String(capturedView.zoom),
           cameraCenterX: String(capturedView.centerX), cameraCenterY: String(capturedView.centerY) });
         captureStatus.textContent = checkpoint
-          ? `Saved-world PNG ready — ${checkpoint.checkpoint_id}, tick ${checkpoint.tick}, world digest ${checkpoint.world_digest_v1} (${backend === "webgpu" ? "WebGPU" : "Canvas 2D"})`
+          ? interval
+            ? `Historical PNG ready — tick ${identity.tick}, source ${checkpoint.checkpoint_id} at tick ${provenance.sourceTick}, source world digest ${provenance.sourceWorldDigestV1}; interval verified through captured current tick ${provenance.verifiedThroughTick}, digest ${provenance.capturedCurrentDigest}; no separate target digest (${backend === "webgpu" ? "WebGPU" : "Canvas 2D"})`
+            : `Saved-world PNG ready — ${checkpoint.checkpoint_id}, tick ${checkpoint.tick}, world digest ${checkpoint.world_digest_v1} (${backend === "webgpu" ? "WebGPU" : "Canvas 2D"})`
           : `PNG ready — tick ${identity.tick}, science revision ${identity.scientificRevision}, publication ${identity.publicationRevision} (${backend === "webgpu" ? "WebGPU" : "Canvas 2D"})`;
         finishCapture(request);
       } catch (error) {
@@ -1491,9 +2102,11 @@ function captureAdmittedFrame(frameIdentity) {
 }
 
 window.addEventListener("pagehide", () => {
+  localStudy?.reset();
   cancelWorldDrag();
   browserRecovery?.setEnabled(false);
   narrative.setEnabled(false);
+  narrativeInvestigation.setSource(null, null);
   checkpointLab.setEnabled(false);
   experiments.setEnabled(false);
   if (experimentExportUrl) URL.revokeObjectURL(experimentExportUrl);
@@ -1579,6 +2192,7 @@ function presentSimulation(now) {
     const frame = reviewedCheckpoint?.frame ?? liveFrame;
     const presented = drawSnapshot(frame, !!reviewedCheckpoint);
     updateStats(frame.snapshot, now, !!reviewedCheckpoint);
+    if (presented && remoteMode && remoteClient?.ownerStatus?.fault) renderRemoteOwnerStatus();
     if (presented && presentationFailure) {
       if (rendererStatus.textContent === presentationFailure.message) {
         rendererStatus.textContent = presentationFailure.previousStatus;
@@ -1619,8 +2233,15 @@ function presentSimulation(now) {
 }
 
 function driveSimulation() {
-  if (remoteMode || !simHandle || simulationStartedAt === null) return;
-  const receipt = simHandle.drive(performance.now() - simulationStartedAt);
+  if (remoteMode || !localOwnerNeedsDrive() || simulationStartedAt === null) return;
+  let receipt;
+  try {
+    receipt = simHandle.drive(performance.now() - simulationStartedAt);
+    observeLocalOwner();
+  } catch (error) {
+    stopLocalClock(error);
+    throw error;
+  }
   if (receipt.automatic_steps_skipped > 0) {
     appendLog(
       `Simulation timer missed ${receipt.automatic_steps_skipped} tick opportunities; completed ${receipt.scientific_steps} bounded catch-up ticks`,
@@ -1628,12 +2249,18 @@ function driveSimulation() {
   }
 }
 
-function applyPlaybackSpeed() {
-  if (remoteMode || !simHandle) return;
+function applyPlaybackSpeed(overridePause = false) {
+  if (remoteMode || !localOwnerAllowsCommands()) return;
   // Settle the prior speed up to this input boundary before applying the new
   // canonical command. Resuming never accrues science for a hidden interval.
   driveSimulation();
-  simHandle.setSpeed(document.hidden ? 0 : speedMultiplier);
+  if (!localOwnerAllowsCommands()) return;
+  // Visibility, returning to the local view and a slider change must preserve the owner latch.
+  if (!overridePause && !document.hidden && speedMultiplier > 0 && localOwnerStatus.autoPauseReason) return;
+  try {
+    simHandle.setSpeed(document.hidden ? 0 : speedMultiplier);
+    observeLocalOwner();
+  } catch (error) { stopLocalClock(error); throw error; }
 }
 
 function releaseSimulation(handle) {
@@ -1645,18 +2272,24 @@ function releaseSimulation(handle) {
   }
 }
 
-function replaceSimulation(next, { continuation = false, permalink = null, expectedTick = null, expectedBrainPreset = null, expectedLaunchKind = null } = {}) {
+function replaceSimulation(next, { continuation = false, permalink = null, expectedTick = null, storedRecord = null, expectedBrainPreset = null, expectedLaunchKind = null } = {}) {
   const nextSpeed = continuation ? 0 : speedMultiplier;
   let frame;
+  let ownerStatus;
   let brainPreset;
   let brainFamilies = [];
   let launchInfo;
   try {
     // All fallible owner reads happen before the active world, clock, or UI is
     // changed. Refusing a candidate must leave the previous owner usable.
-    next.setSpeed(document.hidden ? 0 : nextSpeed);
+    if (storedRecord) pauseStoredContinuation(next, storedRecord);
+    else next.setSpeed(document.hidden ? 0 : nextSpeed);
     frame = next.frame();
     validateFrameIdentity(frame);
+    ownerStatus = readOwnerStatus(next, frame.identity.sessionId);
+    if (ownerStatus.health === "faulted" || ownerStatus.lifecycle !== "running") {
+      throw new Error("The replacement browser owner is not runnable");
+    }
     if (expectedTick !== null && frame.identity.tick !== expectedTick) {
       throw new Error("Saved continuation tick does not match its checkpoint bytes");
     }
@@ -1693,7 +2326,11 @@ function replaceSimulation(next, { continuation = false, permalink = null, expec
   }
 
   const previous = simHandle;
+  localStudy?.reset();
   simHandle = next;
+  localStudyPaused = frame.playback?.paused === true;
+  localOwnerStatus = ownerStatus;
+  localClockFailure = null;
   recoveryReadStatus = "";
   browserRecovery?.attach(next);
   activeBrainPreset = brainPreset;
@@ -1727,13 +2364,14 @@ function replaceSimulation(next, { continuation = false, permalink = null, expec
   if (captureRequest) finishCapture(captureRequest, new Error("World changed during capture; try again"));
   captureButton.disabled = !!captureRequest || !!encodingRequest;
   updateCheckpointControls();
+  renderLocalOwnerStatus();
   if (previous) releaseSimulation(previous);
   scheduleSimulation();
   return { frame, permalink, launchInfo };
 }
 
 function scheduleSimulation() {
-  if (!remoteMode && simHandle && simulationTimer === null) {
+  if (!remoteMode && localOwnerNeedsDrive() && simulationTimer === null) {
     simulationTimer = setTimeout(pumpSimulation, 1000 / 60);
   }
 }
@@ -1759,7 +2397,7 @@ function pumpSimulation() {
     simulationTimer = null;
     return;
   }
-  if (browserRecovery?.enabled) {
+  if (browserRecovery?.enabled && localOwnerAllowsCommands()) {
     browserRecovery.setAvailable(!document.hidden && !checkpointLoadPending && !browserStorePending
       && !queuedReset && activeBrainPreset !== "wander");
     // Recovery observes the completed owner boundary. Capturing never drives
@@ -2071,9 +2709,9 @@ checkpointSaveButton?.addEventListener("click", () => {
   }
 });
 
-function installContinuation(bytes, expectedTick = null, scientificCheckpoint = false) {
+function installContinuation(bytes, { expectedTick = null, scientificCheckpoint = false, storedRecord = null } = {}) {
   const next = scientificCheckpoint ? wasm.import_world_checkpoint(bytes) : wasm.restore_checkpoint(bytes);
-  const installed = replaceSimulation(next, { continuation: true, expectedTick,
+  const installed = replaceSimulation(next, { continuation: true, expectedTick: storedRecord?.tick ?? expectedTick, storedRecord,
     expectedLaunchKind: scientificCheckpoint ? "scientific_checkpoint" : null });
   currentPermalink = null;
   if (permalinkInput) permalinkInput.value = "";
@@ -2133,7 +2771,7 @@ worldCheckpointImport?.addEventListener("change", async () => {
       worldCheckpointStatus.textContent = "Scientific import cancelled because the active world changed.";
       return;
     }
-    const installed = installContinuation(bytes, null, true);
+    const installed = installContinuation(bytes, { scientificCheckpoint: true });
     worldCheckpointStatus.textContent = `Imported scientific state at tick ${installed.frame.identity.tick}; the new browser session is paused. Original host commands, scheduled changes and durable history are not continued.`;
   } catch (error) {
     worldCheckpointStatus.textContent = `Scientific import failed: ${error.message || error}`;
@@ -2191,7 +2829,8 @@ recoveryEnabled?.addEventListener("change", () => {
 recoveryRetryButton?.addEventListener("click", async () => {
   if (!browserRecovery?.enabled || !browserRecovery.error || remoteMode || browserStorePending
       || checkpointLoadPending || browserRecovery.pending) return;
-  if (!["conflict", "unobserved"].includes(browserRecovery.error.code)) {
+  if (!["conflict", "unobserved"].includes(browserRecovery.error.code)
+      && !browserRecovery.error.recoveryObservationRequired) {
     // A quota/abort retry retains its original comparison. It must not silently
     // authorize replacing a newer checkpoint saved by another tab meanwhile.
     recoveryReadStatus = "";
@@ -2249,7 +2888,7 @@ recoveryRestoreButton?.addEventListener("click", async () => {
       recoveryReadStatus = "Recovery restore cancelled because the active world changed.";
       return;
     }
-    const installed = installContinuation(bytes, record.tick);
+    const installed = installContinuation(bytes, { storedRecord: record });
     recoveryReadStatus = `Restored recovery at tick ${installed.frame.identity.tick}; paused. Enable recovery explicitly for this restored world.`;
   } catch (error) {
     recoveryReadStatus = `Recovery restore failed: ${error.message || error}`;
@@ -2272,7 +2911,7 @@ browserSaveButton?.addEventListener("click", async () => {
     const frame = simHandle.frame();
     validateFrameIdentity(frame);
     const record = await browserContinuationStore.save(
-      new Blob([bytes], { type: "application/octet-stream" }), frame.identity.tick,
+      new Blob([bytes], { type: "application/octet-stream" }), frame.identity,
     );
     browserCheckpointStatus.textContent = `Saved continuation in this browser: ${storedContinuationDescription(record)}.`
       + (generation !== simulationGeneration || remoteMode ? " The displayed world has since changed." : "");
@@ -2309,7 +2948,7 @@ browserRestoreButton?.addEventListener("click", async () => {
       browserCheckpointStatus.textContent = "Browser restore cancelled because the active world changed.";
       return;
     }
-    const installed = installContinuation(bytes, record.tick);
+    const installed = installContinuation(bytes, { storedRecord: record });
     browserCheckpointStatus.textContent = `Restored browser continuation at tick ${installed.frame.identity.tick}; paused.`;
   } catch (error) {
     browserCheckpointStatus.textContent = `Browser restore failed: ${error.message || error}`;

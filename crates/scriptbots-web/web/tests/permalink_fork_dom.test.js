@@ -161,9 +161,11 @@ const mockWasmModule = `
 
   export function checkpoint_byte_limit() { return 1024; }
   export function restore_checkpoint(bytes) {
-    if (![1, 9].includes(bytes.length) || bytes[0] !== 42) throw new Error("intentional checkpoint refusal");
-    const tick = bytes.length === 1 ? 37 : Number(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(1, true));
-    return createHandle("checkpoint", "sbw1.continuation", tick, owners.checkpointPreset || "mlp");
+    if (![1, 9, 17].includes(bytes.length) || bytes[0] !== 42) throw new Error("intentional checkpoint refusal");
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const tick = bytes.length === 1 ? 37 : Number(view.getBigUint64(1, true));
+    const sessionId = bytes.length === 17 ? String(view.getBigUint64(9, true)) : null;
+    return createHandle("checkpoint", "sbw1.continuation", tick, owners.checkpointPreset || "mlp", 1, 200, sessionId);
   }
   export function world_checkpoint_byte_limit() { return 1024; }
   export function import_world_checkpoint(bytes) {
@@ -171,13 +173,13 @@ const mockWasmModule = `
     return createHandle("scientific", "", 73, owners.checkpointPreset || "mlp", "18446744073709551615");
   }
   export function decode_remote_frame_binary(bytes) {
-    if (!window.__remoteTransferTest?.frame || bytes.length !== 1 || bytes[0] !== 91) {
-      throw new Error("No remote frame in this lifecycle fixture");
-    }
-    return structuredClone(window.__remoteTransferTest.frame);
+    const fixture = window.__remoteTransferTest;
+    const value = bytes[0] === 91 ? fixture?.frame : fixture?.otherFrames?.[bytes[0]];
+    if (!value || bytes.length !== 1) throw new Error("No remote frame in this lifecycle fixture");
+    return structuredClone(value);
   }
 
-  function createHandle(kind, link, initialTick = 0, preset = "mlp", seed = 1, population = 200) {
+  function createHandle(kind, link, initialTick = 0, preset = "mlp", seed = 1, population = 200, restoredSessionId = null) {
     const failure = owners.nextFailure;
     owners.nextFailure = null;
     if (failure === "create") throw new Error("intentional create failure");
@@ -187,7 +189,8 @@ const mockWasmModule = `
       : ["mlp", "dwraon", "assembly"].includes(preset) ? [preset] : [];
     const record = { id: owners.records.length + 1, kind, preset, seed: String(seed), population, tick: initialTick,
       freeCalls: 0, driveCalls: 0, frameCalls: 0, narrativeReads: 0, permalinkCalls: 0, elapsed: 0, speed: 1,
-      speedCalls: 0, stepCalls: 0 };
+      speedCalls: 0, stepCalls: 0, checkpointCalls: 0, fault: null, drainRemaining: 0, journalSettled: false };
+    record.sessionId = restoredSessionId ?? String(2000 + record.id);
     owners.records.push(record);
     let credit = 0;
     function check(stage) {
@@ -202,6 +205,16 @@ const mockWasmModule = `
       permalinkOf() { check("permalink"); record.permalinkCalls += 1; return link; },
       brainPreset() { check("preset"); return preset; },
       brainFamilies() { check("families"); return [...families]; },
+      ownerStatus: failure === "owner_status_missing" ? undefined : function () {
+        check("owner_status");
+        return { schema: failure === "owner_status_schema" ? "unsupported" : "scriptbots.browser-owner-status.v1",
+          identity: { sessionId: failure === "owner_status_foreign" ? String(BigInt(record.sessionId) + 1n) : record.sessionId,
+            publicationRevision: String(record.tick + 400), scientificRevision: String(record.tick + 100),
+            controlRevision: "20", configRevision: "10", tick: String(record.tick) },
+          lifecycle: "running", health: record.fault ? "faulted" : "healthy", blocker: null,
+          fault: record.fault, driveInterest: record.fault ? record.drainRemaining ? "draining" : "faulted"
+            : record.speed === 0 ? "wake_only" : "deadline" };
+      },
       launchInfo: failure === "launch_missing" ? undefined : function () {
         check("launch");
         if (failure === "launch_schema") return { kind: "browser_launch", semantics: "saved_owner_continuation", shareable: true };
@@ -224,7 +237,7 @@ const mockWasmModule = `
       narrativePage(afterEvent, expectedSessionId) {
         check("narrative");
         record.narrativeReads += 1;
-        if (expectedSessionId !== String(2000 + record.id) || !["0", "1"].includes(afterEvent)) {
+        if (expectedSessionId !== record.sessionId || !["0", "1"].includes(afterEvent)) {
           throw new Error("narrative fixture refused a foreign session or cursor");
         }
         return { schema: "scriptbots.remote-frame.v2", kind: "events", identity: {
@@ -238,9 +251,13 @@ const mockWasmModule = `
       },
       checkpoint() {
         check("checkpoint");
-        const bytes = new Uint8Array(9);
+        record.checkpointCalls += 1;
+        if (record.fault) throw new Error("faulted fixture cannot checkpoint");
+        const bytes = new Uint8Array(17);
         bytes[0] = 42;
-        new DataView(bytes.buffer).setBigUint64(1, BigInt(record.tick), true);
+        const view = new DataView(bytes.buffer);
+        view.setBigUint64(1, BigInt(record.tick), true);
+        view.setBigUint64(9, BigInt(record.sessionId), true);
         return bytes;
       },
       worldCheckpoint() {
@@ -248,11 +265,33 @@ const mockWasmModule = `
         record.worldExports = (record.worldExports || 0) + 1;
         return new Uint8Array([77]);
       },
-      setSpeed(value) { check("speed"); record.speedCalls += 1; record.speed = value; },
+      setSpeed(value) {
+        check("speed");
+        record.speedCalls += 1;
+        if (record.fault) throw new Error("faulted fixture cannot change playback");
+        record.speed = value;
+      },
       drive(now) {
         check("drive");
         record.driveCalls += 1;
         if (owners.failDriveId === record.id) throw new Error("intentional clock failure");
+        if (record.fault) {
+          if (owners.holdFaultDrain) return { scientific_steps: 0, automatic_steps_skipped: 0 };
+          if (record.drainRemaining > 0) record.drainRemaining -= 1;
+          if (record.drainRemaining === 0) {
+            record.journalSettled = true;
+            throw new Error("fixture completed scientific fault: " + record.fault.code);
+          }
+          return { scientific_steps: 0, automatic_steps_skipped: 0 };
+        }
+        if (owners.scientificFaultId === record.id) {
+          record.tick += 1;
+          record.elapsed = now;
+          record.fault = { kind: "scientific", tick: String(record.tick), code: "brain_spawn_fixture",
+            message: "<img src=x onerror=window.__faultMarkupExecuted=true> deliberate completed fault" };
+          record.drainRemaining = 2;
+          return { scientific_steps: 1, automatic_steps_skipped: 0 };
+        }
         if (now < record.elapsed) throw new Error("owner clock rewound");
         credit += (now - record.elapsed) * record.speed * 60 / 1000;
         record.elapsed = now;
@@ -270,7 +309,7 @@ const mockWasmModule = `
         }
         const snapshot = this.snapshot();
         return { schema: "scriptbots.browser-frame.v1", snapshot, identity: {
-          sessionId: String(2000 + record.id), publicationRevision: String(snapshot.tick + 400),
+          sessionId: record.sessionId, publicationRevision: String(snapshot.tick + 400),
           scientificRevision: String(snapshot.tick + 100), controlRevision: "20",
           configRevision: "10", tick: String(snapshot.tick + (failure === "identity" ? 1 : 0))
         } };
@@ -305,7 +344,7 @@ const mockWasmModule = `
 `;
 
 async function runOwnerLifecycleCases(page, context) {
-  const observations = { refusals: [], recoveries: [], replacements: [], presentationRecoveries: [] };
+  const observations = { refusals: [], recoveries: [], replacements: [], presentationRecoveries: [], automaticFaults: [] };
   await page.evaluate(() => {
     const read = File.prototype.arrayBuffer;
     File.prototype.arrayBuffer = function () {
@@ -324,13 +363,16 @@ async function runOwnerLifecycleCases(page, context) {
     presentedTick: document.getElementById("renderer-status").dataset.snapshotTick,
     presentationState: document.getElementById("renderer-status").dataset.presentationState,
     rendererStatus: document.getElementById("renderer-status").textContent,
+    ownerState: { ...document.getElementById("local-owner-state").dataset },
+    ownerNotice: document.getElementById("local-owner-state").textContent,
+    ownerNoticeHidden: document.getElementById("local-owner-state").hidden,
     speed: document.getElementById("steps-per-frame").value,
     preset: document.getElementById("brain-preset").value,
   }));
   const activeOwner = (value) => {
     const live = value.records.filter((owner) => owner.freeCalls === 0);
     if (live.length !== 1 || value.records.some((owner) => owner.freeCalls > 1)
-        || value.session !== String(2000 + live[0].id)
+        || value.session !== live[0].sessionId
         || value.pendingFrames !== 1 || value.maximumFrames !== 1) {
       throw new Error(`Expected one live, presented owner: ${JSON.stringify(value)}`);
     }
@@ -666,7 +708,8 @@ async function runOwnerLifecycleCases(page, context) {
   // each failed candidate must be freed without moving the paused old world.
   await setSpeed(0);
   for (const operation of ["reset", "permalink", "checkpoint", "scientific"]) {
-    for (const failure of ["create", "speed", "frame", "snapshot", "identity", "launch", "launch_schema", "launch_seed",
+    for (const failure of ["create", "speed", "frame", "snapshot", "identity", "owner_status", "owner_status_missing",
+      "owner_status_schema", "owner_status_foreign", "launch", "launch_schema", "launch_seed",
       ["checkpoint", "scientific"].includes(operation) ? "preset" : "permalink",
       ...(operation === "scientific" ? ["launch_missing", "families"] : [])]) {
       const before = await state();
@@ -764,6 +807,84 @@ async function runOwnerLifecycleCases(page, context) {
     }
     observations.recoveries.push({ operation, previousOwner: previous.id, newOwner: next.id,
       tickBeforeResume: next.tick, tickAfterResume: running.tick, pendingTimers: resumed.pendingTimers });
+  }
+
+  // The explicit WASM double publishes a completed scientific fault before its
+  // journal settles. The production timer must keep draining evidence, expose
+  // the fault immediately, then stop only that timer while paint stays readable.
+  for (const operation of ["reset", "permalink", "checkpoint"]) {
+    await setSpeed(1);
+    await context.clock.runFor(32);
+    const previous = activeOwner(await state());
+    await page.evaluate((ownerId) => {
+      window.__ownerTest.scientificFaultId = ownerId;
+      window.__ownerTest.holdFaultDrain = true;
+    }, previous.id);
+    await context.clock.runFor(64);
+    const draining = await state();
+    const faulted = activeOwner(draining);
+    const controls = await page.evaluate(() => ({
+      stopped: ["steps-per-frame", "checkpoint-save", "checkpoint-browser-save", "world-checkpoint-export",
+        "checkpoint-recovery-enabled"].every((id) => document.getElementById(id).disabled),
+      canReplace: ["reset-btn", "checkpoint-load", "load-permalink-btn"]
+        .every((id) => !document.getElementById(id).disabled),
+    }));
+    if (faulted.id !== previous.id || faulted.tick !== previous.tick + 1 || faulted.journalSettled
+        || draining.pendingTimers !== 1 || draining.ownerNoticeHidden
+        || draining.ownerState.state !== "draining" || draining.ownerState.tick !== String(faulted.tick)
+        || draining.ownerState.faultCode !== "brain_spawn_fixture" || !controls.stopped || !controls.canReplace
+        || !draining.ownerNotice.includes("Waiting for the retained journal")
+        || !draining.ownerNotice.includes("<img src=x onerror=window.__faultMarkupExecuted=true>")
+        || await page.locator("#local-owner-state img").count() !== 0) {
+      throw new Error(`Completed fault was concealed or abandoned before journal settlement: ${JSON.stringify({ draining, controls })}`);
+    }
+    await setSpeed(3);
+    await page.evaluate(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      document.getElementById("remote-connect").click();
+    });
+    await context.clock.runFor(32);
+    const stillDraining = await state();
+    if (activeOwner(stillDraining).tick !== faulted.tick
+        || activeOwner(stillDraining).speedCalls !== faulted.speedCalls || stillDraining.pendingTimers !== 1
+        || !await page.isDisabled("#remote-local")
+        || !(await page.textContent("#remote-status")).includes("still settling its fault journal")
+        || await page.evaluate(() => !!window.__faultMarkupExecuted)) {
+      throw new Error("Playback or remote connection interrupted the faulted owner's journal drain");
+    }
+    await page.evaluate(() => { window.__ownerTest.holdFaultDrain = false; });
+    await context.clock.runFor(64);
+    const stopped = await state();
+    if (!activeOwner(stopped).journalSettled || stopped.pendingTimers !== 0
+        || stopped.ownerNoticeHidden || stopped.ownerState.state !== "faulted"
+        || stopped.ownerState.tick !== String(faulted.tick) || stopped.presentedTick !== String(faulted.tick)
+        || !stopped.ownerNotice.includes("Load a saved continuation or use Reset")) {
+      throw new Error(`Settled scientific fault failed to stop its clock visibly: ${JSON.stringify(stopped)}`);
+    }
+    await context.clock.runFor(128);
+    const retained = activeOwner(await state());
+    if (retained.driveCalls !== activeOwner(stopped).driveCalls || retained.tick !== faulted.tick
+        || retained.frameCalls <= activeOwner(stopped).frameCalls || retained.freeCalls !== 0) {
+      throw new Error("Terminal fault restarted time or discarded its readable world");
+    }
+    await page.evaluate(() => { window.__ownerTest.nextFailure = "owner_status"; });
+    await replace(operation);
+    const refused = await state();
+    if (activeOwner(refused).id !== previous.id || refused.pendingTimers !== 0
+        || refused.ownerState.state !== "faulted" || activeOwner(refused).tick !== faulted.tick) {
+      throw new Error(`${operation} refusal cleared the terminal scientific fault`);
+    }
+    await replace(operation);
+    const recovered = await state();
+    const next = activeOwner(recovered);
+    if (next.id === previous.id || recovered.records[previous.id - 1].freeCalls !== 1
+        || !recovered.ownerNoticeHidden || recovered.pendingTimers !== 1 || recovered.maximumTimers !== 1
+        || recovered.records[previous.id - 1].driveCalls !== retained.driveCalls) {
+      throw new Error(`${operation} did not explicitly replace the stopped owner exactly once`);
+    }
+    observations.automaticFaults.push({ operation, previousOwner: previous.id, completedTick: faulted.tick,
+      drainingTimers: draining.pendingTimers, stoppedTimers: stopped.pendingTimers, journalSettled: true,
+      retainedFrameReads: retained.frameCalls - activeOwner(stopped).frameCalls, replacementOwner: next.id });
   }
 
   for (const operation of ["permalink", "reset", "checkpoint", "reset"]) {
@@ -930,10 +1051,18 @@ async function runOwnerLifecycleCases(page, context) {
   });
 
   const storedRefusals = [];
-  for (const defect of ["tick", "corrupt", "oversized", "version"]) {
+  for (const defect of ["tick", "same-tick swap", "corrupt", "oversized", "version"]) {
     await page.evaluate(async (defect) => {
       const record = { ...window.__storedGoodRecord };
-      if (defect === "tick") record.tick = String(BigInt(record.tick) + 1n);
+      if (defect === "tick") {
+        delete record.source; // Legacy tick-only saves still verify their bytes.
+        record.tick = String(BigInt(record.tick) + 1n);
+      }
+      if (defect === "same-tick swap") {
+        const bytes = await record.blob.arrayBuffer();
+        new DataView(bytes).setBigUint64(9, BigInt(record.source.sessionId) + 1n, true);
+        record.blob = new Blob([bytes]);
+      }
       if (defect === "corrupt") record.blob = new Blob([new Uint8Array([0])]);
       if (defect === "oversized") record.blob = new Blob([new Uint8Array(1025)]);
       if (defect === "version") record.schema = "scriptbots.browser-continuation.v999";
@@ -950,9 +1079,10 @@ async function runOwnerLifecycleCases(page, context) {
     const reads = await page.evaluate(() => { window.__restoreBlobRead(); return window.__storedReadCount; });
     const candidates = after.records.slice(before.records.length);
     if (activeOwner(after).id !== activeOwner(before).id || activeOwner(after).tick !== activeOwner(before).tick
-        || candidates.length !== (defect === "tick" ? 1 : 0) || candidates.some((owner) => owner.freeCalls !== 1)
+        || candidates.length !== (["tick", "same-tick swap"].includes(defect) ? 1 : 0)
+        || candidates.some((owner) => owner.freeCalls !== 1 || owner.speedCalls !== 0)
         || after.pendingTimers !== 1 || after.maximumTimers !== 1
-        || reads !== (["tick", "corrupt"].includes(defect) ? 1 : 0)) {
+        || reads !== (["tick", "same-tick swap", "corrupt"].includes(defect) ? 1 : 0)) {
       throw new Error(`Stored ${defect} did not preserve the owner or byte-allocation boundary`);
     }
     storedRefusals.push({ defect, reads, candidates: candidates.length, message });
@@ -1070,7 +1200,7 @@ async function runOwnerLifecycleCases(page, context) {
       byteTick: String(new DataView(bytes.buffer).getBigUint64(1, true)), byteTag: bytes[0] };
   });
   if (firstRecovery.tick !== String(recoveryOwner.tick) || firstRecovery.byteTick !== firstRecovery.tick
-      || firstRecovery.byteTag !== 42 || firstRecovery.source.sessionId !== String(2000 + recoveryOwner.id)
+      || firstRecovery.byteTag !== 42 || firstRecovery.source.sessionId !== recoveryOwner.sessionId
       || firstRecovery.manualTick !== "37" || activeOwner(await state()).tick !== recoveryOwner.tick) {
     throw new Error("Recovery saved a different owner cut, changed the manual slot, or advanced paused science");
   }
@@ -1121,9 +1251,11 @@ async function runOwnerLifecycleCases(page, context) {
     });
     const competingSave = (tick, observe = true) => competingPage.evaluate(async ({ tick, observe }) => {
       if (observe) await window.__competingStore.readRecovery();
-      const bytes = new Uint8Array(9);
+      const bytes = new Uint8Array(17);
       bytes[0] = 42;
-      new DataView(bytes.buffer).setBigUint64(1, BigInt(tick), true);
+      const view = new DataView(bytes.buffer);
+      view.setBigUint64(1, BigInt(tick), true);
+      view.setBigUint64(9, 9001n, true);
       try {
         await window.__competingStore.saveRecovery(new Blob([bytes]), { sessionId: "9001", tick,
           scientificRevision: String(BigInt(tick) + 100n), controlRevision: "20", configRevision: "10" });
@@ -1232,7 +1364,7 @@ async function runOwnerLifecycleCases(page, context) {
     await enableRecovery(true);
     await context.clock.runFor(32);
     await waitRecovery({ state: "enabled", tick: changedRecoveryTick });
-    if ((await sharedRecovery()).source.sessionId !== String(2000 + replacement.id)) {
+    if ((await sharedRecovery()).source.sessionId !== replacement.sessionId) {
       throw new Error("Fresh opt-in did not save the replacement owner");
     }
   } finally {
@@ -1255,6 +1387,71 @@ async function runOwnerLifecycleCases(page, context) {
   observations.browserRecovery = { firstRecovery, recoveryQuota, restoredTick: changedRecoveryTick,
     restoredOwner: activeOwner(restoredRecovery).id, recoveryRaces };
 
+  // A terminal scientific fault cannot replace the last committed IndexedDB
+  // recovery with an unsaveable owner, or clear a previous quota diagnosis.
+  observations.browserRecovery.automaticFaults = [];
+  const storedRecoveryCut = () => page.evaluate(async () => {
+    const { BrowserContinuationStore } = await import("/continuation-store.js");
+    const saved = await new BrowserContinuationStore(1024).readRecovery();
+    return { tick: saved.tick, source: saved.source, writeToken: saved.writeToken,
+      bytes: Array.from(new Uint8Array(await saved.blob.arrayBuffer())) };
+  });
+  for (const failure of [null, "quota"]) {
+    if (failure) await page.evaluate(() => {
+      const put = IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = function (record, key) {
+        if (key === "recovery") {
+          IDBObjectStore.prototype.put = put;
+          throw new DOMException("Recovery quota before scientific fault", "QuotaExceededError");
+        }
+        return put.call(this, record, key);
+      };
+    });
+    await enableRecovery(true);
+    await context.clock.runFor(32);
+    await waitRecovery({ state: failure ? "error" : "enabled", tick: changedRecoveryTick,
+      ...(failure ? { text: "quota" } : {}) });
+    const saved = await storedRecoveryCut();
+    await setSpeed(1);
+    const beforeFault = activeOwner(await state());
+    await page.evaluate((ownerId) => { window.__ownerTest.scientificFaultId = ownerId; }, beforeFault.id);
+    await context.clock.runFor(96);
+    const stopped = await state();
+    await context.clock.runFor(60_000);
+    const after = await state();
+    const recoveryUi = await page.evaluate(() => ({
+      state: document.getElementById("checkpoint-recovery-status").dataset.state,
+      text: document.getElementById("checkpoint-recovery-status").textContent,
+      enabled: document.getElementById("checkpoint-recovery-enabled").checked,
+      disabled: document.getElementById("checkpoint-recovery-enabled").disabled,
+      retryDisabled: document.getElementById("checkpoint-recovery-retry").disabled,
+      restoreDisabled: document.getElementById("checkpoint-recovery-restore").disabled,
+    }));
+    if (stopped.ownerState.state !== "faulted" || after.pendingTimers !== 0
+        || activeOwner(after).tick !== beforeFault.tick + 1
+        || activeOwner(after).checkpointCalls !== beforeFault.checkpointCalls
+        || activeOwner(after).driveCalls !== activeOwner(stopped).driveCalls
+        || JSON.stringify(await storedRecoveryCut()) !== JSON.stringify(saved)
+        || !recoveryUi.enabled || !recoveryUi.disabled || !recoveryUi.retryDisabled || recoveryUi.restoreDisabled
+        || recoveryUi.state !== (failure ? "error" : "enabled")
+        || !recoveryUi.text.includes(failure ? "quota" : "last confirmed save is retained")) {
+      throw new Error(`Faulted recovery lost its saved cut or failure diagnosis: ${JSON.stringify({ stopped, after, recoveryUi })}`);
+    }
+    await page.evaluate(() => document.getElementById("checkpoint-recovery-restore").click());
+    await waitRecovery({ state: "off", tick: saved.tick, text: "Restored recovery at tick" });
+    await context.clock.runFor(32);
+    const resumed = await state();
+    if (activeOwner(resumed).id === beforeFault.id || !resumed.ownerNoticeHidden
+        || activeOwner(resumed).tick !== Number(saved.tick) || resumed.speed !== "0"
+        || resumed.pendingTimers !== 1 || resumed.maximumTimers !== 1
+        || resumed.records[beforeFault.id - 1].freeCalls !== 1) {
+      throw new Error("Explicit IndexedDB restore did not recover the stopped scientific owner");
+    }
+    observations.browserRecovery.automaticFaults.push({ priorFailure: failure, savedTick: saved.tick,
+      completedFaultTick: activeOwner(stopped).tick, retainedWriteToken: saved.writeToken,
+      faultedOwner: beforeFault.id, restoredOwner: activeOwner(resumed).id });
+  }
+
   // Production DOM/controller integration with the explicit WASM double above.
   // This proves presentation and owner lifetime, not real detector generation.
   await setSpeed(0);
@@ -1263,7 +1460,7 @@ async function runOwnerLifecycleCases(page, context) {
   const narrativeText = await page.locator("#remote-events li").allTextContents();
   if (narrativeText.length !== 1 || narrativeText[0] !== `#1 · tick 0: <em>owner ${narrativeBefore.id} narrative fixture</em>`
       || await page.locator("#remote-events em").count() !== 0
-      || await page.getAttribute("#narrative-timeline", "data-session-id") !== String(2000 + narrativeBefore.id)) {
+      || await page.getAttribute("#narrative-timeline", "data-session-id") !== narrativeBefore.sessionId) {
     throw new Error("Local timeline did not consume exact canonical fixture prose as text for the active owner");
   }
   await context.clock.runFor(1_000);
@@ -1282,7 +1479,7 @@ async function runOwnerLifecycleCases(page, context) {
   const narrativeReplaced = activeOwner(await state());
   const replacementText = await page.locator("#remote-events li").allTextContents();
   if (replacementText.length !== 1 || replacementText[0] !== `#1 · tick 0: <em>owner ${narrativeReplaced.id} narrative fixture</em>`
-      || await page.getAttribute("#narrative-timeline", "data-session-id") !== String(2000 + narrativeReplaced.id)) {
+      || await page.getAttribute("#narrative-timeline", "data-session-id") !== narrativeReplaced.sessionId) {
     throw new Error("Timeline retained old-owner prose when a replacement reused event ordinal one");
   }
   observations.narrative = { evidence: "production DOM and JavaScript with explicit WASM double",
@@ -1316,10 +1513,16 @@ async function runOwnerLifecycleCases(page, context) {
   return observations;
 }
 
-async function runRemoteScientificTransferCase(page, context, baseUrl) {
+async function runRemoteScientificTransferCase(page, context, baseUrl, localFault = false, reviewEvents = false) {
   // Real page, remote client, bounded HTTP reads and SHA-256 verification. The
   // socket and WASM codec are explicit doubles, as in the local lifecycle cases.
   const sessionId = "18446744073709551610";
+  let ownerStatusHttp = 200;
+  const ownerStatus = { schema: "scriptbots.remote-owner-status.v1",
+    identity: { sessionId, publicationRevision: "100", scientificRevision: "91",
+      controlRevision: "2", configRevision: "1", tick: "91" },
+    lifecycle: "running", health: "healthy", blocker: null, fault: null,
+    playback: { paused: false, speedMultiplier: 1 } };
   const bytes = Buffer.from([77]);
   const checkpoint = { checkpoint_id: "saved-native-world", tick: 73, agent_count: 0, byte_size: bytes.length,
     world_digest_v1: "a".repeat(16), checksum_blake3: "b".repeat(64),
@@ -1334,6 +1537,11 @@ async function runRemoteScientificTransferCase(page, context, baseUrl) {
     const request = route.request(), pathname = new URL(request.url()).pathname;
     requests.push({ path: pathname, method: request.method(), session: request.headers()["x-scriptbots-session"] });
     if (request.method() !== "GET") return route.fulfill({ status: 405, body: "Unexpected mutation" });
+    if (pathname === "/api/v1/owner/status") {
+      if (request.headers()["x-scriptbots-session"] !== sessionId) throw new Error("Owner status omitted its exact session header");
+      return route.fulfill({ status: ownerStatusHttp, contentType: "application/json",
+        body: JSON.stringify(ownerStatusHttp === 200 ? ownerStatus : { message: "controlled status read refusal" }) });
+    }
     if (pathname === `/api/v1/artifacts/${checkpoint.checkpoint_id}/download`) {
       return route.fulfill({ status: 200, contentType: artifact.content_type,
         headers: { "Content-Length": String(bytes.length) }, body: bytes });
@@ -1346,8 +1554,38 @@ async function runRemoteScientificTransferCase(page, context, baseUrl) {
         : pathname === `/api/v1/artifacts/${checkpoint.checkpoint_id}` ? artifact : null;
     return route.fulfill({ status: body ? 200 : 404, contentType: "application/json", body: JSON.stringify(body) });
   });
+  const waitOwnerStatus = async (expected) => {
+    let timeout;
+    try {
+      await Promise.race([
+        page.evaluate((expected) => new Promise((resolve) => {
+          const node = document.getElementById("remote-owner-state");
+          const check = () => { if (node.dataset.state === expected) { observer.disconnect(); resolve(); } };
+          const observer = new MutationObserver(check);
+          observer.observe(node, { attributes: true });
+          check();
+        }), expected),
+        new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error(`Remote status never reached ${expected}`)), 10000); }),
+      ]);
+    } finally { clearTimeout(timeout); }
+  };
   await page.goto(baseUrl);
   await context.clock.runFor(32);
+  let faultedLocal = null;
+  if (localFault) {
+    await page.evaluate(() => {
+      window.__ownerTest.scientificFaultId = window.__ownerTest.records.find((owner) => owner.freeCalls === 0).id;
+    });
+    await context.clock.runFor(96);
+    faultedLocal = await page.evaluate(() => ({
+      owner: window.__ownerTest.records.find((owner) => owner.freeCalls === 0),
+      timers: window.__ownerTimers.pending.size,
+      state: document.getElementById("local-owner-state").dataset.state,
+      hidden: document.getElementById("local-owner-state").hidden,
+    }));
+    if (faultedLocal.timers !== 0 || faultedLocal.state !== "faulted" || faultedLocal.hidden
+        || !faultedLocal.owner.journalSettled) throw new Error("Remote isolation fixture did not settle a local fault");
+  }
   await page.evaluate((sourceSessionId) => {
     const speed = document.getElementById("steps-per-frame");
     speed.value = "0";
@@ -1363,6 +1601,7 @@ async function runRemoteScientificTransferCase(page, context, baseUrl) {
     window.WebSocket = class extends EventTarget {
       constructor() {
         super();
+        fixture.socket = this;
         this.readyState = 1;
         this.bufferedAmount = 0;
         queueMicrotask(() => this.dispatchEvent(new Event("open")));
@@ -1386,7 +1625,12 @@ async function runRemoteScientificTransferCase(page, context, baseUrl) {
     document.getElementById("remote-connect").click();
   }, sessionId);
   await context.clock.runFor(32);
+  await waitOwnerStatus("healthy");
   await page.selectOption("#lab-checkpoint-select", checkpoint.checkpoint_id);
+  // Both automatic catalog reads share the transfer slot. Wait for the second
+  // read's actual result before checking whether a refused import frees it.
+  await context.clock.runFor(32);
+  await page.locator("#lab-history-detail").filter({ hasText: "0 retained studies" }).waitFor({ state: "attached" });
   const state = () => page.evaluate(() => ({
     records: window.__ownerTest.records, closes: window.__remoteTransferTest.closes,
     sent: window.__remoteTransferTest.sent, remote: document.getElementById("remote-status").dataset.state,
@@ -1397,13 +1641,19 @@ async function runRemoteScientificTransferCase(page, context, baseUrl) {
     transferDisabled: document.getElementById("lab-checkpoint-local").disabled,
     remoteStepDisabled: document.getElementById("remote-step").disabled,
     launchKind: document.getElementById("launch-info").dataset.kind,
+    localNoticeHidden: document.getElementById("local-owner-state").hidden,
+    ownerState: { ...document.getElementById("remote-owner-state").dataset },
+    ownerNotice: document.getElementById("remote-owner-state").textContent,
   }));
   const connected = await state();
   const retained = connected.records.find((owner) => owner.freeCalls === 0);
   if (!retained || connected.remote !== "connected" || connected.session !== sessionId
-      || connected.timers !== 0 || connected.transferDisabled || connected.remoteStepDisabled) {
+      || connected.timers !== 0 || connected.transferDisabled || connected.remoteStepDisabled
+      || !connected.localNoticeHidden || (faultedLocal && (retained.speedCalls !== faultedLocal.owner.speedCalls
+        || retained.driveCalls !== faultedLocal.owner.driveCalls || retained.tick !== faultedLocal.owner.tick))) {
     throw new Error(`Remote transfer did not start from a usable observed host: ${JSON.stringify(connected)}`);
   }
+  if (reviewEvents) return runNarrativeReplayCase(page, context, sessionId, checkpoint);
   const transfer = async (failure) => {
     let timeout;
     try {
@@ -1441,23 +1691,151 @@ async function runRemoteScientificTransferCase(page, context, baseUrl) {
     }
     refusals.push({ failure, retainedOwner: retained.id, rejectedOwner: candidates[0]?.id ?? null });
   }
+  ownerStatusHttp = 503;
+  // The first periodic wake can be less than one second after the initial
+  // on-connect GET and is then deliberately throttled. Cross the next wake.
+  await context.clock.runFor(2000);
+  await waitOwnerStatus("unavailable");
+  const unavailable = await state();
+  if (unavailable.remote !== "connected" || !unavailable.remoteStepDisabled || unavailable.transferDisabled
+      || !unavailable.ownerNotice.includes("Status read failed")) {
+    throw new Error("A failed owner read disabled transport/read-only transfer or admitted unverified mutations");
+  }
+  ownerStatusHttp = 200;
+  await context.clock.runFor(1100);
+  await waitOwnerStatus("healthy");
+  if ((await state()).remoteStepDisabled) throw new Error("A fresh valid owner observation did not restore controls");
+
+  ownerStatus.identity.publicationRevision = "101";
+  if (localFault) {
+    ownerStatus.health = "faulted";
+    ownerStatus.fault = { kind: "scientific", tick: "91", code: "brain_spawn",
+      message: "<img src=x onerror=window.__remoteFaultMarkup=true> canonical remote fault", diagnostic_truncated: false };
+  } else ownerStatus.lifecycle = "stopping";
+  await context.clock.runFor(1100);
+  await waitOwnerStatus(localFault ? "faulted" : "stopping");
+  const terminal = await state();
+  const disabled = await page.evaluate(() => {
+    for (const id of ["remote-pause", "remote-resume", "remote-step"]) {
+      document.getElementById(id).dispatchEvent(new Event("click"));
+    }
+    return ["remote-pause", "remote-resume", "remote-step", "lab-checkpoint-save"]
+      .every((id) => document.getElementById(id).disabled);
+  });
+  if (!disabled || terminal.remote !== "connected" || terminal.transferDisabled
+      || terminal.ownerState.sessionId !== sessionId || terminal.ownerState.tick !== "91"
+      || terminal.records[retained.id - 1].driveCalls !== retained.driveCalls
+      || await page.locator("#remote-owner-state img").count() !== 0
+      || await page.evaluate(() => !!window.__remoteFaultMarkup)) {
+    throw new Error(`Remote owner failure was not isolated from transport/local state: ${JSON.stringify(terminal)}`);
+  }
   const imported = await transfer(null);
   const live = imported.records.filter((owner) => owner.freeCalls === 0);
   if (live.length !== 1 || live[0].id === retained.id || live[0].kind !== "scientific"
       || live[0].tick !== checkpoint.tick || live[0].speed !== 0 || imported.speed !== "0"
       || imported.records[retained.id - 1].freeCalls !== 1
       || imported.records[retained.id - 1].driveCalls !== retained.driveCalls
-      || imported.closes !== 1 || imported.remote !== "local" || imported.session !== String(2000 + live[0].id)
+      || imported.closes !== 1 || imported.remote !== "local" || imported.session !== live[0].sessionId
       || imported.launchKind !== "scientific_checkpoint" || imported.timers !== 1 || imported.maximumTimers !== 1
+      || !imported.localNoticeHidden
       || imported.sent.some((request) => !["subscribe", "stream_ack"].includes(request.command))
       || requests.some((request) => request.method !== "GET" || request.session !== sessionId)
       || requests.filter((request) => request.path.endsWith("/download")).length !== 3) {
     throw new Error(`Remote transfer did not create one paused local owner without server mutation: ${JSON.stringify({ imported, requests })}`);
   }
   return { evidence: "production DOM/remote client/HTTP integrity checks with explicit socket and WASM doubles",
+    localOwnerHealth: localFault ? "settled_scientific_fault" : "healthy",
+    remoteOwnerHealth: terminal.ownerState, unavailableOwnerRead: unavailable.ownerState,
     sourceSession: sessionId, sourceTick: 91, savedTick: checkpoint.tick, retainedOwner: retained.id,
     importedOwner: live[0].id, refusals, requests, remoteCommands: imported.sent.map((request) => request.command),
     socketCloses: imported.closes, paused: live[0].speed === 0 };
+}
+
+async function runNarrativeReplayCase(page, context, sessionId, catalogCheckpoint) {
+  // The actual UI, HTTP client and Canvas render the observations. The socket,
+  // binary decoder and server responses are controlled inputs for this journey.
+  const checkpoint = { ...catalogCheckpoint, checkpoint_id: "event-source-outside-page", tick: 70 };
+  const requests = [];
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  await page.route("**/api/v1/{replay/source,checkpoints/event-source-outside-page/replay}?*", async (route) => {
+    const request = route.request(), url = new URL(request.url()), target = url.searchParams.get("target_tick");
+    if (request.method() !== "GET" || url.searchParams.get("session_id") !== sessionId
+        || request.headers()["x-scriptbots-session"] !== sessionId) throw new Error("Event review lost its read-only host identity");
+    const lookup = url.pathname === "/api/v1/replay/source";
+    requests.push([lookup ? "lookup" : "replay", target]);
+    if (target === "82") return route.fulfill({ status: 409, json: { message: "controlled missing replay inputs" } });
+    if (lookup) return route.fulfill({ json: checkpoint });
+    if (target === "84") await pending;
+    return route.fulfill({ json: { schema: "scriptbots.checkpoint-replay.v1", sourceSessionId: sessionId,
+      checkpoint, targetTick: target, maxVerificationTicks: "1024", frameBase64: Buffer.from([target === "84" ? 94 : 93]).toString("base64"),
+      verification: { kind: "captured_interval", verifiedThroughTick: "91", capturedCurrentDigest: "e".repeat(16) } } });
+  });
+  await page.evaluate(() => {
+    document.getElementById("checkpoint-lab").open = false;
+    const f = window.__remoteTransferTest;
+    const events = ["80", "82", "84"].map((tick, i) => ({ sequence: String(i + 1), record: {
+      schemaVersion: 1, tick, kind: "extinction", humanText: "Observed cohort " + tick, metric: "population",
+      severity: 1, magnitude: -1, window: ["70", tick], before: 1, after: 0, score: 1, subject: null,
+    } }));
+    const historical = structuredClone(f.frame);
+    Object.assign(historical.identity, { tick: "80", scientificRevision: "80" });
+    historical.playback = { paused: true, speedMultiplier: 1 };
+    historical.payload.tick = 80;
+    historical.payload.world = { width: 100, height: 100, closed: true };
+    historical.environment = { width: 1, height: 1, sourceWidth: 1, sourceHeight: 1, cellSize: 100,
+      terrainRevision: "1", foodRevision: "1", hydrologyRevision: "1", foodMax: 1, hydrologyEnabled: false,
+      cells: [{ terrain: "Grass", elevation: 0, food: 1, waterDepth: 0 }] };
+    const late = structuredClone(historical);
+    Object.assign(late.identity, { tick: "84", scientificRevision: "84" });
+    late.payload.tick = 84;
+    f.otherFrames = { 92: { ...f.frame, kind: "events", payload: { afterEvent: "0", earliestRetained: "1",
+      latestEvent: "3", gap: null, events } }, 93: historical, 94: late };
+    f.socket.dispatchEvent(new MessageEvent("message", { data: new Uint8Array([92]).buffer }));
+  });
+  const event = (tick) => page.getByRole("button", { name: new RegExp("Review event at tick " + tick + "\\.") });
+  const notice = (text) => page.locator("#lab-notice").filter({ hasText: text }).waitFor();
+  const paint = () => page.evaluate(() => ({
+    ...document.getElementById("renderer-status").dataset,
+    pixel: [...document.getElementById("sim-canvas").getContext("2d").getImageData(8, 8, 1, 1).data],
+  }));
+  const live = await paint();
+  await event(80).evaluate((button) => button.click());
+  await notice("Showing event #1 at tick 80");
+  await context.clock.runFor(32);
+  const reviewed = await paint();
+  if (live.snapshotTick !== "91" || reviewed.view !== "checkpoint" || reviewed.snapshotTick !== "80"
+      || reviewed.sourceTick !== "70" || reviewed.checkpointId !== checkpoint.checkpoint_id
+      || reviewed.verifiedThroughTick !== "91" || reviewed.worldDigestV1 !== ""
+      || reviewed.pixel[1] < 100 || reviewed.pixel[1] <= live.pixel[1] + 80) {
+    throw new Error(`Event review did not paint the exact historical interval: ${JSON.stringify({ live, reviewed })}`);
+  }
+  await event(82).evaluate((button) => button.click());
+  await notice("Historical replay unavailable");
+  if (JSON.stringify(await paint()) !== JSON.stringify(reviewed)) throw new Error("A refused event replaced the verified canvas");
+  await page.locator("#checkpoint-return-live").evaluate((button) => button.click());
+  await context.clock.runFor(32);
+  const returned = await paint();
+  if (returned.snapshotTick !== "91" || JSON.stringify(returned.pixel) !== JSON.stringify(live.pixel)) {
+    throw new Error("Return from event review lost the live publication");
+  }
+  const started = page.waitForRequest((r) => r.url().includes("/event-source-outside-page/replay?") && r.url().includes("target_tick=84"));
+  await event(84).evaluate((button) => button.click());
+  await started;
+  await page.evaluate(() => {
+    const socket = window.__remoteTransferTest.socket;
+    socket.readyState = 3;
+    socket.dispatchEvent(new CloseEvent("close", { code: 1000 }));
+  });
+  release();
+  await context.clock.runFor(64);
+  if (await page.getAttribute("#remote-status", "data-state") !== "disconnected"
+      || !await event(84).isDisabled() || (await paint()).view !== "live"
+      || JSON.stringify(requests) !== JSON.stringify([["lookup","80"],["replay","80"],["lookup","82"],["lookup","84"],["replay","84"]])
+      || await page.evaluate(() => window.__remoteTransferTest.sent.some((r) => !["subscribe", "stream_ack"].includes(r.command)))) {
+    throw new Error(`A disconnected replay retained authority or changed the host: ${JSON.stringify(requests)}`);
+  }
+  return { evidence: "production browser DOM and Canvas with controlled stream, decoder and HTTP", live, reviewed, requests };
 }
 
 async function runWorldNavigationCase(page, context, baseUrl) {
@@ -1653,7 +2031,7 @@ function createServer() {
     } else if (url.pathname === "/main.js") {
       res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
       res.end(fs.readFileSync(path.join(webDir, "main.js")));
-    } else if (["/remote.js", "/experiments.js", "/experiment-protocol.js", "/experiment-view.js", "/checkpoint-lab.js", "/study-report.js", "/continuation-store.js", "/inspector.js", "/genome.js", "/interventions.js", "/narrative.js", "/recipes.js", "/world-view.js", "/renderers/canvas.js", "/renderers/webgpu.js", "/renderers/environment.js"].includes(url.pathname)) {
+    } else if (["/remote.js", "/local-study.js", "/local-study-view.js", "/local-study-worker.js", "/experiments.js", "/experiment-protocol.js", "/experiment-view.js", "/checkpoint-lab.js", "/study-report.js", "/study-trajectories.js", "/continuation-store.js", "/inspector.js", "/genome.js", "/interventions.js", "/narrative.js", "/recipes.js", "/world-view.js", "/pause-rules.js", "/renderers/canvas.js", "/renderers/webgpu.js", "/renderers/environment.js"].includes(url.pathname)) {
       res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
       res.end(fs.readFileSync(path.join(webDir, url.pathname.slice(1))));
     } else {
@@ -1675,7 +2053,7 @@ async function runTests() {
   });
 
   try {
-    let ownerLifecycle, remoteScientificTransfer, worldNavigation;
+    let ownerLifecycle, remoteScientificTransfer, narrativeReplay, worldNavigation;
     // =========================================================================
     // Test 1: Honest Build Mismatch Warning Banner & Simulation Execution
     // =========================================================================
@@ -1752,9 +2130,16 @@ async function runTests() {
         if (status === "unavailable" && (!banner.includes("equality is unknown") || banner.includes("Build Mismatch Warning"))) {
           throw new Error("Unavailable recorded identity was treated as failed reproduction");
         }
-        const tickBefore = BigInt(await page.textContent("#metric-tick"));
+        // The metric strip refreshes every 500 ms. Observe this replacement
+        // owner and its accepted paint directly in the 64 ms movement window.
+        const before = await page.evaluate(() => window.__ownerTest.records.find((owner) => !owner.freeCalls));
         await context.clock.runFor(64);
-        if (BigInt(await page.textContent("#metric-tick")) <= tickBefore) throw new Error(`${status} prevented a recipe from running`);
+        const painted = await page.locator("#renderer-status").evaluate((el) => ({ ...el.dataset }));
+        if (painted.sessionId !== before.sessionId || BigInt(painted.snapshotTick) <= BigInt(before.tick)) {
+          throw new Error(`${status} prevented the recipe owner from presenting a later tick`);
+        }
+        await context.clock.runFor(512);
+        if (BigInt(await page.textContent("#metric-tick")) <= BigInt(before.tick)) throw new Error(`${status} did not refresh the live tick metric`);
       }
 
       await page.fill("#permalink-input", "sbw1.gallery_reference");
@@ -1940,8 +2325,10 @@ async function runTests() {
       await context.close();
     }
 
-    // Real remote-view handoff, including failures before and after allocation.
-    {
+    // Real remote-view handoff with healthy and faulted retained local owners,
+    // including failures before and after allocation in both matrix cells.
+    remoteScientificTransfer = [];
+    for (const mode of ["healthy", "faulted", "event-replay"]) {
       const context = await browser.newContext();
       const epoch = Date.UTC(2026, 0, 1);
       await context.clock.install({ time: epoch });
@@ -1952,7 +2339,9 @@ async function runTests() {
       await page.route("**/pkg/scriptbots_web.js", (route) => route.fulfill({
         status: 200, contentType: "application/javascript; charset=utf-8", body: mockWasmModule,
       }));
-      remoteScientificTransfer = await runRemoteScientificTransferCase(page, context, baseUrl);
+      const observation = await runRemoteScientificTransferCase(page, context, baseUrl, mode === "faulted", mode === "event-replay");
+      if (mode === "event-replay") narrativeReplay = observation;
+      else remoteScientificTransfer.push(observation);
       if (pageErrors.length) throw new Error(`Unhandled remote handoff errors: ${pageErrors.join("; ")}`);
       await context.close();
     }
@@ -1974,9 +2363,9 @@ async function runTests() {
       schema: "scriptbots.browser-permalink-fork-dom.v1",
       timestamp: new Date().toISOString(),
       status: "pass",
-      cases_passed: 6,
+      cases_passed: 7,
       cases_failed: 0,
-      observations: { ownerLifecycle, remoteScientificTransfer, worldNavigation },
+      observations: { ownerLifecycle, remoteScientificTransfer, narrativeReplay, worldNavigation },
     };
 
     console.log(JSON.stringify(result));

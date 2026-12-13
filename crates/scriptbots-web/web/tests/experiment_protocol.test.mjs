@@ -4,7 +4,10 @@ import {
   EXPERIMENT_LIMITS, EXPERIMENT_ENDPOINT_METRICS, prepareExperimentRequest,
   parseExperimentJson, validateExperimentStatus, validateExperimentCatalog,
   validateExperimentComparison, validateExperimentIdentifier, experimentCanResume,
+  prepareExperimentComparisonFamilyRequest, validateExperimentComparisonFamily,
   validateExperimentRunArtifacts, experimentRunArtifactPath,
+  EXPERIMENT_SWEEP_PARAMETERS, createExperimentSweep,
+  EXPERIMENT_PLAN_SCHEMA, serializeExperimentPlan, parseExperimentPlan,
 } from "../experiment-protocol.js";
 
 const hash = (letter) => letter.repeat(64);
@@ -25,6 +28,297 @@ function requestFixture() {
     idempotency_key: "browser-retry-1",
   };
 }
+
+function draftFixture() {
+  const request = requestFixture();
+  delete request.idempotency_key;
+  return request;
+}
+
+test("numeric sweeps replace the matrix with independent template copies and exact shared seeds", () => {
+  const original = draftFixture();
+  original.variants[1].brain_family = "neuroflow";
+  original.variants[1].config_overrides.population_minimum = 20;
+  original.variants[1].interventions = [
+    { tick: 10, set: { food_growth_rate: 0.3 } },
+    { tick: 10, set: { movement_drain: 0.05 } },
+  ];
+  const before = clone(original);
+  const values = [0.01, 0.04, 0.2];
+  const result = createExperimentSweep(original, { variantId: "treatment", parameter: "food_growth_rate", values });
+  assert.deepEqual(original, before);
+  assert.deepEqual(result.seeds, ["7", largestSeed]);
+  assert.equal(result.experiment_id, original.experiment_id);
+  assert.equal(result.description, original.description);
+  assert.equal(result.ticks_per_run, original.ticks_per_run);
+  assert.equal(result.max_concurrency, original.max_concurrency);
+  assert.equal(Object.hasOwn(result, "idempotency_key"), false);
+  assert.deepEqual(result.variants.map((arm) => arm.variant_id), ["treatment_sweep_1", "treatment_sweep_2", "treatment_sweep_3"]);
+  assert.deepEqual(result.variants.map((arm) => arm.config_overrides.food_growth_rate), values);
+  for (const arm of result.variants) {
+    assert.equal(arm.brain_family, "ml.neuroflow");
+    assert.equal(arm.config_overrides.population_minimum, 20);
+    assert.deepEqual(arm.interventions, before.variants[1].interventions);
+    assert.ok(Object.isFrozen(arm.config_overrides));
+    assert.ok(Object.isFrozen(arm.interventions[0].set));
+  }
+  assert.notEqual(result.variants[0].interventions, result.variants[1].interventions);
+  assert.notEqual(result.variants[0].interventions[0].set, result.variants[1].interventions[0].set);
+  original.variants[1].interventions[0].set.food_growth_rate = 0.8;
+  values[0] = 0.9;
+  assert.equal(result.variants[0].interventions[0].set.food_growth_rate, 0.3);
+  assert.equal(result.variants[0].config_overrides.food_growth_rate, 0.01);
+  assert.match(prepareExperimentRequest({ ...result, idempotency_key: "explicit-new-request" }).body,
+    /"seeds":\[7,18446744073709551615\]/);
+});
+
+test("sweep ranges are typed ecological coefficients and reject duplicate f32 treatments", () => {
+  const draft = draftFixture();
+  for (const parameter of EXPERIMENT_SWEEP_PARAMETERS) {
+    assert.equal(parameter.type, "f32");
+    const result = createExperimentSweep(draft, {
+      variantId: "control", parameter: parameter.path, values: [parameter.min, parameter.max],
+    });
+    assert.deepEqual(result.variants.map((arm) => arm.config_overrides[parameter.path]), [parameter.min, parameter.max]);
+    for (const values of [[parameter.min - 1, parameter.max], [parameter.min, parameter.max + 1],
+      [0, NaN], [0, Infinity], [0, "0.1"], [0, null], [0, 0], [0, -0],
+      [0, Number.MIN_VALUE], [0.1, 0.100000000001]]) {
+      assert.throws(() => createExperimentSweep(draft, { variantId: "control", parameter: parameter.path, values }),
+        /Experiment refused/);
+    }
+  }
+  for (const parameter of ["rng_seed", "population_minimum", "world_width", "persistence_interval", "render.post.bloom.intensity", "__proto__", "unknown"]) {
+    assert.throws(() => createExperimentSweep(draft, { variantId: "control", parameter, values: [0, 1] }),
+      /supported ecological/);
+  }
+});
+
+test("sweeps retain the maximum matrix and bounded deterministic identities", () => {
+  const draft = draftFixture();
+  draft.experiment_id = null;
+  draft.variants[0].variant_id = "a".repeat(64);
+  draft.seeds = Array.from({ length: EXPERIMENT_LIMITS.maxSeeds }, (_, index) => String(index));
+  draft.seeds[draft.seeds.length - 1] = largestSeed;
+  const specification = { variantId: draft.variants[0].variant_id, parameter: "food_growth_rate",
+    values: Array.from({ length: EXPERIMENT_LIMITS.maxVariants }, (_, index) => index / 10) };
+  const result = createExperimentSweep(draft, specification);
+  assert.equal(result.variants.length * result.seeds.length, EXPERIMENT_LIMITS.maxRuns);
+  assert.equal(new Set(result.variants.map((arm) => arm.variant_id)).size, EXPERIMENT_LIMITS.maxVariants);
+  assert.ok(result.variants.every((arm) => arm.variant_id.length === 64));
+  assert.deepEqual(createExperimentSweep(draft, specification), result);
+  for (const values of [[], [0], Array.from({ length: 9 }, (_, index) => index / 10)]) {
+    assert.throws(() => createExperimentSweep(draft, { ...specification, values }), /between 2 and 8/);
+  }
+  assert.throws(() => createExperimentSweep(draft, { ...specification, variantId: "missing" }), /template/);
+  assert.throws(() => createExperimentSweep(draft, { ...specification, extra: true }), /unsupported fields/);
+});
+
+test("sweeps refuse conflicting paths and admission-bearing drafts without changing the source", () => {
+  const specification = { variantId: "control", parameter: "food_growth_rate", values: [0.01, 0.02] };
+  for (const overrides of [{ food_growth_rate: "0.1" }, { food_growth_rate: { nested: 0.1 } },
+    { "food_growth_rate.child": 0.1 }]) {
+    const draft = draftFixture();
+    draft.variants[0].config_overrides = overrides;
+    const before = clone(draft);
+    assert.throws(() => createExperimentSweep(draft, specification), /conflicts/);
+    assert.deepEqual(draft, before);
+  }
+  for (const extra of [{ idempotency_key: "saved-original" }, { session_id: "old-owner" }, { status: "completed" }]) {
+    assert.throws(() => createExperimentSweep({ ...draftFixture(), ...extra }, specification), /draft.*unsupported fields/);
+  }
+});
+
+test("sweep expansion rechecks aggregate bytes and full derived run identities", () => {
+  const draft = draftFixture();
+  draft.variants[0].config_overrides = { food_growth_rate: 0.01,
+    extra_a: "a".repeat(4000), extra_b: "b".repeat(4000), extra_c: "c".repeat(4000) };
+  const specification = { variantId: "control", parameter: "food_growth_rate",
+    values: Array.from({ length: 8 }, (_, index) => index / 10) };
+  assert.throws(() => createExperimentSweep(draft, specification), /64 KiB/);
+  const named = draftFixture();
+  named.experiment_id = "x".repeat(90);
+  // The original names fit; extending them for the sweep would overflow the
+  // real runner's 128-character derived-run identity and must fail before import.
+  prepareExperimentRequest({ ...named, idempotency_key: "validate-original" });
+  assert.throws(() => createExperimentSweep(named, { ...specification, values: [0.1, 0.2] }), /derived run identity/);
+});
+
+test("sweeps refuse tick-zero replacement but retain later and unrelated scheduled treatments", () => {
+  const draft = draftFixture();
+  const specification = { variantId: "control", parameter: "food_growth_rate", values: [0.1, 0.2] };
+  draft.variants[0].interventions = [
+    { tick: 0, set: { movement_drain: 0.01 } },
+    { tick: 10, set: { food_growth_rate: 0.05 } },
+  ];
+  const result = createExperimentSweep(draft, specification);
+  assert.deepEqual(result.variants[0].interventions, draft.variants[0].interventions);
+  draft.variants[0].interventions[0].set.food_growth_rate = 0.15;
+  const before = clone(draft);
+  assert.throws(() => createExperimentSweep(draft, specification), /tick-zero intervention/);
+  assert.deepEqual(draft, before);
+});
+
+test("portable plans retain ordered full drafts and exact u64 seeds without admission authority", () => {
+  const draft = draftFixture();
+  draft.description = "  Regrowth and movement at shared seeds  ";
+  draft.seeds = [largestSeed, "9007199254740993", "0"];
+  draft.variants.reverse();
+  draft.variants[0].brain_family = "neuroflow";
+  draft.variants[0].config_overrides = { food_growth_rate: 0.02, population_minimum: 20,
+    terrain: { climate: "temperate", enabled: true } };
+  draft.variants[0].interventions = [
+    { tick: 0, set: { movement_drain: 0.01 } },
+    { tick: 10, set: { food_growth_rate: 0.07 } },
+    { tick: 10, set: { food_growth_rate: 0.03 } },
+  ];
+  const before = clone(draft);
+  const source = serializeExperimentPlan(draft);
+  const restored = parseExperimentPlan(source);
+  assert.deepEqual(draft, before);
+  assert.match(source, /"seeds":\[18446744073709551615,9007199254740993,0\]/);
+  assert.equal(JSON.parse(source).schema, EXPERIMENT_PLAN_SCHEMA);
+  assert.deepEqual(Object.keys(JSON.parse(source)), ["schema", "draft"]);
+  assert.deepEqual(restored.seeds, before.seeds);
+  assert.equal(restored.description, before.description);
+  assert.equal(restored.experiment_id, before.experiment_id);
+  assert.equal(restored.ticks_per_run, before.ticks_per_run);
+  assert.equal(restored.max_concurrency, before.max_concurrency);
+  assert.deepEqual(restored.variants.map((arm) => arm.variant_id), ["treatment", "control"]);
+  assert.equal(restored.variants[0].brain_family, "ml.neuroflow");
+  assert.deepEqual(restored.variants[0].config_overrides, before.variants[0].config_overrides);
+  assert.deepEqual(restored.variants[0].interventions, before.variants[0].interventions);
+  assert.equal(serializeExperimentPlan(restored), source);
+  assert.equal(Object.hasOwn(restored, "idempotency_key"), false);
+  assert.ok(Object.isFrozen(restored));
+  assert.ok(Object.isFrozen(restored.seeds));
+  assert.ok(Object.isFrozen(restored.variants[0].config_overrides.terrain));
+  assert.ok(Object.isFrozen(restored.variants[0].interventions[1].set));
+  draft.variants[0].interventions[1].set.food_growth_rate = 0.8;
+  assert.equal(restored.variants[0].interventions[1].set.food_growth_rate, 0.07);
+  assert.match(prepareExperimentRequest({ ...restored, idempotency_key: "only-on-explicit-launch" }).body,
+    /"seeds":\[18446744073709551615,9007199254740993,0\]/);
+});
+
+test("portable plans store expanded sweep arms rather than an executable sweep recipe", () => {
+  const expanded = createExperimentSweep(draftFixture(), {
+    variantId: "control", parameter: "food_growth_rate", values: [0, 0.02, 0.05, 0.1],
+  });
+  const source = serializeExperimentPlan(expanded);
+  assert.deepEqual(parseExperimentPlan(source), expanded);
+  const envelope = JSON.parse(source);
+  assert.equal(Object.hasOwn(envelope, "sweep"), false);
+  assert.deepEqual(envelope.draft.variants.map((arm) => arm.config_overrides.food_growth_rate), [0, 0.02, 0.05, 0.1]);
+  const changed = source.replace('"draft":{', '"draft":{"sweep":{"parameter":"food_growth_rate","values":[0,1]},');
+  assert.throws(() => parseExperimentPlan(changed), /draft.*unsupported fields/);
+});
+
+test("portable plan seed parsing is scoped and leaves ordinary nested configuration JSON intact", () => {
+  const draft = draftFixture();
+  // These are protocol-preservation fixtures, not a claim that an owner's
+  // ecological configuration accepts these deliberately generic field names.
+  draft.variants[0].config_overrides = {
+    seed: "opaque authored value", seeds: [1, 2], matched_seeds: [3, 4],
+    nested: { seed: 0.25, seeds: ["one", "two"], deeper: { seed: null } },
+  };
+  draft.variants[0].interventions = [{ tick: 0, set: { nested: { seed: 0.5 } } }];
+  const restored = parseExperimentPlan(serializeExperimentPlan(draft));
+  assert.deepEqual(restored.variants[0].config_overrides, draft.variants[0].config_overrides);
+  assert.deepEqual(restored.variants[0].interventions, draft.variants[0].interventions);
+  assert.deepEqual(restored.seeds, ["7", largestSeed]);
+  assert.throws(() => parseExperimentJson('{"seeds":["7"]}'), /unsigned JSON integers/);
+  assert.throws(() => parseExperimentJson('{"nested":{"seed":"7"}}'), /unsigned JSON integers/);
+  assert.deepEqual([...parseExperimentJson('{"nested":{"seeds":[18446744073709551615]}}').nested.seeds], [largestSeed]);
+});
+
+test("portable plans refuse unknown schema and owner or result authority at every record boundary", () => {
+  const original = JSON.parse(serializeExperimentPlan({ ...draftFixture(), seeds: ["7", "11"] }));
+  const defects = [
+    (plan) => { plan.schema = "scriptbots.browser-experiment-plan.v2"; },
+    (plan) => { delete plan.schema; },
+    (plan) => { delete plan.draft; },
+    (plan) => { plan.draft = []; },
+    (plan) => { plan.draft.variants[0].command_id = "old-command"; },
+    (plan) => { plan.draft.variants[0].interventions = [{ tick: 1, set: { food_growth_rate: 0.2 }, applied: true }]; },
+  ];
+  for (const name of ["idempotency_key", "endpoint", "session_id", "plan_digest", "status", "admission", "result"]) {
+    defects.push((plan) => { plan[name] = "untrusted-authority"; });
+    defects.push((plan) => { plan.draft[name] = "untrusted-authority"; });
+    assert.throws(() => serializeExperimentPlan({ ...draftFixture(), [name]: "untrusted-authority" }), /draft.*unsupported fields/);
+  }
+  for (const change of defects) {
+    const plan = clone(original);
+    change(plan);
+    assert.throws(() => parseExperimentPlan(JSON.stringify(plan)), /Experiment refused/);
+  }
+  assert.throws(() => serializeExperimentPlan(requestFixture()), /draft.*unsupported fields/);
+});
+
+test("portable plan parsing refuses duplicate fields, malformed seeds and unsafe nested JSON", () => {
+  const source = serializeExperimentPlan(draftFixture());
+  const defects = [
+    source.replace('"schema":', '"schema":"duplicate","schema":'),
+    source.replace('"food_growth_rate":0.01', '"food_growth_rate":0.02,"food_growth_rate":0.01'),
+    source.replace('"draft":{', '"draft":{"__proto__":{},'),
+    source.replace('"seeds":[7,18446744073709551615]', '"seeds":["7",18446744073709551615]'),
+    source.replace('"seeds":[7,18446744073709551615]', '"seeds":[7,18446744073709551616]'),
+    source.replace('"seeds":[7,18446744073709551615]', '"seeds":[7e0,18446744073709551615]'),
+    source.replace('"seeds":[7,18446744073709551615]', '"seeds":[-1,18446744073709551615]'),
+    source.replace('"seeds":[7,18446744073709551615]', '"seeds":[7,7]'),
+    source.replace('"food_growth_rate":0.01', '"food_growth_rate":9007199254740993'),
+    source.replace('"food_growth_rate":0.01', '"food_growth_rate":1e999'),
+    source + "true",
+    '{"nested":' + '['.repeat(25) + '0' + ']'.repeat(25) + '}',
+  ];
+  for (const candidate of defects) {
+    assert.notEqual(candidate, source, "the negative must actually change its input");
+    assert.throws(() => parseExperimentPlan(candidate), /Experiment refused/);
+  }
+  for (const candidate of [null, {}, 123, "", "null", "[]"]) {
+    assert.throws(() => parseExperimentPlan(candidate), /Experiment refused/);
+  }
+});
+
+test("portable plan source size uses UTF-8 bytes and admits the exact declared boundary", () => {
+  const source = serializeExperimentPlan(draftFixture());
+  const bytes = new TextEncoder().encode(source).length;
+  const atLimit = " ".repeat(EXPERIMENT_LIMITS.maxPlanBytes - bytes) + source;
+  assert.equal(new TextEncoder().encode(atLimit).length, EXPERIMENT_LIMITS.maxPlanBytes);
+  assert.deepEqual(parseExperimentPlan(atLimit), parseExperimentPlan(source));
+  assert.throws(() => parseExperimentPlan(" " + atLimit), /portable plan.*byte bound/);
+  const multibyte = "€".repeat(Math.floor(EXPERIMENT_LIMITS.maxPlanBytes / 3) + 1);
+  assert.ok(multibyte.length < EXPERIMENT_LIMITS.maxPlanBytes);
+  assert.throws(() => parseExperimentPlan(multibyte), /portable plan.*byte bound/);
+  const unicodeDescription = "Δ temperatures 🌿";
+  assert.equal(parseExperimentPlan(serializeExperimentPlan({ ...draftFixture(), description: unicodeDescription })).description,
+    unicodeDescription);
+});
+
+test("portable plans validate production editor fidelity before returning a replaceable draft", () => {
+  const original = draftFixture();
+  for (const patch of [{ experiment_id: "valid-native.but-not-browser" }, { description: "x".repeat(1025) },
+    { description: "first\nsecond" }, { description: "first\rsecond" }]) {
+    const draft = { ...original, ...patch };
+    // Each fixture satisfies the transport contract; the authoring editor has
+    // narrower constraints and must reject before it can alter the field values.
+    prepareExperimentRequest({ ...draft, idempotency_key: "transport-validation" });
+    assert.throws(() => serializeExperimentPlan(draft), /portable plan/);
+  }
+  for (const description of ["", null, "  meaningful surrounding whitespace  ", "\tkept\t"]) {
+    const restored = parseExperimentPlan(serializeExperimentPlan({ ...original, description }));
+    assert.equal(restored.description, description === "" ? null : description);
+  }
+  const schedule = Array.from({ length: 64 }, () => ({ tick: 0,
+    set: Object.fromEntries(Array.from({ length: 32 }, (_, index) => ["p" + index, index / 100])) }));
+  assert.ok(JSON.stringify(schedule).length > 16384);
+  const scheduled = draftFixture();
+  scheduled.variants[0].interventions = schedule;
+  prepareExperimentRequest({ ...scheduled, idempotency_key: "transport-validation" });
+  assert.throws(() => serializeExperimentPlan(scheduled), /16 KiB.*editor limit/);
+  // The reader uses the same editor check even when another producer wrote it.
+  scheduled.seeds = [7, 11];
+  assert.throws(() => parseExperimentPlan(JSON.stringify({ schema: EXPERIMENT_PLAN_SCHEMA, draft: scheduled })),
+    /16 KiB.*editor limit/);
+});
 
 function statusFixture({ seeds = ["7", largestSeed], state = "completed", arms = ["control", "treatment"] } = {}) {
   const runs = arms.flatMap((variant, arm) => seeds.map((seed) => ({
@@ -56,6 +350,32 @@ function comparisonFixture(status = statusFixture()) {
     underpowered_reason: "small_sample(have=2)", undefined_effect_reason: null,
     plan_digest: status.plan_digest, status_generation: status.generation,
   };
+}
+
+function comparisonFamilyFixture(status = statusFixture({ arms: ["control", "treatment", "third"] }), metrics = ["alive_agents", "total_food"]) {
+  const challengers = [...new Set(status.runs.map((run) => run.variant_id))].filter((id) => id !== "control");
+  const seeds = status.runs.filter((run) => run.variant_id === "control").map((run) => run.seed)
+    .sort((left, right) => BigInt(left) < BigInt(right) ? -1 : 1);
+  const comparisons = challengers.flatMap((challenger, arm) => metrics.map((metric, column) => ({
+    ...comparisonFixture(status), challenger_variant: challenger, metric,
+    matched_seeds: [...seeds], mean_difference: (arm + 1) * 10 + column,
+    ci_95: [(arm + 1) * 10 + column - 2, (arm + 1) * 10 + column + 2],
+    p_value: 0.04 * (arm * metrics.length + column + 1) / (challengers.length * metrics.length),
+    adjusted_p_value: 0.04, significant: true,
+  })));
+  return { schema_version: 1, experiment_id: status.experiment_id, baseline_variant: "control",
+    challenger_variants: challengers, metrics: [...metrics], endpoint_tick: 200,
+    matched_seeds: seeds, plan_digest: status.plan_digest, status_generation: status.generation,
+    params: { alpha: 0.05, correction: "benjamini_hochberg", alternative: "two_sided",
+      bootstrap_iterations: 2000, permutation_iterations: 4000, resampling_seed: 29779, recommended_pairs: 10 },
+    inference: { p_value_procedure: seeds.length <= 12 ? "paired_sign_flip_exact" : "paired_sign_flip_monte_carlo",
+      sign_assignments_evaluated: seeds.length <= 12 ? 2 ** seeds.length : 4000,
+      confidence_interval_procedure: "percentile_bootstrap" }, comparisons };
+}
+
+function familyContext(status, family = comparisonFamilyFixture(status)) {
+  return { status, baselineVariant: family.baseline_variant,
+    challengerVariants: family.challenger_variants, metrics: family.metrics };
 }
 
 function catalogFixture() {
@@ -491,6 +811,134 @@ test("comparison refuses stale provenance, unpaired seeds, incomplete arms and i
   assert.throws(() => validateExperimentComparison(base, { status, metric: "total_energy" }), /metric disagrees/);
   assert.throws(() => validateExperimentComparison(base, { status: statusFixture({ state: "running" }) }), /every declared seed/);
   assert.throws(() => validateExperimentComparison(base, {}), /currently observed/);
+});
+
+test("a whole-experiment family retains the exact rectangle, shared source and full-width seeds", () => {
+  const status = statusFixture({ arms: ["control", "treatment", "third"] });
+  const value = comparisonFamilyFixture(status);
+  const result = validateExperimentComparisonFamily(value, familyContext(status));
+  assert.deepEqual(result.comparisons.map((cell) => [cell.challenger_variant, cell.metric, cell.mean_difference]), [
+    ["treatment", "alive_agents", 10], ["treatment", "total_food", 11],
+    ["third", "alive_agents", 20], ["third", "total_food", 21],
+  ]);
+  assert.deepEqual(result.matched_seeds, ["7", largestSeed]);
+  assert.equal(result.params.resampling_seed, "29779");
+  assert.equal(result.inference.sign_assignments_evaluated, 4);
+  assert.ok(Object.isFrozen(result.comparisons[3].ci_95));
+  assert.ok(Object.isFrozen(result.params));
+  value.comparisons[0].mean_difference = 1000;
+  assert.equal(result.comparisons[0].mean_difference, 10);
+  const wire = parseExperimentJson('{"params":{"resampling_seed":18446744073709551615},"matched_seeds":[7,18446744073709551615]}');
+  assert.equal(wire.params.resampling_seed, largestSeed);
+  assert.deepEqual(wire.matched_seeds, ["7", largestSeed]);
+});
+
+test("comparison-family requests refuse ambiguous identity, excess cells and undeclared metrics", () => {
+  const valid = { baseline_variant: "control", challenger_variants: ["treatment", "third"], metrics: ["alive_agents", "total_food"] };
+  const prepared = prepareExperimentComparisonFamilyRequest(valid);
+  assert.deepEqual(prepared, valid);
+  valid.metrics.reverse();
+  assert.deepEqual(prepared.metrics, ["alive_agents", "total_food"]);
+  for (const override of [
+    { baseline_variant: "../other" }, { challenger_variants: [] }, { challenger_variants: null },
+    { challenger_variants: ["control"] }, { challenger_variants: ["treatment", "treatment"] },
+    { challenger_variants: Array.from({ length: 8 }, (_, index) => "arm" + index) },
+    { metrics: [] }, { metrics: ["total_food", "total_food"] }, { metrics: ["fitness"] },
+    { metrics: [...EXPERIMENT_ENDPOINT_METRICS, "alive_agents"] }, { unexpected: true },
+  ]) assert.throws(() => prepareExperimentComparisonFamilyRequest({ ...prepared, ...override }), /Experiment refused/);
+});
+
+test("the maximum family has 56 distinct cells and retains all 128 independent seeds", () => {
+  const status = statusFixture({ arms: ["control", ...Array.from({ length: 7 }, (_, index) => "arm" + index)],
+    seeds: Array.from({ length: 128 }, (_, index) => String(index)) });
+  const family = comparisonFamilyFixture(status, EXPERIMENT_ENDPOINT_METRICS);
+  const result = validateExperimentComparisonFamily(family, familyContext(status, family));
+  assert.equal(result.comparisons.length, 56);
+  assert.equal(new Set(result.comparisons.map((cell) => cell.challenger_variant + ":" + cell.metric)).size, 56);
+  assert.equal(result.matched_seeds.length, 128);
+  assert.equal(result.inference.p_value_procedure, "paired_sign_flip_monte_carlo");
+  assert.equal(result.inference.sign_assignments_evaluated, 4000);
+  assert.ok(new TextEncoder().encode(JSON.stringify(family)).length < EXPERIMENT_LIMITS.maxComparisonFamilyBytes);
+});
+
+test("family validation rejects missing, reordered, duplicated or cross-source cells as a whole", () => {
+  const status = statusFixture({ arms: ["control", "treatment", "third"] });
+  const original = comparisonFamilyFixture(status);
+  const changes = [
+    (r) => { r.schema_version = 2; }, (r) => { r.extra = true; },
+    (r) => { r.experiment_id = "foreign"; }, (r) => { r.plan_digest = hash("f"); },
+    (r) => { r.status_generation += 1; }, (r) => { r.endpoint_tick -= 1; },
+    (r) => { r.challenger_variants.reverse(); }, (r) => { r.metrics.reverse(); },
+    (r) => { r.comparisons.pop(); }, (r) => { r.comparisons.push(clone(r.comparisons[0])); },
+    (r) => { r.comparisons.reverse(); }, (r) => { r.comparisons[1] = clone(r.comparisons[0]); },
+    (r) => { r.comparisons[3].plan_digest = hash("e"); },
+    (r) => { r.comparisons[2].status_generation += 1; },
+    (r) => { r.comparisons[2].matched_seeds.reverse(); },
+    (r) => { r.matched_seeds = ["7", "7"]; }, (r) => { r.matched_seeds.reverse(); },
+    (r) => { r.matched_seeds = ["7", "8"]; }, (r) => { r.comparisons[0].mean_difference = Infinity; },
+  ];
+  for (const change of changes) {
+    const value = clone(original); change(value);
+    assert.throws(() => validateExperimentComparisonFamily(value, familyContext(status)), /Experiment refused/);
+  }
+  assert.throws(() => validateExperimentComparisonFamily(original, {}), /currently observed/);
+  assert.throws(() => validateExperimentComparisonFamily(original,
+    familyContext(statusFixture({ state: "running", arms: ["control", "treatment", "third"] }))), /every declared seed/);
+});
+
+test("family inference metadata cannot replace the declared correction or invent replication", () => {
+  const status = statusFixture({ arms: ["control", "treatment", "third"] });
+  const original = comparisonFamilyFixture(status);
+  for (const change of [
+    (r) => { r.params.correction = "none"; }, (r) => { r.params.alternative = "treatment_greater"; },
+    (r) => { r.params.alpha = 0; }, (r) => { r.params.alpha = 1; },
+    (r) => { r.params.bootstrap_iterations = 0; }, (r) => { r.params.resampling_seed = Number.MAX_SAFE_INTEGER + 1; },
+    (r) => { r.inference = null; }, (r) => { r.inference.sign_assignments_evaluated = 4000; },
+    (r) => { r.inference.p_value_procedure = "paired_sign_flip_monte_carlo"; },
+    (r) => { r.inference.confidence_interval_procedure = "student_t"; },
+    (r) => { r.comparisons[0].adjusted_p_value = 0.001; },
+    (r) => { r.comparisons[0].significant = false; },
+  ]) {
+    const value = clone(original); change(value);
+    assert.throws(() => validateExperimentComparisonFamily(value, familyContext(status)), /Experiment refused/);
+  }
+  const singleton = statusFixture({ arms: ["control", "treatment", "third"], seeds: [largestSeed] });
+  const descriptive = comparisonFamilyFixture(singleton);
+  descriptive.inference = null;
+  for (const cell of descriptive.comparisons) Object.assign(cell, { descriptive_only: true,
+    ci_95: null, standardized_effect: null, p_value: null, adjusted_p_value: null, significant: null,
+    undefined_effect_reason: "insufficient_pairs(have=1, need=2)" });
+  const result = validateExperimentComparisonFamily(descriptive, familyContext(singleton));
+  assert.equal(result.inference, null);
+  assert.ok(result.comparisons.every((cell) => cell.significant === null));
+  descriptive.inference = original.inference;
+  assert.throws(() => validateExperimentComparisonFamily(descriptive, familyContext(singleton)), /one independent seed/);
+});
+
+test("family adjustment verifies one joint family including ties and zero-or-one p-values", () => {
+  const status = statusFixture({ arms: ["control", "treatment", "third"] });
+  const report = comparisonFamilyFixture(status);
+  // Both independent one-endpoint corrections would equal their own p-values.
+  // That is insufficient evidence of the jointly declared four-cell family.
+  const separate = clone(report);
+  for (const cell of separate.comparisons) cell.adjusted_p_value = cell.p_value;
+  assert.throws(() => validateExperimentComparisonFamily(separate, familyContext(status)), /joint Benjamini/);
+  for (const [pValues, adjusted] of [
+    [[0.01, 0.01, 0.04, 0.5], [0.02, 0.02, 0.04 * 4 / 3, 0.5]],
+    [[0, 1, 0, 1], [0, 1, 0, 1]],
+    [[0.6, 0.8, 0.7, 0.9], [0.9, 0.9, 0.9, 0.9]],
+  ]) {
+    const value = clone(report);
+    value.comparisons.forEach((cell, index) => Object.assign(cell, {
+      p_value: pValues[index], adjusted_p_value: adjusted[index], significant: adjusted[index] <= value.params.alpha,
+    }));
+    assert.deepEqual(validateExperimentComparisonFamily(value, familyContext(status)).comparisons
+      .map((cell) => cell.adjusted_p_value), adjusted);
+    value.comparisons[0].adjusted_p_value += Number.EPSILON;
+    if (value.comparisons[0].adjusted_p_value <= 1) {
+      assert.ok(validateExperimentComparisonFamily(value, familyContext(status)), "one final-bit rounding difference is tolerated");
+    }
+  }
 });
 
 test("only an explicit observed retry generation can replace failed run evidence", () => {

@@ -1,0 +1,46 @@
+[
+  {
+    "id": "long-meadow-42",
+    "name": "Evolved Meadow · Long run",
+    "description": "31,750,000 ticks · 348 living · Median generation 2,104. The original 6,000 × 3,000 field has 46 hunters, 297 grazers and 5 generalists at this saved moment.",
+    "startup": true,
+    "seed": 42,
+    "desktopField": "field-42",
+    "openingFocus": [1360, 980],
+    "sha256": "09c1eb3c0d23c5f79fd53a0c8b82de3ab87ed4c939188543eb59aeb721a34999"
+  },
+  {
+    "id": "full-meadow-42",
+    "name": "Evolved Meadow · Full field",
+    "description": "504,608 ticks · 301 living · Median generation 189. The full 6,000 × 3,000 field has 14 hunters, 262 grazers and 25 generalists at this saved moment.",
+    "prewarm": false,
+    "desktopField": "field-42",
+    "sha256": "52fb80e86bcc7d0e64ea6fef3808613edbd8da1a8afe713a6e92c7fef5587fd8"
+  },
+  {
+    "id": "evolved-meadow-42",
+    "name": "Evolved Meadow · Seed 42",
+    "description": "500,000 ticks · Generation 192 · 176 living. The cut contains 17 hunters and 143 grazers.",
+    "sha256": "d346ae9cbe3e381660f1564b8698054428ac9ffaa018c56b6737a1bb362f1e6e"
+  },
+  {
+    "id": "evolved-meadow-137",
+    "name": "Evolved Meadow · Seed 137",
+    "description": "500,000 ticks · Generation 84 · 68 living. The cut contains 26 hunters and 23 grazers.",
+    "sha256": "157db1cf4779979ad19646f38d61e87318e3b53913d0258c559a075aa9afe91a"
+  },
+  {
+    "id": "deep-meadow-137",
+    "name": "Deep Meadow · Generation 20,000",
+    "description": "68,083,500 ticks · Seed 137 · 67 living. This open world includes 39 hunters and 16 grazers at the saved boundary.",
+    "sha256": "7d3975da5189df4a48d58a02e6047efa81dafed10b6ed61210e920e818e7a6a8"
+  },
+  {
+    "id": "closed-meadow-350k",
+    "name": "Closed Meadow · 350,000 ticks",
+    "description": "A 1,200 × 600 field from seed 173. 79 hunters, 184 grazers and 29 generalists after 350,000 ticks of food-funded reproduction with zero immigration.",
+    "prewarm": false,
+    "desktopField": "field-closed-173",
+    "sha256": "2a50228b15d4a59d0aea8aa4723a1031e3f99c6befba02f891deace2f723eb96"
+  }
+]

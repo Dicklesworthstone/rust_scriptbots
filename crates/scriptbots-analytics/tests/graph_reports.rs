@@ -10,15 +10,16 @@
 //! 5. Scale smoke: 100k-edge synthetic DAG under time budget with stage timings logged.
 //! 6. Real SQLite fixture DB integration: running reports through Registry and `sb-analyze` CLI.
 
+use std::collections::BTreeSet;
 use std::process::Command;
 use std::time::Instant;
 
 use scriptbots_analytics::{
     DYNASTY_COMMUNITIES_SCHEMA_ID_V1, INTERACTION_CENTRALITY_SCHEMA_ID_V1,
-    LINEAGE_STRUCTURE_SCHEMA_ID_V1, REPORT_SCHEMA_VERSION, ReaderCtx, Registry, ReportParams,
-    analyze_dynasty_communities, analyze_interaction_centrality, analyze_lineage_structure,
-    build_interaction_digraph, build_lineage_digraph, export_digraph_edgelist,
-    export_digraph_graphml, export_graph_edgelist, export_graph_graphml,
+    LINEAGE_GRAPH_REPORT_SCHEMA_VERSION, LINEAGE_STRUCTURE_SCHEMA_ID_V1, REPORT_SCHEMA_VERSION,
+    ReaderCtx, Registry, ReportParams, analyze_dynasty_communities, analyze_interaction_centrality,
+    analyze_lineage_structure, build_interaction_digraph, build_lineage_digraph,
+    export_digraph_edgelist, export_digraph_graphml, export_graph_edgelist, export_graph_graphml,
 };
 use scriptbots_core::{
     AgentUid, BirthOrigin, BirthRecord, DeathCause, DeathRecord, Generation, PersistenceBatch,
@@ -1180,7 +1181,10 @@ fn fixture_db_integration_e2e() {
     let lineage_out = registry
         .run("lineage-structure", &cx, &ReportParams::default())
         .expect("run lineage-structure");
-    assert_eq!(lineage_out.schema_version, REPORT_SCHEMA_VERSION);
+    assert_eq!(
+        lineage_out.schema_version,
+        LINEAGE_GRAPH_REPORT_SCHEMA_VERSION
+    );
     assert_eq!(lineage_out.report, "lineage-structure");
     assert_eq!(lineage_out.row_count, 6); // 6 agents total
     assert!(lineage_out.human_md.contains("# Lineage Structure Report"));
@@ -1191,7 +1195,10 @@ fn fixture_db_integration_e2e() {
     let dynasty_out = registry
         .run("dynasty-communities", &cx, &ReportParams::default())
         .expect("run dynasty-communities");
-    assert_eq!(dynasty_out.schema_version, REPORT_SCHEMA_VERSION);
+    assert_eq!(
+        dynasty_out.schema_version,
+        LINEAGE_GRAPH_REPORT_SCHEMA_VERSION
+    );
     assert_eq!(dynasty_out.report, "dynasty-communities");
     assert!(
         dynasty_out
@@ -1250,4 +1257,358 @@ fn fixture_db_integration_e2e() {
         stdout.contains("agent_10"),
         "exported graphml must contain agent_10"
     );
+}
+
+fn parse_scoped_lineage_export(
+    text: &str,
+    kind: &str,
+    format: &str,
+) -> (
+    BTreeSet<String>,
+    BTreeSet<(String, String)>,
+    serde_json::Value,
+) {
+    let mut parser = fnx_readwrite::EdgeListEngine::strict();
+    let edge_metadata = || {
+        serde_json::from_str(
+            text.lines()
+                .next()
+                .unwrap()
+                .strip_prefix("# scriptbots.lineage-edgelist.v1 ")
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let (nodes, edges, metadata) = if kind == "lineage" {
+        let (graph, metadata) = if format == "graphml" {
+            let parsed = parser.read_digraph_graphml(text).unwrap();
+            let metadata =
+                serde_json::from_str(&parsed.graph_attrs["scriptbots_lineage_evidence"].as_str())
+                    .unwrap();
+            (parsed.graph, metadata)
+        } else {
+            (
+                parser.read_digraph_edgelist(text).unwrap().graph,
+                edge_metadata(),
+            )
+        };
+        let nodes = graph
+            .nodes_ordered()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let edges = graph
+            .edges_ordered_borrowed()
+            .into_iter()
+            .map(|(parent, child, _)| (parent.to_owned(), child.to_owned()))
+            .collect();
+        (nodes, edges, metadata)
+    } else {
+        let (graph, metadata) = if format == "graphml" {
+            let parsed = parser.read_graphml(text).unwrap();
+            let metadata =
+                serde_json::from_str(&parsed.graph_attrs["scriptbots_lineage_evidence"].as_str())
+                    .unwrap();
+            (parsed.graph, metadata)
+        } else {
+            (parser.read_edgelist(text).unwrap().graph, edge_metadata())
+        };
+        let nodes = graph
+            .nodes_ordered()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let edges = graph
+            .edges_ordered_borrowed()
+            .into_iter()
+            .map(|(left, right, _)| {
+                if left < right {
+                    (left.to_owned(), right.to_owned())
+                } else {
+                    (right.to_owned(), left.to_owned())
+                }
+            })
+            .collect();
+        (nodes, edges, metadata)
+    };
+    (nodes, edges, metadata)
+}
+
+#[test]
+fn selected_island_lineage_reports_and_exports_keep_overlapping_uids_separate() {
+    use scriptbots_analytics::AnalyticsError;
+    use scriptbots_runtime::{IslandId, RunId};
+    use scriptbots_storage::RunManifestRecord;
+
+    let root = tempfile::tempdir().unwrap().keep();
+    let db = root.join("island-lineages.sqlite");
+    let path = db.to_str().unwrap();
+    let run_a = RunId::from_namespace_sequence(0x1eaf, 11);
+    let run_b = RunId::from_namespace_sequence(0x1eaf, 12);
+    let mut storage =
+        Storage::create_new_file_for_run(path, RunManifestRecord::unattributed(run_a)).unwrap();
+
+    let mut zero = make_tick_batch(0, 0, 0);
+    zero.births
+        .push(birth_rec(0, 1, None, None, 0, BirthOrigin::Seeded));
+    let mut seven = make_tick_batch(0, 0, 0);
+    for uid in [1, 2, 99] {
+        seven
+            .births
+            .push(birth_rec(0, uid, None, None, 0, BirthOrigin::Seeded));
+    }
+    storage
+        .persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])
+        .unwrap();
+    let mut zero = make_tick_batch(5, 1, 0);
+    zero.births
+        .push(birth_rec(5, 2, Some(1), None, 1, BirthOrigin::Born));
+    let mut seven = make_tick_batch(5, 1, 0);
+    seven
+        .births
+        .push(birth_rec(5, 3, Some(2), None, 1, BirthOrigin::Born));
+    storage
+        .persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])
+        .unwrap();
+    let mut zero = make_tick_batch(10, 1, 1);
+    zero.births
+        .push(birth_rec(10, 3, Some(2), None, 2, BirthOrigin::Born));
+    zero.deaths.push(death_rec(10, 1, 10, DeathCause::Aging));
+    let mut seven = make_tick_batch(10, 0, 1);
+    seven.deaths.push(death_rec(10, 2, 10, DeathCause::Aging));
+    storage
+        .persist_barrier(&[(IslandId(0), &zero), (IslandId(7), &seven)])
+        .unwrap();
+    storage
+        .persist_barrier(&[(IslandId(7), &make_tick_batch(20, 0, 0))])
+        .unwrap();
+    storage.close().unwrap();
+
+    // A second run repeats all three local UIDs with a different ancestry shape.
+    let mut other = Storage::append_run(path, RunManifestRecord::unattributed(run_b)).unwrap();
+    let mut founders = make_tick_batch(0, 0, 0);
+    founders
+        .births
+        .push(birth_rec(0, 1, None, None, 0, BirthOrigin::Seeded));
+    other.persist(&founders).unwrap();
+    let mut children = make_tick_batch(30, 2, 0);
+    for uid in [2, 3] {
+        children
+            .births
+            .push(birth_rec(30, uid, Some(1), None, 1, BirthOrigin::Born));
+    }
+    other.persist(&children).unwrap();
+    other.close().unwrap();
+
+    let registry = Registry::builtin();
+    let cx = ReaderCtx::open_for_run(path, run_a).unwrap();
+    assert_eq!(cx.reader.max_tick().unwrap(), Some(20));
+    let mut sources = std::collections::BTreeMap::new();
+    for (island, nodes, edges, depth, families, living, latest) in
+        [(0, 3, 2, 2, 1, 2, 10), (7, 4, 1, 1, 3, 3, 20)]
+    {
+        let params = ReportParams::from_pairs([format!("island_id={island}")]).unwrap();
+        let lineage = registry.run("lineage-structure", &cx, &params).unwrap();
+        assert_eq!(lineage.schema_version, LINEAGE_GRAPH_REPORT_SCHEMA_VERSION);
+        assert_eq!(lineage.latest_tick, Some(latest));
+        assert_eq!(lineage.machine["schema"], "scriptbots.lineage-structure.v2");
+        assert_eq!(lineage.machine["node_count"], nodes);
+        assert_eq!(lineage.machine["edge_count"], edges);
+        assert_eq!(lineage.machine["longest_path_length"], depth);
+        assert_eq!(
+            lineage.machine["weakly_connected_components_count"],
+            families
+        );
+        let living_members: u64 = lineage.machine["founder_families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|family| family["living_members"].as_u64().unwrap())
+            .sum();
+        assert_eq!(living_members, living);
+        let source = &lineage.machine["source"];
+        assert_eq!(source["schema"], "scriptbots.lineage-source.v1");
+        assert_eq!(source["run_id"], run_a.to_string());
+        assert_eq!(source["island_id"], island);
+        assert_eq!(source["latest_tick"], latest);
+        assert_eq!(source["birth_rows"], nodes);
+        assert_eq!(source["death_rows"], 1);
+        assert_eq!(source["explicit_island_selection"], true);
+        assert_eq!(source["identity_scope"], "island_local_agent_uid");
+        assert_eq!(
+            source["manifest_digest"],
+            cx.reader.run_manifest().unwrap().manifest_digest().unwrap()
+        );
+        assert!(lineage.human_md.contains(&format!("island **{island}**")));
+        let dynasty = registry.run("dynasty-communities", &cx, &params).unwrap();
+        assert_eq!(dynasty.schema_version, LINEAGE_GRAPH_REPORT_SCHEMA_VERSION);
+        assert_eq!(dynasty.latest_tick, Some(latest));
+        assert_eq!(
+            dynasty.machine["schema"],
+            "scriptbots.dynasty-communities.v2"
+        );
+        assert_eq!(dynasty.machine["node_count"], nodes);
+        assert_eq!(dynasty.machine["edge_count"], edges);
+        assert_eq!(dynasty.machine["source"], *source);
+        assert!(dynasty.human_md.contains(&format!("island **{island}**")));
+        sources.insert(island, source.clone());
+    }
+    for report in ["lineage-structure", "dynasty-communities"] {
+        assert!(registry.run(report, &cx, &ReportParams::default()).is_err());
+        for raw in [
+            "island=7",
+            "island_id=-1",
+            "island_id=4294967296",
+            "island_id=NaN",
+        ] {
+            let params = ReportParams::from_pairs([raw.to_owned()]).unwrap();
+            assert!(
+                matches!(
+                    registry.run(report, &cx, &params),
+                    Err(AnalyticsError::BadParam { .. })
+                ),
+                "{report}: {raw}"
+            );
+        }
+        let unknown = ReportParams::from_pairs(["island_id=8".to_owned()]).unwrap();
+        assert!(registry.run(report, &cx, &unknown).is_err());
+    }
+    for raw in [
+        "resolution=NaN",
+        "resolution=0",
+        "threshold=inf",
+        "threshold=-1",
+        "max_level=0",
+        "seed=-1",
+    ] {
+        let params = ReportParams::from_pairs([raw.to_owned()]).unwrap();
+        assert!(
+            matches!(
+                registry.run("dynasty-communities", &cx, &params),
+                Err(AnalyticsError::BadParam { .. })
+            ),
+            "parameters must fail before mixed-island reads: {raw}"
+        );
+    }
+    drop(cx);
+    let other = ReaderCtx::open_for_run(path, run_b).unwrap();
+    let second_run = registry
+        .run("lineage-structure", &other, &ReportParams::default())
+        .unwrap();
+    assert_eq!(second_run.machine["longest_path_length"], 1);
+    assert_eq!(second_run.machine["source"]["run_id"], run_b.to_string());
+    assert_eq!(
+        second_run.machine["source"]["explicit_island_selection"],
+        false
+    );
+    assert_eq!(second_run.latest_tick, Some(30));
+    drop(other);
+
+    let bin = env!("CARGO_BIN_EXE_sb-analyze");
+    for island in [0, 7] {
+        for kind in ["lineage", "dynasty"] {
+            for format in ["graphml", "edgelist"] {
+                let output = Command::new(bin)
+                    .arg(path)
+                    .args([
+                        "--run-id",
+                        &run_a.to_string(),
+                        "export-graph",
+                        "--graph",
+                        kind,
+                        "--format",
+                        format,
+                        "--params",
+                        &format!("island_id={island}"),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let text = String::from_utf8(output.stdout).unwrap();
+                std::fs::write(root.join(format!("island-{island}-{kind}.{format}")), &text)
+                    .unwrap();
+                let (nodes, edges, metadata) = parse_scoped_lineage_export(&text, kind, format);
+                let expected_edges: BTreeSet<_> = if island == 0 {
+                    [
+                        ("agent_1".to_owned(), "agent_2".to_owned()),
+                        ("agent_2".to_owned(), "agent_3".to_owned()),
+                    ]
+                    .into_iter()
+                    .collect()
+                } else {
+                    [("agent_2".to_owned(), "agent_3".to_owned())]
+                        .into_iter()
+                        .collect()
+                };
+                assert_eq!(edges, expected_edges);
+                assert_eq!(metadata["schema"], "scriptbots.lineage-graph.v1");
+                assert_eq!(metadata["graph_kind"], kind);
+                assert_eq!(metadata["directed"], kind == "lineage");
+                assert_eq!(metadata["source"], sources[&island]);
+                assert_eq!(metadata["edge_count"], edges.len());
+                assert_eq!(metadata["node_count"], if island == 0 { 3 } else { 4 });
+                assert_eq!(
+                    metadata["isolated_node_ids"],
+                    if island == 0 {
+                        serde_json::json!([])
+                    } else {
+                        serde_json::json!(["agent_1", "agent_99"])
+                    }
+                );
+                let expected_nodes: BTreeSet<_> = if island == 0 {
+                    ["agent_1", "agent_2", "agent_3"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect()
+                } else if format == "graphml" {
+                    ["agent_1", "agent_2", "agent_3", "agent_99"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    // The standard edge rows omit isolates; their exact identities remain in the header.
+                    ["agent_2", "agent_3"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect()
+                };
+                assert_eq!(nodes, expected_nodes);
+            }
+        }
+    }
+    for (index, params) in [
+        vec![],
+        vec!["island_id=8"],
+        vec!["island=7"],
+        vec!["island_id=7", "resolution=1"],
+        vec!["island_id=7", "island_id=0"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = root.join(format!("refused-{index}.graphml"));
+        let mut command = Command::new(bin);
+        command
+            .arg(path)
+            .args([
+                "--run-id",
+                &run_a.to_string(),
+                "export-graph",
+                "--graph",
+                "lineage",
+                "--out",
+            ])
+            .arg(&out);
+        for parameter in params {
+            command.args(["--params", parameter]);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        assert!(!out.exists(), "refused selection must not publish a graph");
+    }
+    eprintln!("selected island lineage evidence: {}", root.display());
 }

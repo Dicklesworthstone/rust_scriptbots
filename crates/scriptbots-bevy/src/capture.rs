@@ -31,7 +31,6 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::RenderTarget;
 use bevy::camera::prelude::*;
 use bevy::ecs::system::RunSystemOnce;
-use bevy::math::primitives::{Cone, Rectangle, Sphere, Torus};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::render::renderer::{
@@ -1567,6 +1566,8 @@ fn build_capture_app(config: &OffscreenCaptureConfig) -> Result<App> {
 }
 
 fn add_capture_scene_systems(app: &mut App) {
+    crate::terrain_cover::install(app);
+    app.init_resource::<crate::WorldAntialiasing>();
     app.add_systems(
         Update,
         (
@@ -1574,6 +1575,7 @@ fn add_capture_scene_systems(app: &mut App) {
             crate::sync_far_terrain_color,
             crate::apply_daynight_lighting,
             crate::apply_tier_to_fog,
+            crate::apply_world_antialiasing,
             crate::conform_selection_ring,
             // Captures use the snapshot pose directly, but the wheel
             // suspension must still match the interactive scene.
@@ -1838,6 +1840,7 @@ fn configure_session<'a>(
     reset_capture_scene(app.world_mut());
     app.insert_resource(CaptureCorrupt(config.corrupt));
     app.insert_resource(effective.clone());
+    app.insert_resource(crate::WorldAntialiasing::from(&config.render_settings));
     configure_capture_palette(app.world_mut(), &config.render_settings);
     configure_capture_camera_effects(
         app.world_mut(),
@@ -1902,10 +1905,7 @@ fn reset_capture_scene(world: &mut World) {
         let mut found = Vec::new();
         let mut meshes = world.query_filtered::<Entity, With<Mesh3d>>();
         found.extend(meshes.iter(world));
-        let mut probes = world.query_filtered::<Entity, Or<(
-            With<bevy::light::LightProbe>,
-            With<bevy::light::EnvironmentMapLight>,
-        )>>();
+        let mut probes = world.query_filtered::<Entity, With<bevy::light::LightProbe>>();
         found.extend(probes.iter(world));
         let mut readbacks =
             world.query_filtered::<Entity, With<bevy::render::gpu_readback::Readback>>();
@@ -1917,6 +1917,8 @@ fn reset_capture_scene(world: &mut World) {
     }
     *world.resource_mut::<SnapshotState>() = SnapshotState::default();
     *world.resource_mut::<AgentRegistry>() = AgentRegistry::default();
+    crate::terrain_cover::reset(world);
+    crate::water_surface::reset(world);
     if let Some(mut appearance) = world.get_resource_mut::<crate::AppearanceTable>() {
         appearance.reset();
     }
@@ -2037,6 +2039,7 @@ fn setup_capture_rig(
         DirectionalLight {
             illuminance: 9000.0,
             shadows_enabled: true,
+            shadow_normal_bias: crate::CREATURE_SHADOW_NORMAL_BIAS,
             ..default()
         },
         crate::TierDrivenSunLight,
@@ -2054,29 +2057,21 @@ fn setup_capture_resources(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
+    cameras: Query<Entity, With<CaptureCamera>>,
 ) {
-    commands.insert_resource(AgentMeshes {
-        base_radius: 1.0,
-        body: meshes.add(Mesh::from(crate::AGENT_BODY_CAPSULE)),
-        stripe: meshes.add(crate::creature_stripe_mesh()),
-        mouth: meshes.add(crate::creature_mouth_mesh()),
-        beard: meshes.add(crate::creature_meshes::creature_beard_mesh()),
-        wheel: meshes.add(Mesh::from(Torus::new(0.3, 0.6))),
-        joint: meshes.add(crate::creature_joint_mesh()),
-        spike: meshes.add(Mesh::from(Cone {
-            radius: 0.45,
-            height: 1.0,
-        })),
-        sphere: meshes.add(Mesh::from(Sphere::new(0.5))),
-        quad: meshes.add(Mesh::from(Rectangle::new(1.0, 1.0))),
-        ring: meshes.add(crate::selection_ring_mesh()),
-    });
+    commands.insert_resource(AgentMeshes::build(&mut meshes));
     commands.insert_resource(TerrainChunkRegistry {
         chunk_size: crate::TERRAIN_CHUNK_SIZE,
         height_scale: crate::TERRAIN_HEIGHT_SCALE,
         ..default()
     });
-    commands.insert_resource(ReflectionProbeAssets::fallback(&mut images));
+    let environment = ReflectionProbeAssets::from_sky(&mut images);
+    for camera in &cameras {
+        commands
+            .entity(camera)
+            .insert((environment.light(), crate::TierDrivenReflectionProbe));
+    }
+    commands.insert_resource(environment);
 }
 
 #[cfg(test)]
@@ -2235,7 +2230,7 @@ mod tests {
         else {
             panic!("selection ring positions missing")
         };
-        assert_eq!(points.len(), 390);
+        assert_eq!(points.len(), 240);
     }
 
     #[test]
@@ -2263,8 +2258,15 @@ mod tests {
             .init_resource::<Assets<bevy::render::storage::ShaderStorageBuffer>>();
         let mut previous_slot: Option<crate::appearance::AppearanceSlot> = None;
         let mut material = None;
+        let mut selection_material = None;
+        let mut standard_materials = None;
         for _ in 0..3 {
             reset_capture_scene(app.world_mut());
+            assert!(
+                app.world()
+                    .resource::<Assets<StandardMaterial>>()
+                    .is_empty()
+            );
             app.world_mut()
                 .run_system_once(setup_capture_resources)
                 .unwrap();
@@ -2291,11 +2293,14 @@ mod tests {
             }
             previous_slot = Some(appearance.slot);
             material = Some(appearance.material.clone());
+            let marker = record.selection.appearance.as_ref().unwrap();
+            let shared_marker = selection_material.get_or_insert_with(|| marker.material.clone());
+            assert_eq!(marker.material, *shared_marker);
             assert_eq!(
                 app.world()
                     .resource::<Assets<crate::AppearanceMaterial>>()
                     .len(),
-                4
+                5
             );
             assert_eq!(
                 app.world()
@@ -2303,7 +2308,12 @@ mod tests {
                     .len(),
                 1
             );
-            assert_eq!(app.world().resource::<Assets<StandardMaterial>>().len(), 0);
+            let count = app.world().resource::<Assets<StandardMaterial>>().len();
+            assert!(
+                (1..=2).contains(&count),
+                "expected only landscape and vegetation materials"
+            );
+            assert_eq!(count, *standard_materials.get_or_insert(count));
         }
     }
 
@@ -2443,9 +2453,7 @@ mod tests {
             .clone()
             .unwrap();
         snapshot.revision += 1;
-        snapshot
-            .terrain_height
-            .kinds
+        Arc::make_mut(&mut snapshot.terrain_height.kinds)
             .fill(scriptbots_core::TerrainKind::DeepWater);
         snapshot.terrain_height.water_depth.fill(4.0);
         assert_ne!(
@@ -2489,8 +2497,14 @@ mod tests {
     #[test]
     fn capture_scene_runs_wheel_suspension_without_accumulating_travel() {
         let mut app = corruption_app(false);
+        {
+            let mut state = app.world_mut().resource_mut::<SnapshotState>();
+            let terrain = &mut state.latest.as_mut().unwrap().terrain_height;
+            std::sync::Arc::make_mut(&mut terrain.elevation).fill(0.0);
+            terrain.smooth_grid = None;
+        }
         let pose = crate::AgentPoseTarget {
-            translation: Vec3::new(0.0, 10_000.0, 0.0),
+            translation: Vec3::new(0.0, 30.0, 0.0),
             rotation: Quat::IDENTITY,
             tick: 1,
         };
@@ -2501,6 +2515,7 @@ mod tests {
                 crate::AgentGroundFootprint {
                     radius: 10.0,
                     spike_extension: 0.0,
+                    spike_tip_limit: None,
                 },
                 crate::AgentDisplayPose {
                     translation: pose.translation,
@@ -2531,7 +2546,7 @@ mod tests {
                 .distance((anchor + first.translation) * 0.5)
                 < 0.001
         );
-        assert!((first.translation.y - (-4.6 - 6.5)).abs() < 0.001);
+        assert!((pose.translation.y + first.translation.y - 4.5).abs() < 0.001);
         app.update();
         assert_eq!(*app.world().get::<Transform>(wheel).unwrap(), first);
         assert_eq!(*app.world().get::<Transform>(joint).unwrap(), first_joint);
@@ -2847,7 +2862,11 @@ mod tests {
                 // leaving native startup on empty handles must fail this test.
                 app.add_systems(Startup, crate::setup_scene);
             } else {
-                app.add_systems(Startup, setup_capture_resources);
+                app.insert_resource(CaptureTarget(Handle::default()));
+                app.add_systems(
+                    Startup,
+                    (setup_capture_rig, setup_capture_resources).chain(),
+                );
             }
             app.update();
             let mut cameras = app
@@ -2858,21 +2877,31 @@ mod tests {
                 native,
                 "the two cases must execute distinct native/capture setup paths"
             );
+            let mut lighting = app.world_mut().query_filtered::<
+                &bevy::light::EnvironmentMapLight, With<crate::WorldLightingCamera>
+            >();
+            let camera_light = lighting.single(app.world()).unwrap();
             let probes = app.world().resource::<ReflectionProbeAssets>();
             let images = app.world().resource::<Assets<Image>>();
-            for handle in [&probes.diffuse, &probes.specular, &probes.disabled_specular] {
+            assert_eq!(camera_light.diffuse_map, probes.diffuse);
+            assert_eq!(camera_light.specular_map, probes.specular);
+            for (handle, side, levels) in [
+                (&probes.diffuse, 4u32, 1u32),
+                (&probes.specular, 8, 4),
+                (&probes.disabled_specular, 1, 1),
+            ] {
                 let image = images
                     .get(handle)
                     .expect("probe handle must resolve to an image");
                 assert_eq!(image.texture_descriptor.dimension, TextureDimension::D2);
-                assert_eq!(image.texture_descriptor.size.width, 1);
-                assert_eq!(image.texture_descriptor.size.height, 1);
+                assert_eq!(image.texture_descriptor.size.width, side);
+                assert_eq!(image.texture_descriptor.size.height, side);
                 assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 6);
                 assert_eq!(
                     image.texture_descriptor.format,
                     TextureFormat::Rgba8UnormSrgb
                 );
-                assert_eq!(image.texture_descriptor.mip_level_count, 1);
+                assert_eq!(image.texture_descriptor.mip_level_count, levels);
                 assert!(
                     image
                         .texture_descriptor
@@ -2883,19 +2912,27 @@ mod tests {
                     image.texture_view_descriptor.as_ref().unwrap().dimension,
                     Some(TextureViewDimension::Cube)
                 );
-                // Preserve the existing capture fallback on all six faces.
-                let pixel = if handle == &probes.disabled_specular {
-                    [0, 0, 0, 255]
+                let bytes = image.data.as_deref().unwrap();
+                let face_pixels: usize = (0..levels).map(|m| (side >> m).pow(2) as usize).sum();
+                assert_eq!(bytes.len(), 6 * 4 * face_pixels);
+                if handle == &probes.disabled_specular {
+                    assert!(bytes.chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
                 } else {
-                    [32, 32, 40, 255]
-                };
-                let expected =
-                    pixel.repeat(image.texture_descriptor.size.depth_or_array_layers as usize);
-                assert_eq!(
-                    image.data.as_deref(),
-                    Some(expected.as_slice()),
-                    "native={native}"
-                );
+                    let blue =
+                        |face: usize, index: usize| bytes[4 * (face * face_pixels + index) + 2];
+                    let center = (side / 2 * side + side / 2) as usize;
+                    assert!(
+                        blue(2, center) > blue(3, center),
+                        "sky should be bluer than ground"
+                    );
+                    if levels > 1 {
+                        let last = face_pixels - 1;
+                        assert!(
+                            blue(2, center) - blue(3, center) > blue(2, last) - blue(3, last),
+                            "rough reflections should lose directional contrast"
+                        );
+                    }
+                }
             }
         }
     }

@@ -1,12 +1,21 @@
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use asupersync::types::{Budget, Outcome};
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use owo_colors::OwoColorize;
 use ron::ser::PrettyConfig as RonPrettyConfig;
 use scriptbots_app::archipelago_report::{self, ReportArchipelagoArgs};
 use scriptbots_app::economy_audit::{self, EconomyAuditArgs};
 use scriptbots_app::host_thread::{
-    HostBootstrap, HostThread, HostThreadFaultError, HostThreadReceipt,
+    HostBootstrap, HostRecordingOptions, HostThread, HostThreadFaultError, HostThreadReceipt,
+    RecordingSizeGuard,
+};
+#[cfg(test)]
+use scriptbots_app::persisted_replay::{ReplayOperatorCommand, recorded_input_history};
+use scriptbots_app::persisted_replay::{
+    ReplayCheckpointSource, ReplayIdentityError, ReplayMirror, apply_recorded_operator_commands,
+    canonicalize_replay_event_order, digest_due, format_replay_event, mirror_recorded_flush,
+    recorded_digest_ticks, recorded_flush_ticks, recorded_input_history_through,
+    replay_event_identity,
 };
 #[cfg(feature = "neuro")]
 use scriptbots_app::validated_neuroflow_config;
@@ -28,33 +37,37 @@ use scriptbots_app::{
 use scriptbots_bevy::{BevyRendererContext, render_png_offscreen as render_bevy_png};
 #[cfg(test)]
 use scriptbots_brain::{AssemblyBrain, DwraonBrain, MlpBrain};
+use scriptbots_core::rng_domains::IslandId;
 use scriptbots_core::sense_fixed::SenseProvider;
 use scriptbots_core::{
-    LEGACY_RENDER_ENV_NAMES, MapArtifact, NeuroflowActivationKind, NullPersistence,
+    AgentUid, LEGACY_RENDER_ENV_NAMES, MapArtifact, NeuroflowActivationKind, NullPersistence,
     PersistenceAdmissionSession, RenderQuality, RenderTonemapMode, ReplayEventKind,
-    ReplayInteractionKind, RuleBasedMapGenerator, ScriptBotsConfig, TickSummary, WorldCheckpointV1,
-    WorldDigestV1, WorldPersistence, WorldState, default_tileset_spec, map_legacy_render_env,
+    ReplayInteractionKind, RuleBasedMapGenerator, ScriptBotsConfig, TickSummary, WorldDigestV1,
+    WorldPersistence, WorldState, default_tileset_spec, map_legacy_render_env,
     parse_render_quality,
 };
 #[cfg(feature = "gui")]
 use scriptbots_render::{render_png_offscreen, run_demo};
 use scriptbots_runtime::HostPort;
 use scriptbots_runtime::RunId;
-use scriptbots_runtime::channel::ChannelHostOptions;
+use scriptbots_runtime::channel::{ChannelHostOptions, ChannelRunOutcome};
 use scriptbots_runtime::{HostCoreOptions, HostSessionId, PlaybackSnapshot, ScheduledConfigPatch};
+#[cfg(test)]
+use scriptbots_storage::{INTERACTION_REPLAY_SEQ_BASE, NARRATIVE_INPUT_REPLAY_SEQ};
 use scriptbots_storage::{
-    INTERACTION_REPLAY_SEQ_BASE, NARRATIVE_INPUT_REPLAY_SEQ, PersistedReplayEvent,
-    PersistenceGuarantee, ShutdownReceipt, StoragePipeline, StorageReader,
+    PersistedReplayEvent, PersistenceGuarantee, ShutdownReceipt, StoragePipeline, StorageReader,
 };
 use scriptbots_world_gfx::sense_parity::{
-    SenseBackendId, SenseDeterminism, SenseGateEvidenceV0, SensePolicyV0, init_gpu_sense_provider,
-    is_adapter_certified_exact, probe_gpu_adapter,
+    SenseBackendId, SenseDeterminism, SenseGateEvidenceV0, SenseLaneParityReport, SensePolicyV0,
+    init_gpu_sense_provider, is_adapter_certified_exact, probe_gpu_adapter,
 };
 use scriptbots_world_gfx::wgpu;
 use serde_json::{self, Value as JsonValue};
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     env, fmt, fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -67,9 +80,19 @@ use tracing::{debug, info, warn};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const DEFAULT_BOOTSTRAP_TICKS: u64 = 0;
 const DEFAULT_CHECKPOINT_INTERVAL: u64 = 1_000;
+const DEFAULT_JOURNAL_STALL_TIMEOUT_SECS: u64 = 180;
+const MAX_JOURNAL_STALL_TIMEOUT_SECS: u64 = 86_400;
 const LIVE_RUN_POLICY: &str = "operator-controlled-until-stop-v1";
+
+fn native_channel_options(cli: &AppCli) -> ChannelHostOptions {
+    ChannelHostOptions {
+        journal_stall_timeout: Some(std::time::Duration::from_secs(
+            cli.journal_stall_timeout_secs,
+        )),
+        ..ChannelHostOptions::default()
+    }
+}
 
 #[cfg(test)]
 type SharedPersistenceAdmission = Arc<Mutex<PersistenceAdmissionSession>>;
@@ -106,10 +129,36 @@ fn host_observations(result: &Result<HostThreadReceipt>) -> Option<&HostThreadRe
     }
 }
 
+fn staged_interventions_at_stop(receipt: &HostThreadReceipt) -> Option<usize> {
+    if !matches!(
+        receipt.run.outcome,
+        ChannelRunOutcome::Stopped | ChannelRunOutcome::ControllerDisconnected
+    ) {
+        return None;
+    }
+    match receipt.final_digest {
+        Err(scriptbots_core::CharacterizationError::NonQuiescent {
+            pending_deaths: 0,
+            pending_spawns: 0,
+            simulation_commands,
+        }) if simulation_commands != 0 => Some(simulation_commands),
+        _ => None,
+    }
+}
+
 fn report_final_host_digest(result: &Result<HostThreadReceipt>) {
     let Some(receipt) = host_observations(result) else {
         return;
     };
+    if let Some(pending_interventions) = staged_interventions_at_stop(receipt) {
+        info!(
+            target: "scriptbots::science",
+            tick = receipt.snapshot.world.tick,
+            pending_interventions,
+            "Owner stopped with staged interventions and no final scientific digest"
+        );
+        return;
+    }
     match &receipt.final_digest {
         Ok(digest) => info!(
             target: "scriptbots::science",
@@ -158,6 +207,13 @@ struct ResolvedSenseConfig {
 }
 
 fn resolve_sense_config(cli: &AppCli) -> Result<ResolvedSenseConfig> {
+    let retained_report = load_sense_parity_report(cli)?;
+    let certify = |info: &wgpu::AdapterInfo| {
+        retained_report.as_ref().map_or_else(
+            || is_adapter_certified_exact(info, None),
+            |report| report.certified_evidence_for_adapter(info),
+        )
+    };
     match cli.sense_backend {
         SenseBackendMode::Cpu => Ok(ResolvedSenseConfig {
             policy: SensePolicyV0 {
@@ -187,7 +243,7 @@ fn resolve_sense_config(cli: &AppCli) -> Result<ResolvedSenseConfig> {
                 }
             };
 
-            let certified_evidence = is_adapter_certified_exact(&info, None);
+            let certified_evidence = certify(&info);
             if let Some(evidence) = certified_evidence {
                 info!(
                     adapter = %info.name,
@@ -249,9 +305,24 @@ fn resolve_sense_config(cli: &AppCli) -> Result<ResolvedSenseConfig> {
             cli.allow_approximate_sense,
             probe_gpu_adapter(),
             init_gpu_sense_provider,
-            |info| is_adapter_certified_exact(info, None),
+            certify,
         )),
     }
+}
+
+fn load_sense_parity_report(cli: &AppCli) -> Result<Option<SenseLaneParityReport>> {
+    let Some(path) = &cli.sense_parity_report else {
+        return Ok(None);
+    };
+    if cli.sense_backend == SenseBackendMode::Cpu {
+        bail!("--sense-parity-report requires --sense-backend gpu or auto");
+    }
+    // An explicit report is an input, not a best-effort discovery hint. Load it
+    // once before adapter initialization and retain the same evidence for both
+    // the auto probe and the independently selected production device.
+    SenseLaneParityReport::load_from_file(path)
+        .with_context(|| format!("cannot load --sense-parity-report {}", path.display()))
+        .map(Some)
 }
 
 fn resolve_auto_sense_config<P: SenseProvider + 'static>(
@@ -415,8 +486,68 @@ fn main() -> Result<()> {
     // environment so build provenance records what the user exported, not what
     // startup's thread-policy set_var smeared over it (bd-3p7i).
     let _launch_environment = scriptbots_app::LaunchEnvironmentV0::pin();
-    let cli = AppCli::parse();
+    // A self-check child consumes the parent's already-resolved launch, including
+    // its schedule. Re-reading files or applying ambient configuration here could
+    // make both children agree on a different experiment.
+    if env::var("SCRIPTBOTS_DET_RUN").as_deref() == Ok("resolved-v1") {
+        init_tracing();
+        let (threads, input): (Option<usize>, DeterminismCheckInput) =
+            serde_json::from_reader(io::stdin().lock())
+                .context("read resolved determinism-check launch from stdin")?;
+        configure_simulation_parallelism(threads)?;
+        return run_det_child(
+            &input.config,
+            input.ticks,
+            input.brain,
+            founder_recipe_of(&input.scenario)?,
+            &input.scenario.interventions,
+        );
+    }
+    let (mut cli, requested_brain) = {
+        let mut matches = AppCli::command().get_matches();
+        // Fresh worlds default to Mixed. Only an operator-supplied preset constrains a restore.
+        let brain_supplied = matches!(
+            matches.value_source("brain"),
+            Some(clap::parser::ValueSource::CommandLine | clap::parser::ValueSource::EnvVariable)
+        );
+        let cli = AppCli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit());
+        let requested = brain_supplied.then_some(cli.brain);
+        (cli, requested)
+    };
     init_tracing();
+
+    if cli.storage_stop_bytes.is_some() {
+        ensure!(
+            cli.storage == StorageMode::File && cli.subcommand.is_none(),
+            "--storage-stop-bytes requires a fresh --storage file recording"
+        );
+    }
+    if cli.checkpoint_at_start {
+        anyhow::ensure!(cli.storage == StorageMode::File, "--checkpoint-at-start requires file storage");
+        anyhow::ensure!(
+            cli.subcommand.is_none() && storage_owning_startup_requested(&cli),
+            "--checkpoint-at-start requires a fresh simulation launch"
+        );
+    }
+
+    if let Some(AppSubcommand::Runs(command)) = &cli.subcommand {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&run_storage_command(command)?)?
+        );
+        return Ok(());
+    }
+
+    if let Some(AppSubcommand::OpenPreset(args)) = &cli.subcommand {
+        return open_scientific_preset(&cli, args);
+    }
+
+    if let Some(AppSubcommand::Evolve(args)) = cli
+        .subcommand
+        .take_if(|command| matches!(command, AppSubcommand::Evolve(_)))
+    {
+        return evolve_scenario(cli, args);
+    }
 
     if let Some(AppSubcommand::Lab(ref lab_args)) = cli.subcommand {
         run_lab_subcommand(lab_args)?;
@@ -443,6 +574,19 @@ fn main() -> Result<()> {
         } else {
             std::process::exit(1);
         }
+    }
+
+    if let Some(AppSubcommand::TraceArchipelago(args)) = &cli.subcommand {
+        return archipelago_report::trace_archipelago(args);
+    }
+
+    if let Some(AppSubcommand::ReplayArchipelago(args)) = &cli.subcommand {
+        let report = archipelago_report::replay_archipelago(args)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report.matched {
+            bail!("archipelago replay diverged; see first_divergence in the comparison report");
+        }
+        return Ok(());
     }
 
     if let Some(AppSubcommand::ContinueArchipelago(args)) = &cli.subcommand {
@@ -493,6 +637,7 @@ fn main() -> Result<()> {
     if let Some(ref db_path) = cli.report_archipelago {
         let report_args = ReportArchipelagoArgs {
             db: db_path.clone(),
+            run_id: None,
             json: None,
             verify_conservation: false,
         };
@@ -513,7 +658,7 @@ fn main() -> Result<()> {
         return compare_host_checkpoint_cli(&cli, path);
     }
     if let Some(path) = cli.continue_host_db.as_deref() {
-        return continue_host_checkpoint_cli(&cli, path);
+        return continue_host_checkpoint_cli(&cli, path, requested_brain);
     }
     if cli.checkpoint_handoff.is_some() && cli.storage != StorageMode::File {
         bail!(
@@ -541,11 +686,20 @@ fn main() -> Result<()> {
     // Resolve the effective bootstrap policy once: an explicit CLI/env value outranks
     // the scenario document's policy; the document outranks the built-in zero default.
     // The manifest, REST scenario view, and TUI header all read this same value.
-    let effective_bootstrap_ticks = if cli_bootstrap_explicit(&cli) {
-        cli.bootstrap_ticks
-    } else {
-        launch_scenario.bootstrap_ticks
-    };
+    let effective_bootstrap_ticks = cli
+        .bootstrap_ticks
+        .unwrap_or(launch_scenario.bootstrap_ticks);
+    if let Some(limit) = cli.run_ticks {
+        if cli.mode != RendererMode::Server {
+            bail!("--run-ticks requires --mode server");
+        }
+        if effective_bootstrap_ticks > limit {
+            bail!(
+                "--bootstrap-ticks {effective_bootstrap_ticks} exceeds --run-ticks {limit}; \
+                 the finite-run limit includes bootstrap"
+            );
+        }
+    }
     launch_scenario.bootstrap_ticks = effective_bootstrap_ticks;
     let launch_scenario_shared = Arc::new(launch_scenario.clone());
 
@@ -675,11 +829,23 @@ fn main() -> Result<()> {
     }
 
     if let Some(ticks) = cli.det_check {
-        run_det_check(&cli, ticks)?;
+        run_det_check(
+            config,
+            launch_scenario,
+            cli.brain,
+            ticks,
+            launch_thread_policy(&cli, None).threads,
+        )?;
         return Ok(());
     }
     if let Some(ticks) = cli.det_check_archipelago {
-        run_archipelago_det_check(&cli, ticks)?;
+        run_archipelago_det_check(
+            config,
+            &launch_scenario,
+            cli.brain,
+            &cli.archipelago_options,
+            ticks,
+        )?;
         return Ok(());
     }
 
@@ -695,6 +861,7 @@ fn main() -> Result<()> {
                 ticks,
                 cli.brain,
                 founder_recipe_of(&launch_scenario)?,
+                &launch_scenario.interventions,
             )?;
         }
         if let Some(ticks) = cli.profile_storage_steps {
@@ -835,6 +1002,7 @@ fn main() -> Result<()> {
             storage_mode: cli.storage,
             thresholds,
             bootstrap_ticks: effective_bootstrap_ticks,
+            requested_tick_budget: cli.run_ticks,
             thread_policy: policy,
             scenario: launch_scenario,
             config_overrides,
@@ -906,7 +1074,10 @@ fn main() -> Result<()> {
             Ok(())
         })),
     };
-    let host = match HostThread::spawn_with_bootstrap(
+    let mut size_guard = cli.storage_stop_bytes.map(|limit| {
+        RecordingSizeGuard::new(PathBuf::from(storage_pipeline.storage_path()), limit)
+    });
+    let host = match HostThread::spawn_recorded(
         session_id,
         bootstrapped_world,
         persistence,
@@ -922,10 +1093,15 @@ fn main() -> Result<()> {
             } else {
                 0
             },
+            stop_at_tick: cli.run_ticks.map(scriptbots_core::Tick),
             ..Default::default()
         },
-        ChannelHostOptions::default(),
+        native_channel_options(&cli),
         bootstrap,
+        HostRecordingOptions {
+            origin_writer: cli.checkpoint_at_start.then(|| storage_pipeline.checkpoint_writer()),
+            size_guard: size_guard.clone(),
+        },
     ) {
         Ok(host) => host,
         Err(error) => {
@@ -939,7 +1115,6 @@ fn main() -> Result<()> {
             host,
             storage_pipeline,
             checkpoint_id,
-            cli.brain,
             JsonValue::Object(Default::default()),
         );
     }
@@ -949,6 +1124,16 @@ fn main() -> Result<()> {
     // Capture every ordinary post-bootstrap exit so the exact retained tail is
     // finalized and the worker is acknowledged before this function returns.
     let runtime_result = (|| -> Result<()> {
+        // Check size before launching controls or submitting the initial Resume.
+        if let Some(guard) = &mut size_guard
+            && let Some(reason) = guard.reached(host_port.snapshot_hub().latest().world.tick)?
+        {
+            eprintln!("{reason}; draining recording");
+            return Ok(());
+        }
+        if cli.run_ticks == Some(effective_bootstrap_ticks) {
+            return Ok(());
+        }
         #[cfg(feature = "bevy_render")]
         if cli.dump_semantic_png.is_some() {
             return Ok(());
@@ -1010,6 +1195,12 @@ fn main() -> Result<()> {
                 anyhow::anyhow!("control listeners were not reserved before runtime startup")
             })?
             .with_checkpoint_writer(storage_pipeline.checkpoint_writer());
+        // Stopped and joined when this closure returns, before storage teardown.
+        let _checkpoints = CheckpointRecorder::spawn(
+            host_port.clone(),
+            storage_pipeline.checkpoint_writer(),
+            cli.checkpoint_interval,
+        );
         let (control_runtime, command_submit) =
             control_reservation.launch(host_port.clone(), renderer.name() != "terminal")?;
         // Retain teardown ownership even if renderer startup fails.
@@ -1020,12 +1211,6 @@ fn main() -> Result<()> {
             renderer = renderer.name(),
             "Starting ScriptBots simulation shell"
         );
-        // Stopped and joined when this closure returns, before storage teardown.
-        let _checkpoints = CheckpointRecorder::spawn(
-            host_port.clone(),
-            storage_pipeline.checkpoint_writer(),
-            cli.checkpoint_interval,
-        );
         let context = RendererContext {
             host: host_port.clone(),
             analytics: analytics.clone(),
@@ -1033,8 +1218,20 @@ fn main() -> Result<()> {
             command_submit,
             scenario: Arc::clone(&launch_scenario_shared),
         };
+        if let Some(guard) = &size_guard {
+            guard.enable_live();
+        }
         renderer.run(context)
     })();
+    let runtime_result = runtime_result.and_then(|()| {
+        if let Some(limit) = cli.run_ticks {
+            let completed = host_port.snapshot_hub().latest().world.tick;
+            if completed != limit {
+                bail!("finite run stopped at tick {completed} before --run-ticks {limit}");
+            }
+        }
+        Ok(())
+    });
     drop(host_port);
     let teardown = close_runtime_regions(
         control_to_close,
@@ -1042,11 +1239,12 @@ fn main() -> Result<()> {
         storage_pipeline,
         Some(resolved_sense.policy),
     );
-    teardown.finish(runtime_result)
+    let measurement = size_guard.as_ref().map_or(Ok(()), RecordingSizeGuard::measurement_result);
+    teardown.finish(prefer_storage_failure(runtime_result, measurement, "recording runtime"))
 }
 
-/// Records a core science checkpoint into the run database every `interval` ticks, so an
-/// ordinary run can later be continued with `--replay-db FILE --checkpoint-start`.
+/// Records full owner replay sources when each interval is reached. The journal cut,
+/// schedule and raw persistence state allow later reconstruction of intervening frames.
 ///
 /// Capture happens on the world owner at a quiescent boundary and the row is written by
 /// the storage worker. A refused capture (for example while a persistence batch is in
@@ -1070,18 +1268,28 @@ impl CheckpointRecorder {
         }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        // A bootstrap can finish past the first interval. Capture that stable cut
+        // before the frontend can resume; publication still runs on the worker.
+        let initial = if host.snapshot_hub().latest().world.tick >= interval {
+            host.capture_host_checkpoint_v1().ok()
+        } else {
+            None
+        };
         let spawned = std::thread::Builder::new()
             .name("scriptbots-checkpoints".to_owned())
             .spawn(move || {
                 let mut last_recorded: Option<u64> = None;
-                let mut pending = None;
-                while !thread_stop.load(Ordering::Acquire) {
+                let mut pending = initial;
+                loop {
+                    // A short run can close the frontend before this worker's first
+                    // timeslice. Give a due/pending capture one last bounded attempt.
+                    let stopping = thread_stop.load(Ordering::Acquire);
                     let tick = host.snapshot_hub().latest().world.tick;
                     let due = last_recorded.map_or(tick >= interval, |last| {
                         tick >= (last / interval).saturating_add(1).saturating_mul(interval)
                     });
                     if due && pending.is_none() {
-                        match host.capture_checkpoint_v1() {
+                        match host.capture_host_checkpoint_v1() {
                             Ok(checkpoint) => {
                                 let captured = checkpoint.tick().0;
                                 if last_recorded.is_none_or(|last| captured > last) {
@@ -1095,9 +1303,7 @@ impl CheckpointRecorder {
                     }
                     if let Some(checkpoint) = &pending {
                         let captured = checkpoint.tick().0;
-                        let metadata =
-                            serde_json::json!({"source": "interval", "interval": interval});
-                        match writer.record(&format!("auto-t{captured}"), checkpoint, &metadata) {
+                        match writer.record_interval(checkpoint, interval) {
                             Ok(ordinal) => {
                                 info!(tick = captured, ordinal, "recorded interval checkpoint");
                                 last_recorded = Some(captured);
@@ -1119,6 +1325,9 @@ impl CheckpointRecorder {
                                 warn!(tick = captured, %error, "interval checkpoint receipt is unconfirmed; retaining exact payload for retry");
                             }
                         }
+                    }
+                    if stopping {
+                        break;
                     }
                     std::thread::park_timeout(Self::POLL);
                 }
@@ -1197,9 +1406,16 @@ fn close_runtime_regions(
             });
             let sense_summary = SenseRunSummary::from_host_result(&host_result);
             let finalization = host_result.and_then(|receipt| {
-                receipt
-                    .final_digest
-                    .context("final owner scientific digest unavailable")?;
+                // Ordered shutdown leaves the next tick's interventions
+                // staged in the journal. This includes closing the last UI
+                // controller, which requests the owner's fail-safe shutdown.
+                // No digest exists for that boundary, but storage still
+                // owes the full committed prefix.
+                if staged_interventions_at_stop(&receipt).is_none() {
+                    receipt
+                        .final_digest
+                        .context("final owner scientific digest unavailable")?;
+                }
                 Ok(StorageFinalization {
                     admitted_tail: false,
                     required_tick: receipt.required_persistence_tick,
@@ -1719,6 +1935,7 @@ fn run_det_child(
     )?;
     #[derive(serde::Serialize)]
     struct DetOut {
+        workers: usize,
         events: usize,
         ticks: u64,
         last_tick: u64,
@@ -1727,6 +1944,7 @@ fn run_det_child(
     }
     let last_tick = run.summaries.last().map(|s| s.tick.0).unwrap_or(0);
     let out = DetOut {
+        workers: scriptbots_core::CoreBuildIdentityV0::current().rayon_threads,
         events: run.events.len(),
         ticks: run.simulated_ticks,
         last_tick,
@@ -1838,13 +2056,22 @@ fn run_lab_cli(cli: &AppCli, goal: &str) -> Result<()> {
     run_lab_subcommand(&args)
 }
 
-fn run_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
-    let exe = std::env::current_exe().context("failed to get current exe path")?;
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DeterminismCheckInput {
+    config: ScriptBotsConfig,
+    scenario: ScenarioIdentityV0,
+    brain: BrainPreset,
+    ticks: u64,
+}
 
-    // Both children must replay the identical scenario: compose the parent's
-    // effective config, pin a shared seed, and hand the whole thing over as a
-    // config layer (env-only forwarding loses `--config`/`--rng-seed` flags).
-    let mut config = compose_config(cli)?;
+fn run_det_check(
+    mut config: ScriptBotsConfig,
+    scenario: ScenarioIdentityV0,
+    brain: BrainPreset,
+    ticks: u64,
+    comparison_threads: Option<usize>,
+) -> Result<()> {
+    let exe = std::env::current_exe().context("failed to get current exe path")?;
     if let Ok(seed) = std::env::var("SCRIPTBOTS_DET_SEED") {
         let parsed = seed
             .trim()
@@ -1852,64 +2079,45 @@ fn run_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
             .context("SCRIPTBOTS_DET_SEED must be a u64")?;
         config.rng_seed = Some(parsed);
     }
-    let seed = match config.rng_seed {
-        Some(seed) => seed,
-        None => {
-            let generated = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x0D57_C0FF_EE00);
-            config.rng_seed = Some(generated);
-            generated
-        }
-    };
-    let layer = toml::to_string_pretty(&config).context("failed to serialize det-check config")?;
-    let layer_path = std::env::temp_dir().join(format!(
-        "scriptbots-det-check-{}-{seed}.toml",
-        std::process::id()
-    ));
-    fs::write(&layer_path, layer).with_context(|| {
-        format!(
-            "failed to write det-check config layer {}",
-            layer_path.display()
-        )
-    })?;
-
-    let spawn_child = |threads: Option<&str>| -> Result<std::process::Child> {
-        let mut child = Command::new(&exe); // ubs:ignore -- exe comes from std::env::current_exe(), never caller input.
-        child.arg("--config-only"); // avoid launching UI
-        child.arg("--config");
-        child.arg(&layer_path);
-        if let Some(scenario) = &cli.scenario {
-            // The pinned full config layer controls launch values; the scenario
-            // still supplies the timed interventions that neither child may drop.
-            child.arg("--scenario").arg(scenario);
-        }
-        child.arg("--brain");
-        child.arg(cli.brain.as_str());
-        child.env("SCRIPTBOTS_DET_RUN", "1");
-        child.env("SCRIPTBOTS_DET_TICKS", ticks.to_string());
-        child.env("SCRIPTBOTS_RNG_SEED", seed.to_string());
-        child.env("RUST_LOG", "error");
-        if let Some(threads) = threads {
-            child.env("RAYON_NUM_THREADS", threads);
-        }
-        child.stdout(Stdio::piped());
-        child.stderr(Stdio::inherit());
-        child.spawn().context("failed to spawn det child")
+    let (seed, _) = materialize_run_seed(&mut config);
+    let launch = DeterminismCheckInput {
+        config,
+        scenario,
+        brain,
+        ticks,
     };
 
-    // Child 1: single-thread; child N: default thread budget.
-    let handle1 = spawn_child(Some("1"))?;
-    let handlen = spawn_child(None)?;
+    let run_child = |threads: Option<usize>| -> Result<std::process::Output> {
+        let input = serde_json::to_vec(&(threads, &launch))
+            .context("encode resolved determinism-check launch")?;
+        let mut command = Command::new(&exe);
+        command
+            .env("SCRIPTBOTS_DET_RUN", "resolved-v1")
+            .env("RUST_LOG", "error")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = command.spawn().context("spawn determinism-check child")?;
+        let written = child
+            .stdin
+            .take()
+            .expect("configured piped child stdin")
+            .write_all(&input);
+        let output = child
+            .wait_with_output()
+            .context("wait for determinism-check child")?;
+        written.context("write resolved determinism-check launch to child")?;
+        Ok(output)
+    };
 
-    // Wait for both to complete (they run concurrently)
-    let out1 = handle1
-        .wait_with_output()
-        .context("failed to wait for det child 1")?;
-    let outn = handlen
-        .wait_with_output()
-        .context("failed to wait for det child N")?;
+    // Reap both children even if the other fails to start or read its input.
+    let (single, multiple) = std::thread::scope(|scope| {
+        let single = scope.spawn(|| run_child(Some(1)));
+        let multiple = run_child(comparison_threads);
+        (single.join(), multiple)
+    });
+    let out1 = single.map_err(|_| anyhow!("single-thread determinism driver panicked"))??;
+    let outn = multiple?;
     if !out1.status.success() {
         bail!("det child 1 failed: status {:?}", out1.status);
     }
@@ -1919,6 +2127,7 @@ fn run_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
 
     #[derive(serde::Deserialize)]
     struct DetOutIn {
+        workers: usize,
         events: usize,
         ticks: u64,
         last_tick: u64,
@@ -1930,6 +2139,13 @@ fn run_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
     let right: DetOutIn =
         serde_json::from_slice(&outn.stdout).context("failed to parse child N JSON output")?;
 
+    if left.workers != 1 || comparison_threads.is_some_and(|expected| expected != right.workers) {
+        bail!(
+            "determinism-check worker mismatch: requested 1 vs {comparison_threads:?}, observed {} vs {}",
+            left.workers,
+            right.workers
+        );
+    }
     if left.ticks != right.ticks || left.last_tick != right.last_tick {
         bail!(
             "tick count/last tick mismatch: 1t {:?} vs Nt {:?}",
@@ -1975,97 +2191,137 @@ fn run_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
             right.world_digest.overall
         );
     }
-    let _ = fs::remove_file(&layer_path);
+    let result = if right.workers == 1 {
+        "Single-worker repeatability check passed"
+    } else {
+        "Determinism self-check passed"
+    };
     println!(
-        "{} Determinism self-check passed for {} ticks (seed {}, events: 1t={}, Nt={})",
+        "{} {result} for {ticks} ticks (workers {} vs {}, seed {seed}, events {} vs {}, digest {})",
         "✔".green().bold(),
-        ticks,
-        seed,
+        left.workers,
+        right.workers,
         left.events,
-        right.events
+        right.events,
+        left.world_digest.overall
     );
     Ok(())
 }
 
-fn run_archipelago_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
-    use scriptbots_runtime::archipelago::{
-        Archipelago, ArchipelagoConfig, ArchipelagoMigration, IslandId, IslandSpec,
-    };
-    use scriptbots_runtime::migrator::EmigrantSelectionRule;
+/// Largest barrier width that lands on the migration cadence and the terminal tick.
+fn archipelago_check_barrier(
+    ticks: std::num::NonZeroU64,
+    migration_interval: u64,
+) -> std::num::NonZeroU64 {
+    let mut divisor = ticks.get();
+    let mut remainder = migration_interval;
+    while remainder != 0 {
+        (divisor, remainder) = (remainder, divisor % remainder);
+    }
+    std::num::NonZeroU64::new(divisor).expect("gcd with positive ticks is positive")
+}
 
-    println!(
-        "{} Starting archipelago determinism self-check matrix for {} ticks...",
-        "ℹ".blue().bold(),
-        ticks
+fn compare_archipelago_migrations(
+    baseline: &[scriptbots_runtime::archipelago::MigrationBarrierReport],
+    candidate: &[scriptbots_runtime::archipelago::MigrationBarrierReport],
+    cell: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        baseline.len() == candidate.len(),
+        "migration barrier count diverged under {cell}"
     );
+    for (left, right) in baseline.iter().zip(candidate) {
+        // PartialEq covers the complete ordered receipts and both censuses.
+        // Also distinguish signed zero in the exact selection score.
+        if left != right
+            || left
+                .moves
+                .iter()
+                .zip(&right.moves)
+                .any(|(a, b)| a.key_value.to_bits() != b.key_value.to_bits())
+        {
+            bail!(
+                "migration record diverged at baseline tick {} under {cell}",
+                left.barrier_tick.0
+            );
+        }
+    }
+    Ok(())
+}
 
-    let master_seed = cli.rng_seed.unwrap_or(987_654_321);
-    let mut base_config = compose_config(cli)?;
-    base_config.rng_seed = Some(master_seed);
+fn run_archipelago_det_check(
+    mut base_config: ScriptBotsConfig,
+    scenario: &ScenarioIdentityV0,
+    preset: BrainPreset,
+    options: &archipelago_report::RecordedArchipelagoOptions,
+    ticks: u64,
+) -> Result<()> {
+    use scriptbots_runtime::archipelago::{ArchipelagoConfig, IslandId};
 
     const ISLANDS: u32 = 8;
-    let barriers = 4u32;
-    let barrier_interval = (ticks / u64::from(barriers)).max(1);
-
-    // MIGRATION IS ON. It used to be disabled here, with the comment that it
-    // "would couple the islands it compares" -- but coupling is not the problem
-    // a determinism gate has. The requirement is that the SAME coupling
-    // reproduces, and the migrator is the component most likely to carry an
-    // order dependence, so excluding it removed exactly what most needed gating.
-    let build = |order: &[u32]| -> Result<Archipelago> {
-        let specs: Vec<IslandSpec> = order
-            .iter()
-            .map(|&id| {
-                let overlay = serde_json::json!({
-                    "food_growth_rate": 0.02f32.mul_add(id as f32, 0.05),
-                });
-                IslandSpec::with_overlay(
-                    IslandId(id),
-                    format!("island-{id}"),
-                    &base_config,
-                    &overlay,
-                )
-                .with_context(|| format!("failed to apply overlay for island {id}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Archipelago::new(ArchipelagoConfig {
-            islands: specs,
-            topology: scriptbots_runtime::Topology::Ring,
-            barrier_interval: std::num::NonZeroU64::new(barrier_interval)
-                .expect("barrier interval is at least one"),
-            master_seed,
-            host_options: scriptbots_runtime::HostCoreOptions::default(),
-            migration: Some(ArchipelagoMigration {
-                interval_ticks: barrier_interval,
-                emigrants_per_edge: 1,
-                selection_rule: EmigrantSelectionRule::Fittest,
-            }),
-        })
-        .context("failed to build archipelago")
-    };
-
+    let horizon = std::num::NonZeroU64::new(ticks)
+        .context("--det-check-archipelago requires a positive tick count")?;
+    let (topology, migration) = options.check_migration_policy(ISLANDS, horizon)?;
+    let barrier_interval = archipelago_check_barrier(horizon, migration.interval_ticks);
+    ensure_recorded_archipelago_scenario(scenario)?;
+    let founders = founder_recipe_of(scenario)?;
+    let master_seed = base_config.rng_seed.take().unwrap_or(987_654_321);
+    let specs = options.island_specs(&base_config, ISLANDS)?;
+    println!(
+        "migration_policy={}",
+        serde_json::json!({"topology": topology, "interval_ticks": migration.interval_ticks,
+            "selection_rule": migration.selection_rule, "emigrants_per_directed_edge": migration.emigrants_per_edge})
+    );
+    println!(
+        "{} Starting archipelago determinism self-check for {ticks} ticks: scenario={}, seed={master_seed}, brain={}, founders={}.",
+        "ℹ".blue().bold(),
+        scenario.id,
+        preset.as_str(),
+        founders.id()
+    );
     // Per-island digests plus the migration record, which is the half a
     // per-island comparison cannot see: every island can be individually
     // reproducible while the barrier that moves organisms between them is not.
-    let run = |order: &[u32]| -> Result<(Vec<String>, Vec<String>)> {
-        let mut arch = build(order)?;
+    let run = |order: &[u32]| -> Result<_> {
+        let mut arch = archipelago_report::build_seeded_archipelago(
+            ArchipelagoConfig {
+                islands: order.iter().map(|&id| specs[id as usize].clone()).collect(),
+                topology: topology.clone(),
+                barrier_interval,
+                master_seed,
+                host_options: scriptbots_runtime::HostCoreOptions::default(),
+                migration: Some(migration.clone()),
+            },
+            preset,
+            founders,
+            |_| None,
+        )?;
         let mut migrations = Vec::new();
-        for _ in 0..barriers {
+        for barrier in 1..=ticks / barrier_interval.get() {
+            let expected = barrier * barrier_interval.get();
             let report = arch.step_to_barrier().context("step to barrier")?;
+            anyhow::ensure!(
+                report.barrier_tick.0 == expected
+                    && report.islands.len() == ISLANDS as usize
+                    && report
+                        .islands
+                        .iter()
+                        .all(|island| island.world_tick.0 == expected),
+                "archipelago failed to reach requested barrier tick {expected} on every island"
+            );
             if let Some(migration) = report.migration {
-                for applied in &migration.moves {
-                    migrations.push(format!(
-                        "t{} {} -> {}",
-                        migration.barrier_tick.0, applied.from, applied.to
-                    ));
-                }
+                migrations.push(migration);
             }
         }
         let digests = (0..ISLANDS)
             .map(|id| {
-                arch.island_digest(IslandId(id))
-                    .context("island digest")
-                    .map(|digest| digest.overall)
+                let digest = arch.island_digest(IslandId(id)).context("island digest")?;
+                anyhow::ensure!(
+                    digest.tick.0 == ticks,
+                    "island {id} digest was taken at tick {}, expected {ticks}",
+                    digest.tick.0
+                );
+                Ok(digest.overall)
             })
             .collect::<Result<Vec<String>>>()?;
         Ok((digests, migrations))
@@ -2079,7 +2335,7 @@ fn run_archipelago_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
     // it never had. `bd_0dmc_setting_rayon_num_threads_at_runtime_does_not_
     // change_the_pool` in tests/archipelago_determinism.rs pins that behaviour
     // so the approach cannot come back.
-    let run_on = |order: &[u32], threads: usize| -> Result<(Vec<String>, Vec<String>)> {
+    let run_on = |order: &[u32], threads: usize| -> Result<_> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
@@ -2097,7 +2353,11 @@ fn run_archipelago_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
     let ascending: Vec<u32> = (0..ISLANDS).collect();
     let (baseline_digests, baseline_migrations) = run_on(&ascending, 1)?;
 
-    if baseline_migrations.is_empty() {
+    let move_count: usize = baseline_migrations
+        .iter()
+        .map(|report| report.moves.len())
+        .sum();
+    if move_count == 0 {
         bail!(
             "no organism migrated during the baseline run, so the migration half of this \
              check compares two empty lists; raise --det-check-archipelago ticks"
@@ -2143,25 +2403,19 @@ fn run_archipelago_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
                 bail!("archipelago determinism check failed");
             }
         }
-        if migrations != baseline_migrations {
-            println!(
-                "{} migration record diverged under {label}: {} baseline moves vs {} \
-                 candidate moves",
-                "✖".red().bold(),
-                baseline_migrations.len(),
-                migrations.len()
-            );
-            bail!("archipelago determinism check failed");
-        }
+        compare_archipelago_migrations(&baseline_migrations, &migrations, &label)?;
     }
 
+    for (island, digest) in baseline_digests.iter().enumerate() {
+        println!("island={island} tick={ticks} digest={digest}");
+    }
     println!(
         "{} Archipelago determinism self-check passed: {} islands x {} ticks, migration on, \
          across bounded pools [1, 8, 4, 3] and a reversed island order ({} moves compared).",
         "✔".green().bold(),
         ISLANDS,
         ticks,
-        baseline_migrations.len()
+        move_count
     );
     println!(
         "{} Scope: this compares runs of THIS binary. WorldDigestV1 is a regression oracle \
@@ -2174,7 +2428,7 @@ fn run_archipelago_det_check(cli: &AppCli, ticks: u64) -> Result<()> {
 fn ensure_recorded_archipelago_scenario(scenario: &ScenarioIdentityV0) -> Result<()> {
     if scenario.bootstrap_ticks != 0 || !scenario.interventions.is_empty() {
         bail!(
-            "recorded isolated-island runs require zero bootstrap ticks and no scheduled scenario interventions"
+            "archipelago runs require zero bootstrap ticks and no scheduled scenario interventions"
         );
     }
     Ok(())
@@ -2225,30 +2479,107 @@ fn storage_path_from_env() -> Result<String> {
     }
 }
 
-fn recover_storage(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path).with_context(|| {
-        format!(
-            "cannot recover FrankenSQLite storage {} because it does not exist",
-            path.display()
-        )
+fn existing_run_database(path: &Path) -> Result<&str> {
+    // Pass the original path to storage. Canonicalization would erase a symlink
+    // before the writer's lease and opened-file identity checks can reject it.
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        let message = if error.kind() == io::ErrorKind::NotFound {
+            format!("FrankenSQLite database {} does not exist", path.display())
+        } else {
+            format!("cannot inspect FrankenSQLite database {}", path.display())
+        };
+        anyhow::Error::new(error).context(message)
     })?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         bail!(
-            "refusing to recover non-regular FrankenSQLite storage path {}",
+            "refusing non-regular FrankenSQLite storage path {}",
             path.display()
         );
     }
-    let path = path.to_str().with_context(|| {
-        format!(
-            "storage recovery path is not valid UTF-8: {}",
-            path.display()
-        )
-    })?;
-    let mut pipeline = StoragePipeline::recover_existing(path)
-        .with_context(|| format!("failed to recover FrankenSQLite storage at {path}"))?;
+    path.to_str()
+        .with_context(|| format!("database path is not valid UTF-8: {}", path.display()))
+}
+
+fn recover_database(path: &str, run: Option<RunId>) -> Result<(RunId, ShutdownReceipt)> {
+    let mut pipeline = match run {
+        Some(id) => StoragePipeline::recover_existing_run(path, id).with_context(|| {
+            format!("failed to recover run {id} from FrankenSQLite storage at {path}")
+        })?,
+        None => StoragePipeline::recover_existing(path)
+            .with_context(|| format!("failed to recover FrankenSQLite storage at {path}"))?,
+    };
+    let run_id = pipeline.run_id();
     let receipt = pipeline
         .shutdown()
         .context("recovered FrankenSQLite worker failed during acknowledged shutdown")?;
+    Ok((run_id, receipt))
+}
+
+fn run_storage_command(command: &RunsCommand) -> Result<serde_json::Value> {
+    match command {
+        RunsCommand::Footprint { database } => {
+            let usage = scriptbots_storage::footprint::measure(database)?;
+            Ok(serde_json::json!({
+                "schema": "scriptbots.recording-footprint.v1",
+                "database": database,
+                "database_bytes": usage.database_bytes,
+                "sidecars": usage.sidecars,
+                "total_bytes": usage.total_bytes,
+            }))
+        }
+        RunsCommand::List {
+            database,
+            offset,
+            limit,
+        } => {
+            let path = existing_run_database(database)?;
+            let entries = StorageReader::catalog_page(path, *offset, limit.get())
+                .with_context(|| format!("read recorded runs from {path}"))?;
+            let runs: Vec<_> = entries
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "run_id": row.run_id,
+                        "manifest_schema_version": row.manifest_schema_version,
+                        "experiment_id": row.experiment_id,
+                        "variant_id": row.variant_id,
+                        "scenario_id": row.scenario_id,
+                        "scenario_version": row.scenario_version,
+                        "started_at_unix_ms": row.started_at_unix_ms,
+                        "reproducible": row.reproducible,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "schema": "scriptbots.run-catalog.v1",
+                "database": path, "offset": offset, "limit": limit.get(), "runs": runs,
+            }))
+        }
+        RunsCommand::Recover { database, run_id } => {
+            let path = existing_run_database(database)?;
+            let (observed_id, receipt) = recover_database(path, Some(*run_id))?;
+            let watermarks = receipt.watermarks;
+            Ok(serde_json::json!({
+                "schema": "scriptbots.run-recovery.v1",
+                "database": path, "run_id": observed_id, "committed_tick": receipt.committed_tick,
+                "guarantee": match receipt.guarantee {
+                    PersistenceGuarantee::Durable => "durable",
+                    PersistenceGuarantee::CommittedVolatile => "committed_volatile",
+                },
+                "watermarks": {
+                    "admitted": watermarks.admitted.map(|id| id.get()),
+                    "applied": watermarks.applied.map(|id| id.get()),
+                    "durable": watermarks.durable.map(|id| id.get()),
+                },
+                "analytics_revision": receipt.analytics_revision,
+            }))
+        }
+    }
+}
+
+fn recover_storage(path: &Path) -> Result<()> {
+    let path = existing_run_database(path)?;
+    let (_, receipt) = recover_database(path, None)?;
     println!(
         "{} Recovered storage {} (tick={:?}, admitted={:?}, applied={:?}, durable={:?})",
         "✔".green().bold(),
@@ -2261,7 +2592,11 @@ fn recover_storage(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn continue_host_checkpoint_cli(cli: &AppCli, path: &Path) -> Result<()> {
+fn continue_host_checkpoint_cli(
+    cli: &AppCli,
+    path: &Path,
+    requested_brain: Option<BrainPreset>,
+) -> Result<()> {
     let path = path
         .to_str()
         .context("host continuation database path is not UTF-8")?;
@@ -2273,15 +2608,17 @@ fn continue_host_checkpoint_cli(cli: &AppCli, path: &Path) -> Result<()> {
         .continue_ticks
         .context("--continue-ticks is required")?
         .get();
-    let reader = StorageReader::open(path).context("failed to read host continuation database")?;
+    let reader = match cli.continue_host_run_id {
+        Some(run_id) => StorageReader::open_for_run(path, run_id),
+        None => StorageReader::open(path),
+    }
+    .with_context(|| format!("failed to read host continuation database {path} (use --continue-host-run-id for a multi-run database)"))?;
     let run_id = reader.run_id();
     let record = reader
-        .load_checkpoints()
+        .load_checkpoint(checkpoint_id)
         .with_context(|| {
             format!("host checkpoint {checkpoint_id} in {path} failed retained artifact readback")
         })?
-        .into_iter()
-        .find(|record| record.checkpoint_id == checkpoint_id)
         .with_context(|| format!("host checkpoint {checkpoint_id} is absent from {path}"))?;
     let checkpoint = record.host_checkpoint().with_context(|| {
         format!("host checkpoint {checkpoint_id} in {path} failed artifact validation")
@@ -2294,7 +2631,7 @@ fn continue_host_checkpoint_cli(cli: &AppCli, path: &Path) -> Result<()> {
         .context("host continuation requires readable launch provenance")?;
     reader.close()?;
     configure_simulation_parallelism(manifest.thread_policy.and_then(|policy| policy.threads))?;
-    let world = prepare_bounded_host_continuation(&checkpoint, cli.brain)
+    let world = prepare_bounded_host_continuation(&checkpoint, requested_brain)
         .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused world reconstruction"))?;
     let mut pipeline = StoragePipeline::recover_existing_run(path, run_id)
         .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused leased run recovery"))?;
@@ -2310,7 +2647,7 @@ fn continue_host_checkpoint_cli(cli: &AppCli, path: &Path) -> Result<()> {
             world,
             persistence,
             Box::new(journal),
-            ChannelHostOptions::default(),
+            native_channel_options(cli),
             ticks,
         )
         .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused owner startup"))
@@ -2332,7 +2669,6 @@ fn continue_host_checkpoint_cli(cli: &AppCli, path: &Path) -> Result<()> {
         host,
         pipeline,
         &next_id,
-        cli.brain,
         serde_json::json!({
             "continued_from_checkpoint": checkpoint_id, "source_tick": source_tick,
             "requested_steps": ticks,
@@ -2342,7 +2678,7 @@ fn continue_host_checkpoint_cli(cli: &AppCli, path: &Path) -> Result<()> {
 
 fn prepare_bounded_host_continuation(
     checkpoint: &scriptbots_runtime::HostCheckpointV1,
-    brain: BrainPreset,
+    requested_brain: Option<BrainPreset>,
 ) -> Result<WorldState> {
     if !checkpoint.playback().paused {
         bail!("bounded continuation requires a paused host checkpoint");
@@ -2351,8 +2687,13 @@ fn prepare_bounded_host_continuation(
     if !digest.evaluator_state_covered || !digest.factory_state_covered {
         bail!("bounded continuation requires complete evaluator and factory state");
     }
-    let registry = create_brain_registry_for_config(brain, checkpoint.config())
-        .context("failed to prepare the checkpoint's executable brain registry")?;
+    let registry = match requested_brain {
+        Some(brain) => create_brain_registry_for_config(brain, checkpoint.config()),
+        None => scriptbots_app::brains::create_brain_registry_for_checkpoint(
+            checkpoint.world_checkpoint(),
+        ),
+    }
+    .context("failed to prepare the checkpoint's executable brain registry")?;
     checkpoint
         .restore_world(registry)
         .context("prepared executable adapters refused the recorded full host world")
@@ -2362,7 +2703,6 @@ fn finish_checkpoint_handoff(
     host: HostThread,
     mut pipeline: StoragePipeline,
     checkpoint_id: &str,
-    brain: BrainPreset,
     metadata: JsonValue,
 ) -> Result<()> {
     let port = host.port();
@@ -2435,9 +2775,7 @@ fn finish_checkpoint_handoff(
     }
     let reader = StorageReader::open_for_run(pipeline.storage_path(), receipt.run_id)?;
     let retained = reader
-        .load_checkpoints()?
-        .into_iter()
-        .find(|record| record.checkpoint_id == checkpoint_id)
+        .load_checkpoint(checkpoint_id)?
         .context("handed-off checkpoint disappeared after worker close")?;
     if retained != receipt.record {
         bail!("handed-off checkpoint changed after worker close");
@@ -2448,7 +2786,7 @@ fn finish_checkpoint_handoff(
     // This claim belongs to the independently retained full-owner artifact. The immutable
     // launch manifest cannot attest a later host/session cut and remains conservative.
     let retained_checkpoint = retained.host_checkpoint()?;
-    let continuation = prepare_bounded_host_continuation(&retained_checkpoint, brain);
+    let continuation = prepare_bounded_host_continuation(&retained_checkpoint, None);
     let limitations = CharacterizationLimitationsV0 {
         purpose: "retained_full_host_checkpoint_continuation".to_owned(),
         evaluator_state_covered: retained_checkpoint
@@ -2489,6 +2827,7 @@ struct HostCheckpointComparisonArtifact {
 
 fn read_host_checkpoint_for_comparison(
     path: &Path,
+    run_id: Option<RunId>,
     checkpoint_id: &str,
 ) -> Result<HostCheckpointComparisonArtifact> {
     let path = path
@@ -2497,12 +2836,13 @@ fn read_host_checkpoint_for_comparison(
     // This lease rejects a live writer and holds the inspected file identity
     // throughout all artifact, ledger and journal reads. A handoff has no Host
     // Shutdown; the existing complete-graph validator does not invent one.
-    let reader = StorageReader::open_finished(path)
-        .with_context(|| format!("host comparison refused immutable storage at {path}"))?;
-    let records = reader.load_checkpoints()?;
-    let record = records
-        .iter()
-        .find(|record| record.checkpoint_id == checkpoint_id)
+    let reader = match run_id {
+        Some(run_id) => StorageReader::open_finished_for_run(path, run_id),
+        None => StorageReader::open_finished(path),
+    }
+    .with_context(|| format!("host comparison refused immutable storage at {path}"))?;
+    let record = reader
+        .load_checkpoint(checkpoint_id)?
         .with_context(|| format!("host checkpoint {checkpoint_id} is absent from {path}"))?;
     let checkpoint = record.host_checkpoint().with_context(|| {
         format!("host checkpoint {checkpoint_id} in {path} failed comparison validation")
@@ -2567,9 +2907,8 @@ fn read_host_checkpoint_for_comparison(
             let tick = tick
                 .as_u64()
                 .context("continued checkpoint source tick is not an integer")?;
-            let source = records
-                .iter()
-                .find(|source| source.checkpoint_id == id)
+            let source = reader
+                .load_checkpoint(id)?
                 .context("continued checkpoint source artifact is absent")?;
             let source_host = source.host_checkpoint()?;
             if source_host.tick().0 != tick
@@ -2664,8 +3003,16 @@ fn compare_host_checkpoint_cli(cli: &AppCli, expected_path: &Path) -> Result<()>
         .host_candidate_checkpoint_id
         .as_deref()
         .context("--host-candidate-checkpoint-id is required")?;
-    let expected = read_host_checkpoint_for_comparison(expected_path, expected_id)?;
-    let actual = read_host_checkpoint_for_comparison(actual_path, actual_id)?;
+    let expected =
+        read_host_checkpoint_for_comparison(expected_path, cli.compare_host_run_id, expected_id)
+            .context(
+                "read expected checkpoint (use --compare-host-run-id for a multi-run database)",
+            )?;
+    let actual =
+        read_host_checkpoint_for_comparison(actual_path, cli.host_candidate_run_id, actual_id)
+            .context(
+                "read candidate checkpoint (use --host-candidate-run-id for a multi-run database)",
+            )?;
     let tick = expected.checkpoint.tick().0;
     if tick != actual.checkpoint.tick().0 {
         bail!(
@@ -2954,6 +3301,7 @@ struct BootstrapRequest {
     storage_mode: StorageMode,
     thresholds: ThresholdsOverride,
     bootstrap_ticks: u64,
+    requested_tick_budget: Option<u64>,
     thread_policy: ThreadPolicy,
     scenario: ScenarioIdentityV0,
     config_overrides: Vec<ConfigFieldOverride>,
@@ -2979,6 +3327,7 @@ fn bootstrap_world(
         storage_mode,
         thresholds,
         bootstrap_ticks,
+        requested_tick_budget,
         thread_policy,
         mut scenario,
         config_overrides,
@@ -3026,8 +3375,10 @@ fn bootstrap_world(
     let identity = RunIdentityV1::new(
         allocate_run_id(),
         started_at_unix_ms,
-        None,
-        Some(LIVE_RUN_POLICY.to_owned()),
+        requested_tick_budget,
+        requested_tick_budget
+            .is_none()
+            .then(|| LIVE_RUN_POLICY.to_owned()),
     );
     identity
         .validate()
@@ -3125,6 +3476,7 @@ fn bootstrap_world(
     Ok((world, persistence, analytics, pipeline, pending_manifest))
 }
 
+#[cfg(test)]
 fn compose_config(cli: &AppCli) -> Result<ScriptBotsConfig> {
     compose_config_with_scenario(cli).map(|(config, _scenario, _overrides)| config)
 }
@@ -3155,14 +3507,6 @@ fn load_scenario_document(path: &std::path::Path) -> Result<(ScenarioDocumentV1,
     Ok((document, bytes))
 }
 
-/// Whether the operator explicitly named a bootstrap count on the CLI or in the
-/// environment. An explicit value outranks a scenario document's bootstrap policy;
-/// an unset flag lets the document (if any) speak.
-fn cli_bootstrap_explicit(cli: &AppCli) -> bool {
-    cli.bootstrap_ticks != DEFAULT_BOOTSTRAP_TICKS
-        || std::env::var_os("SCRIPTBOTS_BOOTSTRAP_TICKS").is_some()
-}
-
 /// Layer order, most general first: built-in defaults -> configuration files (in
 /// order) -> environment -> CLI. Statement GATHERING (file reads, environment reads,
 /// flag interpretation) happens here; the merge itself is the pure
@@ -3185,27 +3529,40 @@ fn compose_config_with_scenario(
         history_capacity: 600,
         ..ScriptBotsConfig::default()
     };
-    // A scenario document is a self-contained experiment on the core defaults. A launch
-    // without one runs the app's own ecology (bd-vgsx). Under the core defaults, the
-    // reproduction counter advances every tick and each birth hands the child full energy
-    // at no cost to the parent, so lineages multiply without eating: three seeds passed
-    // 3,000 agents by tick ~6,000-8,000. As in the C++ (repcounter falls only by 3 * intake
-    // and carcass share, REPRATE = 7), reproduction here is paid for by food. Validation
-    // requires positive per-tick rates, so they are set small enough that the time path
-    // needs 70,000 ticks to reach the cooldown, against ~1,000 through eating. (1e-6 was
-    // measured too, but its exponent form does not survive the run manifest's JSON
-    // round trip: bd-vhqk.) Regrowth is lowered so that food bounds the population.
-    // Measured with the app founders, seeds 11/42/137: 180-288 agents at tick 30,000 with
-    // 42-73 births per 1,000 ticks. A 60,000-tick run (rate 1e-6) reached 449-575 and was
-    // still growing slowly, so no plateau has been observed yet.
+    // Interactive launches share the browser's food-earned ecology. Explicit scenario
+    // documents and headless default recipes retain their recorded configurations.
+    let mut interactive_ecology = false;
     let defaults = if scenario_document.is_none() {
-        ScriptBotsConfig {
-            reproduction_rate_herbivore: 0.0001,
-            reproduction_rate_carnivore: 0.0001,
-            reproduction_cooldown: 7,
-            food_growth_rate: 0.0005,
-            population_minimum: 20,
-            ..base
+        let environment = if cli.mode == RendererMode::Auto {
+            RendererEnvironment::from_process(cli.low_power).ok()
+        } else {
+            Some(RendererEnvironment::default())
+        };
+        let graphical = environment
+            .and_then(|environment| {
+                select_renderer_mode(cli.mode, RendererAvailability::compiled(), environment).ok()
+            })
+            .is_some_and(|mode| matches!(mode, RendererMode::Bevy | RendererMode::Gui));
+        let interactive_bodies = !snapshot_exit_requested(cli)
+            && cli.characterize_v0.is_none()
+            && storage_owning_startup_requested(cli)
+            && graphical
+            && !env::var("SCRIPTBOTS_DET_RUN").is_ok_and(|flag| parse_bool(&flag) == Some(true));
+        interactive_ecology = interactive_bodies;
+        if interactive_ecology {
+            base.with_scenario_toml(include_str!(
+                "../../../scenarios/evolution_meadow_v1.scenario.toml"
+            ))
+            .context("invalid built-in Evolution Meadow scenario")?
+        } else {
+            ScriptBotsConfig {
+                reproduction_rate_herbivore: 0.0001,
+                reproduction_rate_carnivore: 0.0001,
+                reproduction_cooldown: 7,
+                food_growth_rate: 0.0005,
+                population_minimum: 20,
+                ..base
+            }
         }
     } else {
         base
@@ -3213,10 +3570,11 @@ fn compose_config_with_scenario(
     let mut scenario = match &scenario_document {
         Some((document, _bytes)) => document.to_identity(),
         None => {
-            let scenario_id = if cli.config_layers.is_empty() {
-                "scriptbots-app-default-v2"
-            } else {
-                "scriptbots-app-layered-v2"
+            let scenario_id = match (cli.config_layers.is_empty(), interactive_ecology) {
+                (true, false) => "scriptbots-app-default-v2",
+                (false, false) => "scriptbots-app-layered-v2",
+                (true, true) => "scriptbots-app-default-v4",
+                (false, true) => "scriptbots-app-layered-v4",
             };
             ScenarioIdentityV0::caller_seeded(scenario_id)
         }
@@ -3755,12 +4113,19 @@ fn maybe_emit_config(cli: &AppCli, config: &ScriptBotsConfig) -> Result<Option<C
 
 #[derive(Subcommand, Debug, Clone, PartialEq)]
 enum AppSubcommand {
+    /// Discover recorded runs or repair the outbox of one selected run.
+    #[command(subcommand)]
+    Runs(RunsCommand),
     /// Autonomous LLM lab assistant: hypothesis -> matched-seed sweep -> analysis -> lab notebook (bd-16g.1).
     Lab(LabArgs),
     /// Economy conservation audit (bd-9sg6 / bd-16g.11.2)
     EconomyAudit(EconomyAuditArgs),
     /// Offline archipelago reconstruction report and population conservation audit (bd-16g.5.5.5)
     ReportArchipelago(ReportArchipelagoArgs),
+    /// Trace a recorded agent's pedigree and root shares across island migrations.
+    TraceArchipelago(archipelago_report::TraceArchipelagoArgs),
+    /// Re-execute a recorded multi-island run and compare its science and migrations.
+    ReplayArchipelago(archipelago_report::ReplayArchipelagoArgs),
     /// Continue a complete saved multi-island checkpoint for additional barriers.
     ContinueArchipelago(archipelago_report::ContinueArchipelagoArgs),
     /// Re-execute and compare a retained same-build matched-seed notebook.
@@ -3775,12 +4140,369 @@ enum AppSubcommand {
     BranchStudy(BranchStudyArgs),
     /// Execute or resume a bounded matched-seed experiment and export portable run bundles.
     Experiment(ExperimentArgs),
-    /// Replay an intervention journal or scripted experiment and verify against world characterization digest.
+    /// Replay an intervention journal, a scripted experiment, or a portable native checkpoint interval.
     Replay(ReplayArgs),
+    /// Open a portable scientific world or a built-in evolved population.
+    OpenPreset(OpenPresetArgs),
+    /// Run a fresh scenario without a renderer and save its final scientific world.
+    Evolve(EvolveArgs),
     /// Headless highlight reel montage exporter (ASCII/GIF) (bd-16g.9.2).
     Reel(ReelArgs),
     /// Deterministic offline soundtrack render for reels + tick-rate impact gate (bd-16g.14.2).
     RenderAudio(scriptbots_app::render_audio::RenderAudioArgs),
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+enum RunsCommand {
+    /// Measure database and sidecar file lengths as JSON, including during a recording.
+    Footprint { database: PathBuf },
+    /// List a bounded page of recorded runs as JSON, newest launch first.
+    List {
+        database: PathBuf,
+        /// Skip this many catalog rows.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Maximum number of runs to return (1–4096).
+        #[arg(long, default_value = "50")]
+        limit: std::num::NonZeroUsize,
+    },
+    /// Recover a selected run's admitted storage batches and print the acknowledged receipt as JSON.
+    Recover { database: PathBuf, run_id: RunId },
+}
+
+#[derive(clap::Args, Debug, Clone, PartialEq)]
+struct OpenPresetArgs {
+    /// Built-in preset ID or a path to a .sbworld file.
+    source: PathBuf,
+    /// Perform this many steps without drawing and report the completed boundary.
+    #[arg(long)]
+    headless_ticks: Option<u64>,
+    /// Keep the final scientific cut as a new file.
+    #[arg(long, requires = "headless_ticks")]
+    output: Option<PathBuf>,
+    /// Enable the configured local REST and MCP control servers for the new window.
+    #[arg(long, conflicts_with = "headless_ticks")]
+    control: bool,
+}
+
+#[derive(clap::Args, Debug, Clone, PartialEq)]
+struct EvolveArgs {
+    /// Versioned scenario document (TOML or RON).
+    #[arg(long, value_name = "FILE")]
+    scenario: PathBuf,
+    /// Configuration overrides layered on top of the scenario.
+    #[arg(long = "config", value_name = "FILE", value_delimiter = ';')]
+    config_layers: Vec<PathBuf>,
+    /// RNG seed override for reproducible runs.
+    #[arg(long, value_name = "SEED")]
+    rng_seed: Option<u64>,
+    /// Simulation worker budget.
+    #[arg(long, value_name = "N")]
+    threads: Option<usize>,
+    /// Brain-family preset for founders and later population injection.
+    #[arg(long, value_enum)]
+    brain: Option<BrainPreset>,
+    /// Total number of scientific ticks from founding.
+    #[arg(long)]
+    ticks: u64,
+    /// New .sbworld file for the final world.
+    #[arg(long)]
+    output: PathBuf,
+}
+
+struct ScientificPreset {
+    id: &'static str,
+    name: &'static str,
+    bytes: &'static [u8],
+    follow_uid: Option<AgentUid>,
+}
+
+const EVOLVED_PRESETS: &[ScientificPreset] = &[
+    ScientificPreset {
+        id: "evolved-meadow-42",
+        name: "Evolved Meadow · Seed 42",
+        bytes: include_bytes!("../../../web/presets/evolved-meadow-42.sbworld"),
+        follow_uid: None,
+    },
+    ScientificPreset {
+        id: "evolved-meadow-137",
+        name: "Evolved Meadow · Seed 137",
+        bytes: include_bytes!("../../../web/presets/evolved-meadow-137.sbworld"),
+        follow_uid: None,
+    },
+    ScientificPreset {
+        id: "deep-meadow-137",
+        name: "Deep Meadow · Generation 20,000",
+        bytes: include_bytes!("../../../web/presets/deep-meadow-137.sbworld"),
+        follow_uid: None,
+    },
+    ScientificPreset {
+        id: "closed-basin-million",
+        name: "Closed Basin · 1,000,000 ticks",
+        bytes: include_bytes!("../../../web/presets/closed-basin-million.sbworld"),
+        follow_uid: None,
+    },
+    ScientificPreset {
+        id: "closed-basin-hunt",
+        name: "Closed Basin · Two-sided hunt",
+        bytes: include_bytes!("../../../web/presets/closed-basin-hunt.sbworld"),
+        follow_uid: Some(AgentUid(24631)),
+    },
+    ScientificPreset {
+        id: "closed-meadow-350k",
+        name: "Closed Meadow · 350,000 ticks",
+        bytes: include_bytes!("../../../web/presets/closed-meadow-350k.sbworld"),
+        follow_uid: None,
+    },
+];
+
+fn read_scientific_preset(path: &Path) -> Result<Vec<u8>> {
+    read_bounded_replay_input(path, scriptbots_core::MAX_WORLD_CHECKPOINT_BYTES as u64, "scientific preset")
+}
+
+fn read_bounded_replay_input(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= limit,
+        "expected a regular {label} file of at most {limit} bytes"
+    );
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "the {label} exceeds {limit} bytes"
+    );
+    Ok(bytes)
+}
+
+fn evolve_scenario(mut cli: AppCli, args: EvolveArgs) -> Result<()> {
+    cli.scenario = Some(args.scenario);
+    if !args.config_layers.is_empty() {
+        cli.config_layers = args.config_layers;
+    }
+    cli.rng_seed = args.rng_seed;
+    cli.threads = args.threads;
+    cli.brain = args.brain.unwrap_or(cli.brain);
+    let (mut config, scenario, _) = compose_config_with_scenario(&cli)?;
+    if let Some(patch) = scenario
+        .interventions
+        .iter()
+        .find(|patch| patch.tick >= args.ticks)
+    {
+        let tick = patch.tick;
+        bail!(
+            "the patch at tick {tick} requires --ticks greater than {tick}. A saved world cannot carry future scenario patches."
+        );
+    }
+    let founders = founder_recipe_of(&scenario)?;
+    configure_simulation_parallelism(launch_thread_policy(&cli, None).threads)?;
+    materialize_run_seed(&mut config);
+    let (mut world, persistence) = WorldState::with_persistence(config, Box::new(NullPersistence))?;
+    let brain_keys = install_brains(&mut world, cli.brain)?.population;
+    seed_agents(&mut world, &brain_keys, founders)?;
+    run_renderless_world(
+        world,
+        persistence,
+        args.ticks,
+        &scenario.interventions,
+        Some(&args.output),
+    )
+}
+
+fn run_renderless_world(
+    mut world: WorldState,
+    mut persistence: PersistenceAdmissionSession,
+    ticks: u64,
+    interventions: &[ScenarioInterventionV1],
+    output: Option<&Path>,
+) -> Result<()> {
+    let start = world.tick().0;
+    let end = start
+        .checked_add(ticks)
+        .context("world tick would overflow")?;
+    let staged_output = output
+        .map(|path| -> Result<_> {
+            match path.symlink_metadata() {
+                Ok(_) => bail!("world output already exists at {}", path.display()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("check world output path"),
+            }
+            let directory = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let stage = tempfile::NamedTempFile::new_in(directory)
+                .with_context(|| format!("stage world output in {}", directory.display()))?;
+            Ok((path, stage))
+        })
+        .transpose()?;
+    let source_digest = world.world_digest_v1()?.overall;
+    let elapsed = Instant::now();
+    let (mut births, mut deaths, mut spike_hits) = (0_u64, 0_u64, 0_u64);
+    let mut current_config = JsonValue::Null;
+    for _ in 0..ticks {
+        if !interventions.is_empty() {
+            let boundary = world.tick().0;
+            apply_scenario_interventions(&mut world, &mut current_config, interventions, boundary)?;
+        }
+        let completion = persistence.step_outcome(&mut world)?;
+        persistence.admit_pending(&mut world)?;
+        if let Some(fault) = completion.fault {
+            return Err(fault.into());
+        }
+        births = births.saturating_add(completion.outcome.summary.births as u64);
+        deaths = deaths.saturating_add(completion.outcome.summary.deaths as u64);
+        spike_hits = spike_hits.saturating_add(u64::from(completion.outcome.combat.spike_hits));
+    }
+    persistence.finalize(&mut world)?;
+    ensure!(world.tick().0 == end, "world stopped before tick {end}");
+    let final_digest = world.world_digest_v1()?.overall;
+    if let Some((path, mut stage)) = staged_output {
+        let checkpoint = world.capture_checkpoint_quiescent()?;
+        stage.write_all(&checkpoint.encode()?)?;
+        stage.as_file().sync_all()?;
+        stage
+            .persist_noclobber(path)
+            .with_context(|| format!("publish world to {}", path.display()))?;
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "start_tick": start, "end_tick": end, "living": world.agent_count(),
+            "seed": world.config().rng_seed,
+            "highest_living_generation": world.agents().columns().generations().iter().map(|generation| generation.0).max(),
+            "births": births, "deaths": deaths, "spike_hits": spike_hits,
+            "elapsed_seconds": elapsed.elapsed().as_secs_f64(),
+            "source_digest": source_digest, "final_digest": final_digest,
+        })
+    );
+    Ok(())
+}
+
+fn open_scientific_preset(cli: &AppCli, args: &OpenPresetArgs) -> Result<()> {
+    let built_in = EVOLVED_PRESETS
+        .iter()
+        .find(|preset| args.source == Path::new(preset.id));
+    let owned;
+    let bytes = if let Some(preset) = built_in {
+        preset.bytes
+    } else {
+        owned = read_scientific_preset(&args.source)?;
+        &owned
+    };
+    let checkpoint = scriptbots_core::WorldCheckpointV1::decode(bytes).with_context(|| {
+        if let Some(preset) = built_in {
+            format!("Decode the {} preset", preset.name)
+        } else {
+            format!("Decode world checkpoint {}", args.source.display())
+        }
+    })?;
+    configure_simulation_parallelism(launch_thread_policy(cli, None).threads)?;
+    let world = ReplayCheckpointSource::Science(Box::new(checkpoint)).restore_world()?;
+    let follow_uid = built_in.and_then(|preset| preset.follow_uid);
+    if let Some(uid) = follow_uid {
+        ensure!(
+            world.find_agent_by_uid(uid).is_some(),
+            "Preset follow target {uid} is missing from the saved world"
+        );
+    }
+    let persistence = world.bind_persistence(Box::new(NullPersistence))?;
+    if let Some(ticks) = args.headless_ticks {
+        return run_renderless_world(world, persistence, ticks, &[], args.output.as_deref());
+    }
+    #[cfg(feature = "bevy_render")]
+    {
+        let start = world.tick().0;
+        let source_digest = world.world_digest_v1()?.overall;
+        info!(tick = start, digest = %source_digest, "Opening preset at verified scientific boundary");
+        return open_preset_window(world, persistence, args.control, follow_uid);
+    }
+    #[cfg(not(feature = "bevy_render"))]
+    {
+        bail!(
+            "Opening a preset window requires --features bevy_render. Use --headless-ticks to run without a window."
+        )
+    }
+}
+
+#[cfg(feature = "bevy_render")]
+fn open_preset_window(
+    mut world: WorldState,
+    persistence: PersistenceAdmissionSession,
+    control: bool,
+    follow_uid: Option<AgentUid>,
+) -> Result<()> {
+    use scriptbots_core::{SelectionMode, SelectionState, SelectionUpdate};
+    use slotmap::Key as _;
+
+    if let Some(uid) = follow_uid {
+        let agent = world
+            .find_agent_by_uid(uid)
+            .with_context(|| format!("Preset follow target {uid} is missing"))?;
+        let result = world.apply_selection_update(SelectionUpdate {
+            mode: SelectionMode::Replace,
+            agent_ids: vec![agent.data().as_ffi()],
+            state: SelectionState::Selected,
+        });
+        ensure!(
+            result.remaining_selected == 1,
+            "Could not select preset follow target {uid}"
+        );
+    }
+    let mut config = if control {
+        ControlServerConfig::try_from_env()?
+    } else {
+        ControlServerConfig {
+            rest_enabled: false,
+            mcp_transport: scriptbots_app::McpTransportConfig::Disabled,
+            ..ControlServerConfig::default()
+        }
+    };
+    // This is a fresh volatile session at the cut, with no inherited database.
+    config.database_path = None;
+    let reservation = ControlServerReservation::prepare(config)?;
+    let session = HostSessionId::new(rand::random());
+    let options = HostCoreOptions {
+        initial_playback: PlaybackSnapshot {
+            paused: true,
+            speed_multiplier: 1.0,
+        },
+        capture_agent_visuals: true,
+        ..Default::default()
+    };
+    let journal = scriptbots_runtime::VolatileJournal::for_session(
+        session,
+        options.volatile_event_history_capacity,
+    );
+    let host = HostThread::spawn(
+        session,
+        world,
+        persistence,
+        Box::new(journal),
+        options,
+        ChannelHostOptions::default(),
+    )?;
+    let result = reservation.launch(host.port(), false);
+    let result = match result {
+        Ok((runtime, commands)) => {
+            let view = run_bevy_window(host.port(), &runtime, commands, follow_uid.is_some());
+            view.and(runtime.shutdown())
+        }
+        Err(error) => Err(error),
+    };
+    result.and(host.join().map(|_| ()))
 }
 
 #[derive(clap::Args, Debug, Clone, PartialEq)]
@@ -3799,6 +4521,9 @@ pub struct ExperimentArgs {
     /// Retry failed runs from their verified saved cuts, retaining prior failure evidence.
     #[arg(long, conflicts_with = "example")]
     pub retry_failed: bool,
+    /// Compare one endpoint or a comma-separated family of endpoints in two completed variants.
+    #[arg(long, num_args = 3, value_names = ["BASELINE", "CHALLENGER", "METRIC"], conflicts_with_all = ["example", "retry_failed"])]
+    pub compare: Option<Vec<String>>,
     /// Print an editable matched MLP/DWRAON experiment plan without starting a run.
     #[arg(long, conflicts_with_all = ["plan", "out", "retry_failed"])]
     pub example: bool,
@@ -3894,13 +4619,38 @@ fn run_experiment_subcommand(args: &ExperimentArgs) -> Result<()> {
         plan.max_concurrency,
         output_dir.join("bundles"),
     );
+    let status_path = output_dir.join("status.json");
+    if let Some(comparison) = &args.compare {
+        let [baseline, challenger, metric] = comparison.as_slice() else {
+            bail!("--compare requires BASELINE CHALLENGER METRIC");
+        };
+        // Bound the collected list before bundle verification even for a malformed
+        // argument containing thousands of separators. The verifier rejects overflow.
+        let metrics = metric
+            .split(',')
+            .take(scriptbots_app::experiment_runner::EXPERIMENT_ENDPOINT_METRICS.len() + 1)
+            .collect::<Vec<_>>();
+        let report = scriptbots_app::control::compare_saved_experiment_metrics(
+            &runner,
+            &status_path,
+            baseline,
+            challenger,
+            &metrics,
+        )?;
+        let mut stdout = io::stdout().lock();
+        match report.comparisons.as_slice() {
+            [single] => serde_json::to_writer_pretty(&mut stdout, single)?,
+            _ => serde_json::to_writer_pretty(&mut stdout, &report)?,
+        }
+        writeln!(stdout)?;
+        return Ok(());
+    }
     // Resolve families, typed config, schedules, and resource bounds before the
     // runner acquires its persistent writer lease or creates any output paths.
     runner
         .plan_batch()
         .context("experiment plan was refused before creating artifacts")?;
     admit_experiment_output(output_dir)?;
-    let status_path = output_dir.join("status.json");
     if args.retry_failed {
         let observed = runner
             .status_snapshot(&status_path)
@@ -4072,6 +4822,15 @@ pub struct ReelArgs {
     /// Path to the FrankenSQLite run database.
     #[arg(long)]
     pub db: PathBuf,
+    /// Select a finished run from a database containing several runs.
+    #[arg(long)]
+    pub run_id: Option<RunId>,
+    /// First tick of a manual clip, inclusive. Omit both bounds to select narrative highlights.
+    #[arg(long, requires = "to", conflicts_with_all = ["top", "max_per_kind", "pre_window", "post_window"])]
+    pub from: Option<u64>,
+    /// End of the manual clip, exclusive.
+    #[arg(long, requires = "from")]
+    pub to: Option<u64>,
     /// Export format (ascii, gif, mp4).
     #[arg(long, default_value = "ascii")]
     pub format: String,
@@ -4097,6 +4856,12 @@ pub struct ReelArgs {
 
 #[derive(clap::Args, Debug, Clone, PartialEq)]
 pub struct ReplayArgs {
+    /// Portable replay JSON exported from a native checkpoint and its recorded input history.
+    #[arg(long, requires = "target_tick", conflicts_with_all = ["journal", "script", "seed", "ticks"])]
+    pub package: Option<PathBuf>,
+    /// Absolute historical tick to reconstruct and verify from the portable interval.
+    #[arg(long, requires = "package")]
+    pub target_tick: Option<u64>,
     /// Path to the intervention journal JSONL file.
     #[arg(long)]
     pub journal: Option<PathBuf>,
@@ -4109,7 +4874,7 @@ pub struct ReplayArgs {
     /// Random seed for replaying scripts or verifying journal seed.
     #[arg(long)]
     pub seed: Option<u64>,
-    /// Output file to write replay summary JSON.
+    /// Output JSON file. Package replay writes a native Lab observation for the selected tick.
     #[arg(long, short)]
     pub out: Option<PathBuf>,
 }
@@ -4254,8 +5019,17 @@ fn run_reel_subcommand(args: &ReelArgs) -> Result<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("reel.{default_ext}")));
 
-    let storage = StorageReader::open(args.db.to_str().context("invalid utf-8 in db path")?)
-        .context("failed to open run database for reel export")?;
+    scriptbots_storage::evidence_output::destinations(
+        &[output_path.as_path()],
+        std::slice::from_ref(&args.db),
+        None,
+    )?;
+    let database = args.db.to_str().context("invalid utf-8 in db path")?;
+    let storage = match args.run_id {
+        Some(run_id) => StorageReader::open_finished_for_run(database, run_id),
+        None => StorageReader::open_finished(database),
+    }
+    .context("reel export requires an immutable finished run")?;
 
     let options = scriptbots_app::montage::MontageOptions {
         format,
@@ -4271,11 +5045,20 @@ fn run_reel_subcommand(args: &ReelArgs) -> Result<()> {
         ..Default::default()
     };
 
-    let summary = scriptbots_app::montage::encode_montage_from_storage(&storage, &options)
-        .map_err(|e| anyhow!("{e}"))?;
-
+    let summary = match (args.from, args.to) {
+        (Some(from), Some(to)) => {
+            scriptbots_app::montage::encode_recorded_interval(&storage, from..to, &options)
+        }
+        (None, None) => scriptbots_app::montage::encode_montage_from_storage(&storage, &options),
+        _ => bail!("a manual reel requires both --from and --to"),
+    }?;
+    if summary.clips_count == 0 {
+        println!("No narrative highlights selected in run {}.", storage.run_id());
+        return Ok(());
+    }
     println!(
-        "Reel export complete: {} clips, {} frames, {} bytes written to {}",
+        "Reel export complete for run {}: {} clips, {} frames, {} bytes written to {}",
+        storage.run_id(),
         summary.clips_count,
         summary.total_frames,
         summary.bytes_written,
@@ -4285,6 +5068,26 @@ fn run_reel_subcommand(args: &ReelArgs) -> Result<()> {
 }
 
 fn run_replay_subcommand(args: &ReplayArgs) -> Result<()> {
+    if let Some(path) = &args.package {
+        let target_tick = args.target_tick.context("package replay requires --target-tick")?;
+        let bytes = read_bounded_replay_input(
+            path,
+            scriptbots_app::control::MAX_PORTABLE_REPLAY_BYTES as u64,
+            "portable replay package",
+        )?;
+        let observation = scriptbots_app::servers::portable_replay_observation(&bytes, target_tick)
+            .with_context(|| format!("could not verify {} at tick {target_tick}", path.display()))?;
+        if let Some(out) = &args.out {
+            if let Ok(existing) = out.canonicalize() {
+                ensure!(existing != path.canonicalize()?, "output would replace the replay package");
+            }
+            write_atomic_manifest_sidecar(out, &observation)
+                .with_context(|| format!("write replay observation to {}", out.display()))?;
+        } else {
+            io::stdout().lock().write_all(&observation)?;
+        }
+        return Ok(());
+    }
     if let Some(ref journal_path) = args.journal {
         let journal = scriptbots_core::interventions::InterventionJournal::from_file(journal_path)
             .with_context(|| {
@@ -4420,9 +5223,31 @@ fn run_replay_subcommand(args: &ReplayArgs) -> Result<()> {
         );
         Ok(())
     } else {
-        bail!("either --journal or --script must be specified for replay");
+        bail!("replay requires --journal, --script, or --package with --target-tick");
     }
 }
+
+const RECORDING_LIMIT_CONFLICTS: [&str; 19] = [
+    "replay_db",
+    "recover_storage",
+    "report_archipelago",
+    "config_only",
+    "characterize_v0",
+    "det_check",
+    "det_check_archipelago",
+    "profile_steps",
+    "profile_storage_steps",
+    "profile_sweep",
+    "run_archipelago",
+    "create_bundle",
+    "verify_bundle",
+    "lab_goal",
+    "dump_png",
+    "checkpoint_handoff",
+    "continue_host_db",
+    "compare_host_db",
+    "auto_tune",
+];
 
 #[derive(Parser, Debug)]
 #[command(
@@ -4432,6 +5257,7 @@ fn run_replay_subcommand(args: &ReplayArgs) -> Result<()> {
     subcommand_negates_reqs = true,
     args_conflicts_with_subcommands = true
 )]
+#[command(group(clap::ArgGroup::new("archipelago_launch").args(["run_archipelago", "det_check_archipelago"])))]
 struct AppCli {
     #[command(subcommand)]
     subcommand: Option<AppSubcommand>,
@@ -4464,6 +5290,17 @@ struct AppCli {
         default_value_t = SenseBackendMode::Cpu
     )]
     sense_backend: SenseBackendMode,
+    /// Retained CPU/GPU parity report to match against the actual adapter and this build.
+    ///
+    /// Generate with sb-sense-parity. Requires gpu or auto; short diagnostics,
+    /// software adapters, stale identities and incomplete build provenance cannot qualify.
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "SCRIPTBOTS_SENSE_PARITY_REPORT",
+        conflicts_with_all = ["report_archipelago", "recover_storage", "characterize_v0"]
+    )]
+    sense_parity_report: Option<PathBuf>,
     /// Permit approximate (non-bit-exact) GPU sensing backend.
     ///
     /// When enabled on an uncertified GPU target, the run is explicitly marked non-reproducible,
@@ -4497,9 +5334,15 @@ struct AppCli {
     /// provenance, not one flag with two spellings.
     #[arg(long = "rng-seed", value_name = "SEED")]
     rng_seed: Option<u64>,
-    /// Record a core science checkpoint into the run database every TICKS ticks of an
-    /// interactive run, so `--replay-db FILE --checkpoint-start` can continue from it
-    /// (0 disables).
+    /// Commit the full tick-zero owner checkpoint before bootstrap or playback.
+    /// Enables review from the first frame even with periodic checkpoints disabled.
+    #[arg(long, conflicts_with_all = [
+        "recover_storage", "report_archipelago", "create_bundle", "verify_bundle",
+        "lab_goal", "characterize_v0", "continue_host_db", "compare_host_db"
+    ])]
+    checkpoint_at_start: bool,
+    /// Record a full owner replay source every TICKS ticks for checkpoint-start
+    /// verification and historical reel export (0 disables).
     #[arg(
         long = "checkpoint-interval",
         value_name = "TICKS",
@@ -4507,6 +5350,19 @@ struct AppCli {
         default_value_t = DEFAULT_CHECKPOINT_INTERVAL
     )]
     checkpoint_interval: u64,
+    /// Maximum observed wait for the oldest journal batch's required commitment.
+    ///
+    /// The budget starts at the first owner observation after work is created.
+    /// A stalled journal faults the host without claiming unresolved work committed.
+    /// This bounds observed progress; it cannot cancel a synchronous storage call.
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        env = "SCRIPTBOTS_JOURNAL_STALL_TIMEOUT_SECS",
+        default_value_t = DEFAULT_JOURNAL_STALL_TIMEOUT_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=MAX_JOURNAL_STALL_TIMEOUT_SECS)
+    )]
+    journal_stall_timeout_secs: u64,
     /// Save a complete owner checkpoint after bootstrap and retire without closing its host session.
     #[arg(long, value_name = "CHECKPOINT_ID", conflicts_with_all = [
         "continue_host_db", "replay_db", "recover_storage", "report_archipelago",
@@ -4527,12 +5383,15 @@ struct AppCli {
             "auto_pause_below", "auto_pause_age_above", "auto_pause_on_spike",
             "bootstrap_ticks", "checkpoint_interval", "checkpoint_max_count",
             "checkpoint_max_bytes", "storage_thresholds", "storage", "sense_backend",
-            "allow_approximate_sense", "print_config", "write_config", "mode",
+            "allow_approximate_sense", "sense_parity_report", "print_config", "write_config", "mode",
             "low_power", "threads", "island_overlays", "debug_watermark", "renderer_safe",
             "png_size", "compare_host_db",
         ])]
     #[cfg_attr(feature = "bevy_render", arg(conflicts_with_all = ["dump_semantic_png", "dump_scene_png"]))]
     continue_host_db: Option<PathBuf>,
+    /// Run containing the checkpoint to continue (required for a multi-run database).
+    #[arg(long, value_name = "RUN_ID", requires = "continue_host_db")]
+    continue_host_run_id: Option<RunId>,
     /// Exact complete-host artifact identity to read back from --continue-host-db.
     #[arg(long, value_name = "CHECKPOINT_ID", requires = "continue_host_db")]
     host_checkpoint_id: Option<String>,
@@ -4550,17 +5409,23 @@ struct AppCli {
             "auto_pause_below", "auto_pause_age_above", "auto_pause_on_spike",
             "bootstrap_ticks", "checkpoint_interval", "checkpoint_max_count",
             "checkpoint_max_bytes", "storage_thresholds", "storage", "sense_backend",
-            "allow_approximate_sense", "print_config", "write_config", "mode",
+            "allow_approximate_sense", "sense_parity_report", "print_config", "write_config", "mode",
             "low_power", "threads", "island_overlays", "debug_watermark", "renderer_safe", "png_size",
         ])]
     #[cfg_attr(feature = "bevy_render", arg(conflicts_with_all = ["dump_semantic_png", "dump_scene_png"]))]
     compare_host_db: Option<PathBuf>,
+    /// Expected run to compare (required if --compare-host-db contains multiple runs).
+    #[arg(long, value_name = "RUN_ID", requires = "compare_host_db")]
+    compare_host_run_id: Option<RunId>,
     /// Expected complete-host artifact in --compare-host-db.
     #[arg(long, value_name = "CHECKPOINT_ID", requires = "compare_host_db")]
     compare_host_checkpoint_id: Option<String>,
     /// Candidate settled database for --compare-host-db.
     #[arg(long, value_name = "FILE", requires = "compare_host_db")]
     host_candidate_db: Option<PathBuf>,
+    /// Candidate run to compare (required if --host-candidate-db contains multiple runs).
+    #[arg(long, value_name = "RUN_ID", requires = "host_candidate_db")]
+    host_candidate_run_id: Option<RunId>,
     /// Candidate complete-host artifact in --host-candidate-db.
     #[arg(long, value_name = "CHECKPOINT_ID", requires = "compare_host_db")]
     host_candidate_checkpoint_id: Option<String>,
@@ -4574,16 +5439,47 @@ struct AppCli {
     #[arg(
         long = "bootstrap-ticks",
         value_name = "TICKS",
-        env = "SCRIPTBOTS_BOOTSTRAP_TICKS",
-        default_value_t = DEFAULT_BOOTSTRAP_TICKS
+        env = "SCRIPTBOTS_BOOTSTRAP_TICKS"
     )]
-    bootstrap_ticks: u64,
+    bootstrap_ticks: Option<u64>,
+    /// Stop a server run at this terminal world tick, including bootstrap, and drain storage.
+    /// Paused controls still pause the run; this is a science limit, not a wall-clock timeout.
+    #[arg(
+        long,
+        value_name = "TICKS",
+        env = "SCRIPTBOTS_RUN_TICKS",
+        value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64),
+        conflicts_with_all = RECORDING_LIMIT_CONFLICTS
+    )]
+    #[cfg_attr(
+        feature = "bevy_render",
+        arg(conflicts_with_all = ["dump_semantic_png", "dump_scene_png"])
+    )]
+    run_ticks: Option<u64>,
+    /// Drain a file-backed recording when its database and sidecars reach this many bytes.
+    #[arg(
+        long,
+        value_name = "BYTES",
+        env = "SCRIPTBOTS_STORAGE_STOP_BYTES",
+        conflicts_with_all = RECORDING_LIMIT_CONFLICTS
+    )]
+    #[cfg_attr(
+        feature = "bevy_render",
+        arg(conflicts_with_all = ["dump_semantic_png", "dump_scene_png"])
+    )]
+    storage_stop_bytes: Option<std::num::NonZeroU64>,
     /// Path to a FrankenSQLite run to verify via headless deterministic replay.
     #[arg(long = "replay-db", value_name = "FILE", env = "SCRIPTBOTS_REPLAY_DB")]
     replay_db: Option<PathBuf>,
+    /// Baseline run to verify when the replay database contains several runs.
+    #[arg(long, value_name = "RUN_ID", requires = "replay_db")]
+    replay_run_id: Option<RunId>,
     /// Optional comparison database for divergence analysis.
     #[arg(long = "compare-db", value_name = "FILE", requires = "replay_db")]
     compare_db: Option<PathBuf>,
+    /// Candidate run to compare when the comparison database contains several runs.
+    #[arg(long, value_name = "RUN_ID", requires = "compare_db")]
+    compare_run_id: Option<RunId>,
     /// Inclusive terminal world tick for replay verification and comparison.
     #[arg(long = "tick-limit", value_name = "TICKS", requires = "replay_db")]
     tick_limit: Option<u64>,
@@ -4654,7 +5550,7 @@ struct AppCli {
     /// Run determinism self-check comparing 1-thread vs N-threads for the given number of ticks.
     #[arg(long = "det-check", value_name = "TICKS")]
     det_check: Option<u64>,
-    /// Run archipelago determinism self-check across thread budgets for N ticks.
+    /// Check exact island digests and migrations for N ticks using the selected launch inputs.
     #[arg(long = "det-check-archipelago", value_name = "TICKS")]
     det_check_archipelago: Option<u64>,
 
@@ -5382,22 +6278,60 @@ impl Renderer for BevyRenderer {
     }
 
     fn run(&self, ctx: RendererContext<'_>) -> Result<()> {
-        prepare_linux_gui_backend();
-        let control_health: scriptbots_bevy::ControlHealthFn =
-            Arc::new(ctx.control_runtime.health_probe());
-        let lab_control = ctx
-            .control_runtime
-            .control_handle()
-            .ok_or_else(|| anyhow!("native Lab requires the owner control adapter"))?;
-        let bevy_ctx = BevyRendererContext {
-            host: ctx.host,
-            command_submit: Arc::clone(&ctx.command_submit),
-            control_health: Some(control_health),
-            lab_submit: Some(scriptbots_app::renderer::lab_workflow_submit(lab_control)),
-            logging: scriptbots_bevy::LoggingOwnership::Host,
-        };
-        scriptbots_bevy::run_renderer(bevy_ctx)
+        run_bevy_window(ctx.host, ctx.control_runtime, ctx.command_submit, false)
     }
+}
+
+#[cfg(feature = "bevy_render")]
+fn run_bevy_window(
+    host: scriptbots_runtime::channel::ChannelHostPort,
+    control: &scriptbots_app::ControlRuntime,
+    commands: scriptbots_app::CommandSubmit,
+    follow_selection: bool,
+) -> Result<()> {
+    prepare_linux_gui_backend();
+    let control_health: scriptbots_bevy::ControlHealthFn = Arc::new(control.health_probe());
+    let lab_control = control
+        .control_handle()
+        .ok_or_else(|| anyhow!("native Lab requires the owner control adapter"))?;
+    let native_view = scriptbots_bevy::native_view::NativeViewControl::default();
+    lab_control.attach_native_view(Some(native_view.clone()))?;
+    let bevy_ctx = BevyRendererContext {
+        host,
+        command_submit: commands,
+        control_health: Some(control_health),
+        lab_submit: Some(scriptbots_app::renderer::lab_workflow_submit(
+            lab_control.clone(),
+        )),
+        logging: scriptbots_bevy::LoggingOwnership::Host,
+    };
+    let presets = EVOLVED_PRESETS
+        .iter()
+        .map(|preset| {
+            let ScientificPreset { id, name, .. } = *preset;
+            let open = Arc::new(move || {
+                let mut child = Command::new(std::env::current_exe()?)
+                    .args(["open-preset", id])
+                    .spawn()?;
+                std::thread::spawn(move || match child.wait() {
+                    Ok(status) if status.success() => (),
+                    Ok(status) => {
+                        warn!(%status, preset = id, "Preset window exited unsuccessfully")
+                    }
+                    Err(error) => warn!(%error, preset = id, "Could not reap preset process"),
+                });
+                Ok(())
+            });
+            scriptbots_bevy::NativePreset { name, open }
+        })
+        .collect();
+    let result = scriptbots_bevy::run_renderer_with_presets(
+        bevy_ctx,
+        Some(native_view),
+        presets,
+        follow_selection,
+    );
+    result.and(lab_control.attach_native_view(None).map_err(Into::into))
 }
 
 #[cfg(all(target_os = "linux", any(feature = "gui", feature = "bevy_render")))]
@@ -5547,94 +6481,138 @@ fn run_replay_cli(
         .expect("replay_db required to enter replay mode");
     let db_display = db_path.display().to_string();
 
-    let storage = StorageReader::open(&db_display)
-        .with_context(|| format!("failed to open replay database {db_display}"))?;
+    // The checkpoint and its journal cut must describe the same immutable run as
+    // the scientific rows. Hold this identity-bound lease across every input read.
+    let storage = match cli.replay_run_id {
+        Some(run_id) => StorageReader::open_finished_for_run(&db_display, run_id),
+        None => StorageReader::open_finished(&db_display),
+    }
+    .with_context(|| {
+        format!(
+            "failed to read replay database {db_display} as a finished run \
+             (select a run in a multi-run file with --replay-run-id; an unclean single-run file needs `--recover-storage {db_display}` first; \
+             a recording from an earlier release requires that release)"
+        )
+    })?;
+    let baseline_run = storage.run_id();
+    require_single_world_replay(&storage)
+        .context("recorded database is not a single-world replay source")?;
     let recorded_max_tick = storage.max_tick()?.unwrap_or(0);
     let mut persisted_events = storage.load_replay_events()?;
+    require_single_world_replay_events(&persisted_events)
+        .context("recorded replay stream contains another island's evidence")?;
     canonicalize_replay_event_order(&mut persisted_events)
         .context("recorded replay stream contains an invalid or duplicate identity")?;
     let recorded_batch_ticks = storage.summary_ticks()?;
-    let journaled = !storage.host_journal_sessions()?.is_empty();
-    // Ordered by tick; interval recording usually leaves one at the final tick, which
-    // would leave nothing to verify, so resume from the latest one before the limit.
-    let checkpoints = storage.load_checkpoints()?;
-    storage.close()?;
-    // A host-driven run journaled its operator commands; the journal is read through a
-    // finished-run reader, which takes the file's exclusive lease once the plain one is closed.
-    // An unclean shutdown is refused while the journal pages are read, an earlier release's
-    // recording (journal archive v3 to v5) when the finished reader opens, so the hint covers
-    // both steps. The cause names the release that wrote a refused archive (#6).
-    let operator_commands = if journaled {
-        finished_run_operator_commands(&db_display).with_context(|| {
-            format!(
-                "failed to read the command journal of {db_display} as a finished run \
-                 (a run that did not shut down cleanly needs `--recover-storage {db_display}` \
-                 first; a run recorded by an earlier release replays with that release, which \
-                 the cause below names)"
-            )
-        })?
-    } else {
-        BTreeMap::new()
-    };
-
     let events_max_tick = persisted_events.iter().map(|e| e.tick).max().unwrap_or(0);
-    let tick_limit = cli
-        .tick_limit
-        .unwrap_or(recorded_max_tick.max(events_max_tick));
+    let recorded_end = recorded_max_tick.max(events_max_tick);
+    let tick_limit = cli.tick_limit.unwrap_or(recorded_end);
     // Validate the complete source above, then compare only the requested
     // prefix. A valid future suffix is not evidence about this replay window.
     persisted_events.retain(|event| event.tick <= tick_limit);
-    let latest_checkpoint = checkpoints
-        .iter()
-        .rev()
-        .find(|record| record.tick < tick_limit)
-        .or_else(|| checkpoints.last())
-        .cloned();
-    let flush_ticks = recorded_flush_ticks(&recorded_batch_ticks, config, tick_limit);
+    // A full owner cut preserves the order of later commands even when they share
+    // its tick. Prefer that evidence over a newer science-only row. Legacy runs
+    // with no eligible owner cut retain their science-checkpoint replay path.
+    let latest_checkpoint = if cli.checkpoint_start {
+        let end = tick_limit.min(recorded_end);
+        if let Some(last_source_tick) = end.checked_sub(1)
+            && let Some(owner) = storage.load_replay_source_at_or_before(last_source_tick)?
+        {
+            Some(owner)
+        } else if let Some(checkpoint) = storage.load_latest_checkpoint_before(end)? {
+            Some(checkpoint)
+        } else {
+            // Preserve the explicit refusal below when all saved cuts are at or
+            // beyond the target and there would be no interval left to verify.
+            storage.load_latest_checkpoint()?
+        }
+    } else {
+        None
+    };
+    let replay_checkpoint = if cli.checkpoint_start {
+        let record = latest_checkpoint.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "--checkpoint-start requested, but database contains no valid checkpoint in {db_display}"
+            )
+        })?;
+        let source = if record.format
+            == format!(
+                "{}+postcard_hex",
+                scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA
+            ) {
+            ReplayCheckpointSource::Host(Box::new(record.host_checkpoint()?))
+        } else {
+            ReplayCheckpointSource::Science(Box::new(record.world_checkpoint()?))
+        };
+        let world = source.world_checkpoint();
+        if world.tick().0 >= tick_limit {
+            bail!(
+                "checkpoint tick {} is already at or past requested tick limit {tick_limit}",
+                world.tick().0
+            );
+        }
+        Some(source)
+    } else {
+        None
+    };
+    if tick_limit > recorded_end {
+        bail!(
+            "requested replay tick {tick_limit} exceeds the last recorded tick {recorded_end} for run {baseline_run}"
+        );
+    }
+    let checkpoint_cut = replay_checkpoint.as_ref().and_then(|source| {
+        source
+            .journal_cut()
+            .map(|cut| (source.world_checkpoint().tick().0, cut))
+    });
+    let history = recorded_input_history_through(&storage, checkpoint_cut, cli.tick_limit)
+        .with_context(|| format!("failed to read the input journal of {db_display}"))?;
+    storage.close()?;
+    let recording_config = replay_checkpoint
+        .as_ref()
+        .map_or(config, |source| source.recording_config(config));
+    let flush_ticks = recorded_flush_ticks(&recorded_batch_ticks, recording_config, tick_limit);
+    // A journal records applied schedules in order with operator commands. An
+    // external recipe must not repeat them or invent actions absent from history.
+    let interventions = if history.has_host_journal {
+        &[]
+    } else {
+        interventions
+    };
+    let operator_commands = history.operator_commands;
 
-    if config.rng_seed.is_none() {
+    if recording_config.rng_seed.is_none() {
         warn!(
             "config_rng_seed" = false,
             "Replay config has no rng_seed; deterministic verification may fail"
         );
     }
 
-    let (replay_run, start_tick) = if cli.checkpoint_start {
-        let cp_record = latest_checkpoint.ok_or_else(|| {
-            anyhow::anyhow!(
-                "--checkpoint-start requested, but database contains no valid checkpoint in {db_display}"
-            )
-        })?;
-        let cp = cp_record.world_checkpoint()?;
-        let cp_tick = cp.tick().0;
-        if cp_tick >= tick_limit {
-            bail!(
-                "checkpoint tick {cp_tick} is already at or past requested tick limit {tick_limit}"
-            );
-        }
+    let (replay_run, start_tick) = if let Some(source) = replay_checkpoint {
+        let cp_tick = source.world_checkpoint().tick().0;
         info!(
-            checkpoint_id = %cp_record.checkpoint_id,
+            checkpoint_id = %latest_checkpoint.as_ref().expect("selected checkpoint").checkpoint_id,
             checkpoint_tick = cp_tick,
             tick_limit = tick_limit,
             "Resuming deterministic replay from validated checkpoint"
         );
         persisted_events.retain(|e| e.tick > cp_tick && e.tick <= tick_limit);
         let digest_ticks = recorded_digest_ticks(&persisted_events, tick_limit);
-        // Commands applied at or before the checkpoint tick are already in its state. One applied
-        // on that very tick after the capture cannot be told apart from one before it; if that
-        // happened, the replay diverges and says so rather than guessing.
         let mut operator_commands = operator_commands;
-        operator_commands.retain(|&tick, _| tick > cp_tick);
+        if source.journal_cut().is_none() {
+            // A science-only artifact has no owner journal cursor. Preserve its conservative
+            // boundary: same-tick commands remain ambiguous and any mismatch must diverge.
+            operator_commands.retain(|&tick, _| tick > cp_tick);
+        }
         let mirror = ReplayMirror {
             digest_ticks: (!digest_ticks.is_empty()).then_some(digest_ticks),
             flush_ticks,
             operator_commands,
         };
         let run = run_headless_simulation_from_checkpoint(
-            &cp,
+            &source,
             config,
             tick_limit,
-            cli.brain,
             interventions,
             &mirror,
         )?;
@@ -5727,7 +6705,7 @@ fn run_replay_cli(
         )
     };
     println!(
-        "{} Replaying {} against {} (seed {})",
+        "{} Replaying {} against {} (run {baseline_run}, seed {})",
         "▶".bright_blue().bold(),
         replay_desc,
         db_display.cyan(),
@@ -5752,9 +6730,19 @@ fn run_replay_cli(
 
     if let Some(compare_path) = cli.compare_db.as_ref() {
         let compare_display = compare_path.display().to_string();
-        let other = StorageReader::open(&compare_display)
-            .with_context(|| format!("failed to open comparison database {compare_display}"))?;
+        let other = match cli.compare_run_id {
+            Some(run_id) => StorageReader::open_finished_for_run(&compare_display, run_id),
+            None => StorageReader::open_finished(&compare_display),
+        }
+        .with_context(|| format!(
+            "failed to open comparison database {compare_display} as a finished run (select a run in a multi-run file with --compare-run-id)"
+        ))?;
+        let candidate_run = other.run_id();
+        require_single_world_replay(&other)
+            .context("comparison database is not a single-world replay source")?;
         let mut other_events = other.load_replay_events()?;
+        require_single_world_replay_events(&other_events)
+            .context("comparison replay stream contains another island's evidence")?;
         canonicalize_replay_event_order(&mut other_events)
             .context("comparison replay stream contains an invalid or duplicate identity")?;
         other.close()?;
@@ -5766,7 +6754,7 @@ fn run_replay_cli(
         }
 
         println!(
-            "{} Comparing {} against {}",
+            "{} Comparing {} (run {baseline_run}) against {} (run {candidate_run})",
             "▶".bright_blue().bold(),
             db_display.cyan(),
             compare_display.cyan()
@@ -5818,18 +6806,15 @@ struct ReplayCollector {
 }
 
 impl ReplayCollector {
-    fn with_capacity(capacity: usize) -> (Self, Arc<Mutex<Vec<ReplayTickRecord>>>) {
-        let ticks = Arc::new(Mutex::new(Vec::with_capacity(capacity)));
+    fn new() -> (Self, Arc<Mutex<Vec<ReplayTickRecord>>>) {
+        // One record per admitted batch; a long run can have very few flushes.
+        let ticks = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
                 ticks: Arc::clone(&ticks),
             },
             ticks,
         )
-    }
-
-    fn new() -> (Self, Arc<Mutex<Vec<ReplayTickRecord>>>) {
-        Self::with_capacity(0)
     }
 }
 
@@ -5867,211 +6852,28 @@ struct ReplayRun {
     final_digest: WorldDigestV1,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-enum ReplayIdentityError {
-    #[error(
-        "ordinary replay event at enclosing tick {tick} uses sequence {seq}, entering the reserved narrative namespace beginning at {reserved_from}"
-    )]
-    OrdinarySequenceReserved {
-        tick: u64,
-        seq: u64,
-        reserved_from: u64,
-    },
-    #[error("interaction replay identity overflow at tick {tick}, ordinal {ordinal}")]
-    InteractionSequenceOverflow { tick: u64, ordinal: u64 },
-    #[error(
-        "interaction replay identity at tick {tick}, ordinal {ordinal} produces sequence {seq}, exceeding the durable SQLite identity limit {max}"
-    )]
-    InteractionSequenceOutOfRange {
-        tick: u64,
-        ordinal: u64,
-        seq: u64,
-        max: u64,
-    },
-    #[error(
-        "{kind} replay source tick {source_tick} exceeds its enclosing persistence tick {enclosing_tick}"
-    )]
-    SourceTickAfterEnclosing {
-        kind: &'static str,
-        source_tick: u64,
-        enclosing_tick: u64,
-    },
-    #[error(
-        "narrative replay identity at tick {tick} is invalid (record_schema_version={record_schema_version}, input_schema_version={input_schema_version}): {reason}"
-    )]
-    InvalidNarrativeRecord {
-        tick: u64,
-        record_schema_version: u32,
-        input_schema_version: u32,
-        reason: String,
-    },
-    #[error(
-        "replay row identity ({actual_tick}, {actual_seq}) aliases event identity ({expected_tick}, {expected_seq}): {event}"
-    )]
-    IdentityMismatch {
-        actual_tick: u64,
-        actual_seq: u64,
-        expected_tick: u64,
-        expected_seq: u64,
-        event: String,
-    },
-    #[error(
-        "duplicate replay identity at tick {tick}, sequence {seq}: first={first}; duplicate={duplicate}"
-    )]
-    Duplicate {
-        tick: u64,
-        seq: u64,
-        first: String,
-        duplicate: String,
-    },
-}
-
-fn replay_event_identity(
-    enclosing_tick: u64,
-    fallback_seq: u64,
-    event: &scriptbots_core::ReplayEvent,
-) -> std::result::Result<(u64, u64), ReplayIdentityError> {
-    match &event.kind {
-        ReplayEventKind::Action { tick, .. } => {
-            let event_tick = match tick {
-                Some(t) => {
-                    if t.0 > enclosing_tick {
-                        return Err(ReplayIdentityError::SourceTickAfterEnclosing {
-                            kind: "action",
-                            source_tick: t.0,
-                            enclosing_tick,
-                        });
-                    }
-                    t.0
-                }
-                None => enclosing_tick,
-            };
-            if fallback_seq >= NARRATIVE_INPUT_REPLAY_SEQ {
-                return Err(ReplayIdentityError::OrdinarySequenceReserved {
-                    tick: event_tick,
-                    seq: fallback_seq,
-                    reserved_from: NARRATIVE_INPUT_REPLAY_SEQ,
-                });
-            }
-            Ok((event_tick, fallback_seq))
-        }
-        ReplayEventKind::RealizedHearing {
-            observation_tick, ..
-        } => {
-            if observation_tick.0 > enclosing_tick {
-                return Err(ReplayIdentityError::SourceTickAfterEnclosing {
-                    kind: "realized_hearing",
-                    source_tick: observation_tick.0,
-                    enclosing_tick,
-                });
-            }
-            if fallback_seq >= NARRATIVE_INPUT_REPLAY_SEQ {
-                return Err(ReplayIdentityError::OrdinarySequenceReserved {
-                    tick: observation_tick.0,
-                    seq: fallback_seq,
-                    reserved_from: NARRATIVE_INPUT_REPLAY_SEQ,
-                });
-            }
-            Ok((observation_tick.0, fallback_seq))
-        }
-        ReplayEventKind::CommunicationMiWindow { report } => {
-            if report.window.tick_hi > enclosing_tick {
-                return Err(ReplayIdentityError::SourceTickAfterEnclosing {
-                    kind: "communication_mi_window",
-                    source_tick: report.window.tick_hi,
-                    enclosing_tick,
-                });
-            }
-            if fallback_seq >= NARRATIVE_INPUT_REPLAY_SEQ {
-                return Err(ReplayIdentityError::OrdinarySequenceReserved {
-                    tick: report.window.tick_hi,
-                    seq: fallback_seq,
-                    reserved_from: NARRATIVE_INPUT_REPLAY_SEQ,
-                });
-            }
-            Ok((report.window.tick_hi, fallback_seq))
-        }
-        ReplayEventKind::Interaction { tick, ordinal, .. } => {
-            if tick.0 > enclosing_tick {
-                return Err(ReplayIdentityError::SourceTickAfterEnclosing {
-                    kind: "interaction",
-                    source_tick: tick.0,
-                    enclosing_tick,
-                });
-            }
-            let seq = INTERACTION_REPLAY_SEQ_BASE.checked_add(*ordinal).ok_or(
-                ReplayIdentityError::InteractionSequenceOverflow {
-                    tick: tick.0,
-                    ordinal: *ordinal,
-                },
-            )?;
-            let max = i64::MAX as u64;
-            if seq > max {
-                return Err(ReplayIdentityError::InteractionSequenceOutOfRange {
-                    tick: tick.0,
-                    ordinal: *ordinal,
-                    seq,
-                    max,
-                });
-            }
-            Ok((tick.0, seq))
-        }
-        ReplayEventKind::NarrativeInputV1 { record } => {
-            record
-                .validate()
-                .map_err(|error| ReplayIdentityError::InvalidNarrativeRecord {
-                    tick: record.input.tick.0,
-                    record_schema_version: record.record_schema_version,
-                    input_schema_version: record.input.schema_version,
-                    reason: error.to_string(),
-                })?;
-            if record.input.tick.0 > enclosing_tick {
-                return Err(ReplayIdentityError::SourceTickAfterEnclosing {
-                    kind: "narrative",
-                    source_tick: record.input.tick.0,
-                    enclosing_tick,
-                });
-            }
-            Ok((record.input.tick.0, NARRATIVE_INPUT_REPLAY_SEQ))
-        }
-        _ if fallback_seq >= NARRATIVE_INPUT_REPLAY_SEQ => {
-            Err(ReplayIdentityError::OrdinarySequenceReserved {
-                tick: enclosing_tick,
-                seq: fallback_seq,
-                reserved_from: NARRATIVE_INPUT_REPLAY_SEQ,
-            })
-        }
-        _ => Ok((enclosing_tick, fallback_seq)),
-    }
-}
-
-fn canonicalize_replay_event_order(
-    events: &mut [PersistedReplayEvent],
-) -> std::result::Result<(), ReplayIdentityError> {
-    for entry in events.iter() {
-        let expected = replay_event_identity(entry.tick, entry.seq, &entry.event)?;
-        if expected != (entry.tick, entry.seq) {
-            return Err(ReplayIdentityError::IdentityMismatch {
-                actual_tick: entry.tick,
-                actual_seq: entry.seq,
-                expected_tick: expected.0,
-                expected_seq: expected.1,
-                event: format_replay_event(&entry.event),
-            });
-        }
-    }
-
-    // Stable ordering keeps duplicate diagnostics deterministic.
-    events.sort_by_key(|entry| (entry.tick, entry.seq));
-    if let Some(pair) = events
-        .windows(2)
-        .find(|pair| (pair[0].tick, pair[0].seq) == (pair[1].tick, pair[1].seq))
+fn require_single_world_replay(reader: &StorageReader) -> Result<()> {
+    if let Some(island) = reader
+        .archipelago_islands()?
+        .into_iter()
+        .find(|island| island.island_id != 0)
     {
-        return Err(ReplayIdentityError::Duplicate {
-            tick: pair[0].tick,
-            seq: pair[0].seq,
-            first: format_replay_event(&pair[0].event),
-            duplicate: format_replay_event(&pair[1].event),
+        bail!(
+            "single-world replay requires island 0, but the run records island {}; archipelago replay must preserve migration barriers",
+            island.island_id
+        );
+    }
+    Ok(())
+}
+
+fn require_single_world_replay_events(
+    events: &[PersistedReplayEvent],
+) -> std::result::Result<(), ReplayIdentityError> {
+    if let Some(event) = events.iter().find(|event| event.island_id != IslandId(0)) {
+        return Err(ReplayIdentityError::UnsupportedIsland {
+            island_id: event.island_id,
+            tick: event.tick,
+            seq: event.seq,
         });
     }
     Ok(())
@@ -6085,13 +6887,10 @@ fn run_headless_simulation(
     interventions: &[ScenarioInterventionV1],
     mirror: &ReplayMirror,
 ) -> Result<ReplayRun> {
-    let (collector, handle) = ReplayCollector::with_capacity(tick_limit as usize);
+    let (collector, handle) = ReplayCollector::new();
     let mut run_config = config.clone();
     if run_config.persistence_interval == 0 {
         run_config.persistence_interval = 1;
-    }
-    if run_config.replay_event_tick_cap == 0 {
-        run_config.replay_event_tick_cap = 65536;
     }
     let (mut world, mut persistence) =
         WorldState::with_persistence(run_config, Box::new(collector))?;
@@ -6153,7 +6952,12 @@ fn run_headless_simulation(
             let fallback_seq = u64::try_from(fallback_seq)
                 .context("replay enumeration exceeds the u64 identity domain")?;
             let (tick, seq) = replay_event_identity(record.tick, fallback_seq, &event)?;
-            events.push(PersistedReplayEvent { tick, seq, event });
+            events.push(PersistedReplayEvent {
+                island_id: IslandId(0),
+                tick,
+                seq,
+                event,
+            });
         }
     }
     canonicalize_replay_event_order(&mut events)?;
@@ -6166,230 +6970,14 @@ fn run_headless_simulation(
     })
 }
 
-/// Ticks at which a recorded replay stream carries a canonical world digest, up to `tick_limit`.
-fn recorded_digest_ticks(events: &[PersistedReplayEvent], tick_limit: u64) -> BTreeSet<u64> {
-    events
-        .iter()
-        .filter(|entry| {
-            entry.tick <= tick_limit
-                && matches!(entry.event.kind, ReplayEventKind::WorldDigest { .. })
-        })
-        .map(|entry| entry.tick)
-        .collect()
-}
-
-/// A science command or persistence cut retained in its actual journal order.
-#[derive(Debug, Clone, PartialEq)]
-enum ReplayOperatorCommand {
-    World(scriptbots_core::ControlCommand),
-    FlushPersistence,
-}
-
-/// What replay reproduces from the recording beyond the scenario itself.
-#[derive(Debug, Default)]
-struct ReplayMirror {
-    /// Ticks whose batch carries a canonical world digest (`None`: the final tick only).
-    digest_ticks: Option<BTreeSet<u64>>,
-    /// Off-cadence batch boundaries; see [`recorded_flush_ticks`].
-    flush_ticks: BTreeSet<u64>,
-    /// Operator commands and explicit flushes in their journal order at each world tick.
-    operator_commands: BTreeMap<u64, Vec<ReplayOperatorCommand>>,
-}
-
-/// Opens `db` as a finished run and reads its journaled operator commands.
-fn finished_run_operator_commands(db: &str) -> Result<BTreeMap<u64, Vec<ReplayOperatorCommand>>> {
-    let finished = StorageReader::open_finished(db)?;
-    let commands = recorded_operator_commands(&finished)?;
-    finished.close()?;
-    Ok(commands)
-}
-
-/// Every science-changing operator command a recorded host applied, by applied tick (bd-1leq).
-///
-/// A server or interactive run journals each command it applies. Replay from tick zero used to
-/// re-apply only the scenario's own interventions, so the first REST intervention, config patch
-/// or spawn made the replay diverge. Flushes preserve the cut relative to science commands
-/// at the same tick. Playback-only commands (pause, speed, steps, shutdown) are skipped;
-/// migrations need an archipelago and are refused.
-fn recorded_operator_commands(
-    storage: &StorageReader,
-) -> Result<BTreeMap<u64, Vec<ReplayOperatorCommand>>> {
-    use scriptbots_core::ControlCommand;
-    use scriptbots_runtime::{ApplicationState, HostCommand};
-
-    let mut commands: BTreeMap<u64, Vec<ReplayOperatorCommand>> = BTreeMap::new();
-    for session in storage.host_journal_sessions()? {
-        let mut after = None;
-        loop {
-            let page = storage
-                .command_journal_page(
-                    session,
-                    after,
-                    1024,
-                    scriptbots_storage::MAX_HOST_JOURNAL_ARCHIVE_BYTES,
-                )
-                .with_context(|| {
-                    format!(
-                        "failed to read the commands of host session {}",
-                        session.get()
-                    )
-                })?;
-            for record in page.commands {
-                let applied = record.lifecycle.terminal().is_some_and(|transition| {
-                    matches!(transition.application(), ApplicationState::Applied(_))
-                });
-                if !applied {
-                    continue;
-                }
-                let command = match record.lifecycle.envelope().command.clone() {
-                    HostCommand::Intervention(command) => ControlCommand::Intervention(command),
-                    HostCommand::UpdateConfig(config) => ControlCommand::UpdateConfig(config),
-                    HostCommand::UpdateSelection(update) => ControlCommand::UpdateSelection(update),
-                    HostCommand::AdjustAgentMutationRates {
-                        agent_uid,
-                        delta_primary,
-                        delta_secondary,
-                    } => ControlCommand::AdjustAgentMutationRates {
-                        agent_uid,
-                        delta_primary,
-                        delta_secondary,
-                    },
-                    HostCommand::SpawnAgent { herbivore_tendency } => {
-                        ControlCommand::SpawnAgent { herbivore_tendency }
-                    }
-                    HostCommand::SpawnCrossover { parent_a, parent_b } => {
-                        ControlCommand::SpawnCrossover { parent_a, parent_b }
-                    }
-                    HostCommand::ApplyMap {
-                        artifact,
-                        existing_agent_policy,
-                    } => ControlCommand::ApplyMap {
-                        artifact,
-                        existing_agent_policy,
-                    },
-                    HostCommand::FlushPersistence => {
-                        commands
-                            .entry(record.terminal_boundary.tick.0)
-                            .or_default()
-                            .push(ReplayOperatorCommand::FlushPersistence);
-                        continue;
-                    }
-                    HostCommand::Emigrate { .. } | HostCommand::Immigrate { .. } => bail!(
-                        "the recording migrated agents between islands at tick {}; replaying an \
-                         archipelago run is not supported by --replay-db",
-                        record.terminal_boundary.tick.0
-                    ),
-                    HostCommand::Pause
-                    | HostCommand::Resume
-                    | HostCommand::SetSpeed(_)
-                    | HostCommand::Step
-                    | HostCommand::UpdateSimulation(_)
-                    | HostCommand::Shutdown => continue,
-                };
-                commands
-                    .entry(record.terminal_boundary.tick.0)
-                    .or_default()
-                    .push(ReplayOperatorCommand::World(command));
-            }
-            match page.next_after {
-                Some(cursor) => after = Some(cursor),
-                None => break,
-            }
-        }
-    }
-    Ok(commands)
-}
-
-/// Re-apply the operator commands the host applied at `tick`, in journal order, through the
-/// same core entry point the host uses.
-fn apply_recorded_operator_commands(
-    world: &mut WorldState,
-    persistence: &mut PersistenceAdmissionSession,
-    current_config: &mut serde_json::Value,
-    mirror: &ReplayMirror,
-    tick: u64,
-) -> Result<()> {
-    let Some(commands) = mirror.operator_commands.get(&tick) else {
-        return Ok(());
-    };
-    for command in commands {
-        match command {
-            ReplayOperatorCommand::World(command) => {
-                scriptbots_core::apply_control_command(world, command.clone()).with_context(
-                    || format!("failed to re-apply a recorded operator command at tick {tick}"),
-                )?;
-            }
-            ReplayOperatorCommand::FlushPersistence => {
-                persistence.finalize(world).with_context(|| {
-                    format!("failed to re-apply a recorded persistence flush at tick {tick}")
-                })?;
-            }
-        }
-    }
-    // Scenario patches are merged onto this snapshot; an operator config change must not be
-    // reverted by the next one.
-    *current_config = serde_json::to_value(world.config())?;
-    Ok(())
-}
-
-/// Recorded batch boundaries that the cadence alone would not produce, before `tick_limit`.
-///
-/// A paused-server checkpoint flushes a partial batch between persistence ticks (bd-2mpi).
-/// Replay event ordinals are batch-relative, so verification must cut its batches at the
-/// same ticks; the final partial batch at `tick_limit` is the simulation's own finalize.
-fn recorded_flush_ticks(
-    batch_ticks: &[u64],
-    config: &ScriptBotsConfig,
-    tick_limit: u64,
-) -> BTreeSet<u64> {
-    let interval = u64::from(config.persistence_interval.max(1));
-    batch_ticks
-        .iter()
-        .copied()
-        .filter(|&tick| tick > 0 && tick < tick_limit && !tick.is_multiple_of(interval))
-        .collect()
-}
-
-/// Cut a partial batch without an explicit journaled flush. An explicit flush is replayed
-/// in journal order, because world commands can occur on either side of the same-tick cut.
-fn mirror_recorded_flush(
-    world: &mut WorldState,
-    persistence: &mut PersistenceAdmissionSession,
-    mirror: &ReplayMirror,
-) -> Result<()> {
-    let tick = world.tick().0;
-    let ordered_flush = mirror.operator_commands.get(&tick).is_some_and(|commands| {
-        commands
-            .iter()
-            .any(|command| matches!(command, ReplayOperatorCommand::FlushPersistence))
-    });
-    if mirror.flush_ticks.contains(&tick) && !ordered_flush {
-        persistence
-            .finalize(world)
-            .context("failed to mirror a recorded off-cadence persistence batch")?;
-    }
-    Ok(())
-}
-
-/// Whether the batch completing `completed_tick` must carry a canonical world digest.
-///
-/// `None` keeps the headless default of one digest on the final tick. A replay passes the
-/// exact ticks at which the recording carries digests, so an interactive run (which records
-/// them at checkpoint cadence rather than at an end it could not know) stays aligned.
-fn digest_due(digest_ticks: Option<&BTreeSet<u64>>, completed_tick: u64, final_tick: u64) -> bool {
-    digest_ticks.map_or(completed_tick == final_tick, |ticks| {
-        ticks.contains(&completed_tick)
-    })
-}
-
 fn run_headless_simulation_from_checkpoint(
-    checkpoint: &WorldCheckpointV1,
+    source: &ReplayCheckpointSource,
     config: &ScriptBotsConfig,
     tick_limit: u64,
-    brain_preset: BrainPreset,
     interventions: &[ScenarioInterventionV1],
     mirror: &ReplayMirror,
 ) -> Result<ReplayRun> {
+    let checkpoint = source.world_checkpoint();
     let start_tick = checkpoint.tick().0;
     if start_tick >= tick_limit {
         bail!(
@@ -6399,28 +6987,19 @@ fn run_headless_simulation_from_checkpoint(
         );
     }
     let remaining_ticks = tick_limit - start_tick;
-    let (collector, handle) = ReplayCollector::with_capacity(remaining_ticks as usize);
-    let registry = create_brain_registry_for_config(brain_preset, checkpoint.config())
-        .context("failed to create brain registry for checkpoint restore")?;
-    let mut world = WorldState::restore_checkpoint_v1(checkpoint, registry)
-        .context("failed to restore world state from checkpoint")?;
-    let persistence_interval = if config.persistence_interval == 0 {
-        1
+    let (collector, handle) = ReplayCollector::new();
+    let mut world = source.restore_world()?;
+    // The full owner supplies the exact pending suffix; the journal supplies
+    // which patches actually applied and their order relative to operator inputs.
+    // A launch recipe could repeat completed inputs or invent unadmitted ones.
+    source.validate_recorded_schedule(mirror, tick_limit)?;
+    let interventions = if matches!(source, ReplayCheckpointSource::Host(_)) {
+        &[]
     } else {
-        config.persistence_interval
+        interventions
     };
-    let replay_event_tick_cap = if config.replay_event_tick_cap == 0 {
-        checkpoint.config().replay_event_tick_cap.max(65536)
-    } else {
-        config.replay_event_tick_cap
-    };
-    let mut persistence = world
-        .bind_continuation_persistence(
-            Box::new(collector),
-            persistence_interval,
-            replay_event_tick_cap,
-        )
-        .context("failed to bind replay collector persistence to restored world")?;
+    let mut persistence =
+        source.bind_restored_persistence(&mut world, Box::new(collector), config)?;
 
     emit_sense_startup_contract();
     let mut current_config = serde_json::to_value(world.config())?;
@@ -6477,7 +7056,12 @@ fn run_headless_simulation_from_checkpoint(
             let fallback_seq = u64::try_from(fallback_seq)
                 .context("replay enumeration exceeds the u64 identity domain")?;
             let (tick, seq) = replay_event_identity(record.tick, fallback_seq, &event)?;
-            events.push(PersistedReplayEvent { tick, seq, event });
+            events.push(PersistedReplayEvent {
+                island_id: IslandId(0),
+                tick,
+                seq,
+                event,
+            });
         }
     }
     canonicalize_replay_event_order(&mut events)?;
@@ -6490,11 +7074,31 @@ fn run_headless_simulation_from_checkpoint(
     })
 }
 
+fn step_profile_world(
+    world: &mut WorldState,
+    persistence: &mut PersistenceAdmissionSession,
+    tick_limit: u64,
+    interventions: &[ScenarioInterventionV1],
+) -> Result<()> {
+    // apply_scenario_interventions resolves against the live world. The JSON
+    // output is updated only at a scheduled boundary.
+    let mut current_config = JsonValue::Null;
+    for _ in 0..tick_limit {
+        if !interventions.is_empty() {
+            let boundary = world.tick().0;
+            apply_scenario_interventions(world, &mut current_config, interventions, boundary)?;
+        }
+        persistence.step(world)?;
+    }
+    Ok(())
+}
+
 fn profile_world_steps(
     config: &ScriptBotsConfig,
     tick_limit: u64,
     brain_preset: BrainPreset,
     founders: FounderRecipe,
+    interventions: &[ScenarioInterventionV1],
 ) -> Result<()> {
     let (collector, _handle) = ReplayCollector::new();
     let (mut world, mut persistence) =
@@ -6504,12 +7108,7 @@ fn profile_world_steps(
 
     emit_sense_startup_contract();
     let start = Instant::now();
-    let result = (|| -> Result<()> {
-        for _ in 0..tick_limit {
-            persistence.step(&mut world)?;
-        }
-        Ok(())
-    })();
+    let result = step_profile_world(&mut world, &mut persistence, tick_limit, interventions);
     emit_sense_run_end(SenseRunSummary::capture(&world), result.is_ok());
     result?;
     let elapsed = start.elapsed();
@@ -6625,12 +7224,12 @@ fn profile_world_steps_with_storage(
     };
     emit_sense_startup_contract();
     let start = Instant::now();
-    let profile_result = (|| -> Result<()> {
-        for _ in 0..tick_limit {
-            persistence.step(&mut world)?;
-        }
-        Ok(())
-    })();
+    let profile_result = step_profile_world(
+        &mut world,
+        &mut persistence,
+        tick_limit,
+        &manifest.scenario.interventions,
+    );
     let result = finish_with_storage(profile_result, "storage profiling", || {
         let finalization = finalize_world_persistence(&mut world, &mut persistence);
         finalize_then_shutdown_storage(finalization, &mut pipeline)
@@ -6901,6 +7500,7 @@ struct Divergence {
 #[derive(Debug)]
 enum DivergenceKind {
     TickMismatch,
+    IslandMismatch,
     SequenceMismatch,
     EventMismatch,
     MissingActual,
@@ -6918,6 +7518,13 @@ fn diff_event_stream(
                 if left.tick != right.tick {
                     return Some(Divergence {
                         kind: DivergenceKind::TickMismatch,
+                        expected: Some(left.clone()),
+                        actual: Some(right.clone()),
+                    });
+                }
+                if left.island_id != right.island_id {
+                    return Some(Divergence {
+                        kind: DivergenceKind::IslandMismatch,
                         expected: Some(left.clone()),
                         actual: Some(right.clone()),
                     });
@@ -6994,6 +7601,16 @@ fn report_divergence(left_label: &str, right_label: &str, divergence: Divergence
                 );
             }
         }
+        DivergenceKind::IslandMismatch => {
+            if let (Some(exp), Some(act)) = (&divergence.expected, &divergence.actual) {
+                println!(
+                    "{marker} Island mismatch at tick {}: {left_label} {} vs {right_label} {}",
+                    exp.tick.red(),
+                    exp.island_id,
+                    act.island_id
+                );
+            }
+        }
         DivergenceKind::SequenceMismatch => {
             if let (Some(exp), Some(act)) = (&divergence.expected, &divergence.actual) {
                 println!(
@@ -7036,80 +7653,6 @@ fn report_divergence(left_label: &str, right_label: &str, divergence: Divergence
     }
 
     bail!("replay divergence detected")
-}
-
-fn format_replay_event(event: &scriptbots_core::ReplayEvent) -> String {
-    match &event.kind {
-        ReplayEventKind::BrainOutputs { outputs } => format!(
-            "BrainOutputs(agent={:?}, len={})",
-            event.agent_uid,
-            outputs.len()
-        ),
-        ReplayEventKind::Action {
-            tick: _,
-            left_wheel,
-            right_wheel,
-            boost,
-            spike_target,
-            sound_level,
-            give_intent,
-        } => format!(
-            "Action(agent={:?}, lw={:.3}, rw={:.3}, boost={}, spike={:?}, sound={:.3}, give={:.3})",
-            event.agent_uid, left_wheel, right_wheel, boost, spike_target, sound_level, give_intent
-        ),
-        ReplayEventKind::RngSample {
-            scope,
-            range_min,
-            range_max,
-            value,
-        } => format!(
-            "RngSample(scope={scope:?}, min={range_min:.3}, max={range_max:.3}, value={value:.3})"
-        ),
-        ReplayEventKind::WorldDigest { overall } => {
-            format!(
-                "WorldDigest(agent={:?}, overall={overall})",
-                event.agent_uid
-            )
-        }
-        ReplayEventKind::Interaction {
-            tick,
-            ordinal,
-            kind,
-            magnitude,
-        } => format!(
-            "Interaction(tick={}, ordinal={ordinal}, kind={kind:?}, actor={:?}, target={:?}, magnitude={magnitude:.6})",
-            tick.0, event.agent_uid, event.counterpart
-        ),
-        ReplayEventKind::NarrativeInputV1 { record } => format!(
-            "NarrativeInputV1(record_schema_version={}, input_schema_version={}, tick={}, agents={}, average_energy_bits={:08x}, spike_hits={}, config_revision={}, interval={}, history_capacity={}, event_capacity={})",
-            record.record_schema_version,
-            record.input.schema_version,
-            record.input.tick.0,
-            record.input.agent_count,
-            record.input.average_energy.to_bits(),
-            record.input.spike_hits,
-            record.config_revision,
-            record.narrative_interval,
-            record.history_capacity,
-            record.event_capacity
-        ),
-        ReplayEventKind::RealizedHearing {
-            source_tick,
-            observation_tick,
-            hearing,
-        } => format!(
-            "RealizedHearing(agent={:?}, source_tick={}, observation_tick={}, hearing={:.3})",
-            event.agent_uid, source_tick.0, observation_tick.0, hearing
-        ),
-        ReplayEventKind::CommunicationMiWindow { report } => format!(
-            "CommunicationMiWindow(tick_lo={}, tick_hi={}, pair={}, bits={:.4}, p={:.4})",
-            report.window.tick_lo,
-            report.window.tick_hi,
-            report.window.pair,
-            report.estimate.bits_corrected,
-            report.estimate.p_value
-        ),
-    }
 }
 
 fn print_event_counts(
@@ -7292,6 +7835,85 @@ mod tests {
         assert_eq!(config.policy.allow_approximate, allow_approximate);
         assert!(config.policy.gate_evidence.is_none());
         assert!(config.provider.is_none());
+    }
+
+    #[test]
+    fn sense_parity_report_is_an_explicit_immutable_startup_input() {
+        let directory = tempdir().unwrap();
+        let report_path = directory.path().join("retained.json");
+        let mut payload: serde_json::Value =
+            serde_json::from_str(include_str!("../../../ci/fixtures/sense_lane_parity.json"))
+                .unwrap();
+        // The historical software report predates this required observation field.
+        // This constructed diagnostic exercises input loading, not certification.
+        payload["sensor_values_compared"] = serde_json::json!(0);
+        let expected: SenseLaneParityReport = serde_json::from_value(payload).unwrap();
+        expected.save_to_file(&report_path).unwrap();
+        let cli = AppCli::try_parse_from([
+            "scriptbots-app",
+            "--sense-backend",
+            "auto",
+            "--sense-parity-report",
+            report_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let retained = load_sense_parity_report(&cli).unwrap().unwrap();
+        assert_eq!(retained, expected);
+        fs::write(&report_path, b"changed after startup input load").unwrap();
+        assert_eq!(
+            retained, expected,
+            "probe and initialized device share one retained value"
+        );
+        assert!(
+            retained
+                .certified_evidence_for_adapter(&selection_control_adapter())
+                .is_none()
+        );
+        assert!(
+            load_sense_parity_report(&cli).is_err(),
+            "a later load must observe the malformed file"
+        );
+
+        let cpu = AppCli::try_parse_from([
+            "scriptbots-app",
+            "--sense-backend",
+            "cpu",
+            "--sense-parity-report",
+            report_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let error = load_sense_parity_report(&cpu).unwrap_err().to_string();
+        assert!(error.contains("requires --sense-backend gpu or auto"));
+    }
+
+    #[test]
+    fn sense_parity_report_missing_or_malformed_refuses_before_adapter_selection() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("report.json");
+        for contents in [None, Some("not a parity report")] {
+            if let Some(contents) = contents {
+                fs::write(&path, contents).unwrap();
+            }
+            for backend in ["gpu", "auto"] {
+                let cli = AppCli::try_parse_from([
+                    "scriptbots-app",
+                    "--sense-backend",
+                    backend,
+                    "--allow-approximate-sense",
+                    "--sense-parity-report",
+                    path.to_str().unwrap(),
+                ])
+                .unwrap();
+                let error = match resolve_sense_config(&cli) {
+                    Ok(_) => panic!("invalid explicit report must refuse before adapter selection"),
+                    Err(error) => error.to_string(),
+                };
+                assert!(
+                    error.contains("cannot load --sense-parity-report"),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -7504,6 +8126,107 @@ mod tests {
             assert_eq!(watermarks.admitted, watermarks.applied);
             assert_eq!(watermarks.applied, watermarks.durable);
             reader.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn production_shutdown_keeps_staged_interventions_without_advancing_science() -> Result<()> {
+        use scriptbots_core::interventions::{InterventionCommand, InterventionSurface};
+        use scriptbots_core::{Intervention, Region};
+        use scriptbots_runtime::{ApplicationState, CommandEnvelope, CommandId, HostCommand};
+        use std::time::Duration;
+
+        for (durable, explicit_stop) in [(false, true), (true, false)] {
+            let directory = tempdir()?;
+            let database = directory.path().join("staged.sqlite");
+            let path = database.to_str().expect("temporary UTF-8 path");
+            let pipeline = if durable {
+                StoragePipeline::create_unattributed_file(path)?
+            } else {
+                StoragePipeline::unattributed_memory()?
+            };
+            let (world, persistence) = WorldState::with_persistence(
+                ScriptBotsConfig {
+                    world_width: 64,
+                    world_height: 64,
+                    food_cell_size: 16,
+                    rng_seed: Some(0x513c),
+                    ..ScriptBotsConfig::default()
+                },
+                Box::new(pipeline.sink()),
+            )?;
+            let session = HostSessionId::new(0x513c);
+            let journal = pipeline.journal_port(session, Default::default())?;
+            let host = HostThread::spawn(
+                session,
+                world,
+                persistence,
+                Box::new(journal),
+                HostCoreOptions {
+                    initial_playback: PlaybackSnapshot {
+                        paused: true,
+                        speed_multiplier: 1.0,
+                    },
+                    ..HostCoreOptions::default()
+                },
+                ChannelHostOptions::default(),
+            )?;
+            let mut port = host.port();
+            let intervention = InterventionCommand::new(
+                Intervention::Drought {
+                    region: Region::All,
+                    ticks: 5,
+                    growth_scale: 0.125,
+                },
+                InterventionSurface::Script,
+                "shutdown-regression",
+            );
+            let staged = CommandId::new(1);
+            port.submit(CommandEnvelope::new(
+                staged,
+                HostCommand::Intervention(Box::new(intervention)),
+            ))?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let status = port.command_status(staged)?.expect("staging receipt");
+                match status.application() {
+                    ApplicationState::Applied(boundary) => {
+                        assert_eq!(boundary.tick.0, 0);
+                        break;
+                    }
+                    ApplicationState::Admitted => {
+                        assert!(Instant::now() < deadline, "intervention did not stage");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    terminal => panic!("intervention failed to stage: {terminal:?}"),
+                }
+            }
+            let before = port.snapshot_hub().latest();
+            assert!(before.applied_interventions.is_empty());
+            if explicit_stop {
+                port.submit(CommandEnvelope::new(
+                    CommandId::new(2),
+                    HostCommand::Shutdown,
+                ))?;
+            }
+            drop(port);
+            let teardown = close_runtime_regions(None, host, pipeline, None);
+            assert_eq!(
+                teardown
+                    .sense_summary
+                    .expect("final owner observation")
+                    .tick,
+                0
+            );
+            teardown.finish(Ok(()))?;
+            if durable {
+                let reader = StorageReader::open(path)?;
+                let command = reader.command_journal_record(session, staged)?;
+                assert_eq!(command.terminal_boundary.tick.0, 0);
+                assert!(command.scientific_event_sequence.is_none());
+                reader.close()?;
+            }
         }
         Ok(())
     }
@@ -8149,6 +8872,95 @@ mod tests {
     }
 
     #[test]
+    fn archipelago_check_barriers_land_on_the_requested_tick_and_migration_cadence() {
+        for ticks in (1..=1_000).chain([10_000, 10_001, u64::MAX]) {
+            let horizon = std::num::NonZeroU64::new(ticks).unwrap();
+            for migration in [1, (ticks / 4).max(1), 3, 11, ticks] {
+                let barrier = archipelago_check_barrier(horizon, migration);
+                assert_eq!(ticks % barrier, 0);
+                assert_eq!(migration % barrier, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn archipelago_migration_comparison_distinguishes_organisms_scores_and_census() {
+        use scriptbots_core::{AgentUid, Tick, rng_domains::OrganismId};
+        use scriptbots_runtime::archipelago::{AppliedMigration, IslandId, MigrationBarrierReport};
+        use scriptbots_runtime::migrator::EmigrantSelectionRule;
+
+        let from = OrganismId::new(IslandId(0), AgentUid(12));
+        let to = OrganismId::new(IslandId(1), AgentUid(19));
+        let rule = EmigrantSelectionRule::Fittest;
+        let baseline = [MigrationBarrierReport {
+            barrier_tick: Tick(3),
+            rule,
+            moves: vec![AppliedMigration {
+                from,
+                to,
+                rule,
+                rank: 0,
+                key_value: 0.0,
+            }],
+            pop_before: [(from.island, 1), (to.island, 0)].into(),
+            pop_after: [(from.island, 0), (to.island, 1)].into(),
+            census_before: [from].into(),
+            census_after: [to].into(),
+        }];
+        assert!(compare_archipelago_migrations(&baseline, &baseline, "same").is_ok());
+
+        let mut candidate = baseline.clone();
+        candidate[0].moves[0].from.uid = AgentUid(13);
+        assert!(compare_archipelago_migrations(&baseline, &candidate, "organism").is_err());
+
+        let mut candidate = baseline.clone();
+        candidate[0].moves[0].key_value = -0.0;
+        assert!(compare_archipelago_migrations(&baseline, &candidate, "score").is_err());
+
+        let mut candidate = baseline.clone();
+        candidate[0].census_after.clear();
+        assert!(compare_archipelago_migrations(&baseline, &candidate, "census").is_err());
+    }
+
+    #[test]
+    fn reel_cli_pairs_interval_bounds_and_preserves_highlight_mode() {
+        let parse = |extra: &[&str]| {
+            AppCli::try_parse_from(
+                ["scriptbots-app", "reel", "--db", "runs.sqlite"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        assert!(parse(&["--top", "3"]).is_ok());
+        assert!(parse(&["--from", "10"]).is_err());
+        assert!(parse(&["--to", "15"]).is_err());
+        assert!(parse(&["--from", "10", "--to", "15", "--top", "3"]).is_err());
+        let run = RunId::new(29);
+        let cli = parse(&["--run-id", &run.to_string(), "--from", "10", "--to", "15"]).unwrap();
+        let Some(AppSubcommand::Reel(args)) = cli.subcommand else {
+            panic!("expected reel subcommand");
+        };
+        assert_eq!((args.run_id, args.from, args.to), (Some(run), Some(10), Some(15)));
+    }
+
+    #[test]
+    fn portable_replay_cli_requires_one_source_and_an_absolute_target() {
+        let parse = |extra: &[&str]| {
+            AppCli::try_parse_from(["scriptbots-app", "replay"].into_iter().chain(extra.iter().copied()))
+        };
+        let cli = parse(&["--package", "meadow.sbreplay", "--target-tick", "18446744073709551615"]).unwrap();
+        let Some(AppSubcommand::Replay(args)) = cli.subcommand else {
+            panic!("expected replay subcommand");
+        };
+        assert_eq!(args.target_tick, Some(u64::MAX));
+        assert!(parse(&["--package", "meadow.sbreplay"]).is_err());
+        assert!(parse(&["--target-tick", "12"]).is_err());
+        for option in ["--journal", "--script", "--seed", "--ticks"] {
+            assert!(parse(&["--package", "meadow.sbreplay", "--target-tick", "12", option, "1"]).is_err());
+        }
+    }
+
+    #[test]
     fn branch_study_cli_requires_a_plan_and_output_or_the_example_mode() {
         let example = AppCli::try_parse_from(["scriptbots-app", "branch-study", "--example"])
             .expect("example mode");
@@ -8261,6 +9073,41 @@ mod tests {
 
     #[test]
     #[serial]
+    fn finite_run_cli_bounds_and_environment_override_are_explicit() {
+        with_clean_config_env(|| {
+            assert_eq!(default_cli().run_ticks, None);
+            unsafe {
+                std::env::set_var("SCRIPTBOTS_RUN_TICKS", "12");
+            }
+            let from_env = AppCli::parse_from(["scriptbots-app", "--mode", "server"]);
+            assert_eq!(from_env.run_ticks, Some(12));
+            let from_cli = AppCli::parse_from([
+                "scriptbots-app",
+                "--mode",
+                "server",
+                "--run-ticks",
+                "37",
+                "--bootstrap-ticks",
+                "7",
+            ]);
+            assert_eq!(from_cli.run_ticks, Some(37));
+            assert_eq!(from_cli.bootstrap_ticks, Some(7));
+            for invalid in ["0", "9223372036854775808"] {
+                let error = AppCli::try_parse_from([
+                    "scriptbots-app",
+                    "--mode",
+                    "server",
+                    "--run-ticks",
+                    invalid,
+                ])
+                .expect_err("finite run must fit the positive storage tick domain");
+                assert!(error.to_string().contains("--run-ticks"));
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
     fn startup_defaults_begin_at_tick_zero_and_preserve_explicit_bootstrap() {
         with_env_lock(|| {
             let previous_mode = std::env::var("SCRIPTBOTS_MODE").ok();
@@ -8272,8 +9119,7 @@ mod tests {
 
             let cli = default_cli();
             assert_eq!(cli.mode, RendererMode::Auto);
-            assert_eq!(DEFAULT_BOOTSTRAP_TICKS, 0);
-            assert_eq!(cli.bootstrap_ticks, DEFAULT_BOOTSTRAP_TICKS);
+            assert_eq!(cli.bootstrap_ticks, None);
 
             let cli = AppCli::parse_from([
                 "scriptbots-app",
@@ -8283,7 +9129,7 @@ mod tests {
                 "37",
             ]);
             assert_eq!(cli.mode, RendererMode::Terminal);
-            assert_eq!(cli.bootstrap_ticks, 37);
+            assert_eq!(cli.bootstrap_ticks, Some(37));
 
             restore_env("SCRIPTBOTS_MODE", previous_mode);
             restore_env("SCRIPTBOTS_BOOTSTRAP_TICKS", previous_bootstrap);
@@ -8960,7 +9806,7 @@ mod tests {
             let boundary = checkpoint.world_checkpoint().source_digest();
             assert!(boundary.evaluator_state_covered);
             assert_eq!(boundary.factory_state_covered, !opaque_factory);
-            let continuation = prepare_bounded_host_continuation(&checkpoint, BrainPreset::Mlp);
+            let continuation = prepare_bounded_host_continuation(&checkpoint, None);
             if opaque_factory {
                 let refusal =
                     continuation.expect_err("uncovered factory state cannot attest continuation");
@@ -8973,7 +9819,8 @@ mod tests {
                 let restored = continuation.expect("prepare actual nonempty MLP continuation");
                 assert_eq!(restored.world_digest_v1().unwrap(), *boundary);
                 assert!(
-                    prepare_bounded_host_continuation(&checkpoint, BrainPreset::Dwraon).is_err(),
+                    prepare_bounded_host_continuation(&checkpoint, Some(BrainPreset::Dwraon))
+                        .is_err(),
                     "a different executable registry must refuse this actual MLP artifact"
                 );
             }
@@ -9017,10 +9864,61 @@ mod tests {
                 .capture_host_checkpoint_v1()
                 .expect("settled running owner permits a complete capture");
             assert!(!running.playback().paused);
-            let refusal = prepare_bounded_host_continuation(&running, BrainPreset::Mlp)
+            let refusal = prepare_bounded_host_continuation(&running, None)
                 .expect_err("bounded continuation must refuse actual running playback");
             assert!(refusal.to_string().contains("paused host checkpoint"));
         }
+    }
+
+    #[test]
+    #[serial]
+    fn native_journal_deadline_is_bounded_and_cli_overrides_environment() {
+        with_clean_config_env(|| {
+            let defaults =
+                AppCli::try_parse_from(["scriptbots-app"]).expect("default native launch options");
+            assert_eq!(
+                native_channel_options(&defaults).journal_stall_timeout,
+                Some(std::time::Duration::from_secs(180))
+            );
+            // SAFETY: this serial parser test holds the shared environment lock.
+            unsafe {
+                std::env::set_var("SCRIPTBOTS_JOURNAL_STALL_TIMEOUT_SECS", "91");
+            }
+            let from_environment = AppCli::try_parse_from(["scriptbots-app"])
+                .expect("environment supplies a native progress budget");
+            assert_eq!(
+                native_channel_options(&from_environment).journal_stall_timeout,
+                Some(std::time::Duration::from_secs(91))
+            );
+            for seconds in ["1", "7", "86400"] {
+                let explicit = AppCli::try_parse_from([
+                    "scriptbots-app",
+                    "--journal-stall-timeout-secs",
+                    seconds,
+                ])
+                .expect("positive bounded explicit deadline overrides the environment");
+                assert_eq!(
+                    native_channel_options(&explicit).journal_stall_timeout,
+                    Some(std::time::Duration::from_secs(seconds.parse().unwrap()))
+                );
+            }
+            for seconds in ["0", "-1", "86401", "18446744073709551615", "1.5"] {
+                assert!(
+                    AppCli::try_parse_from([
+                        "scriptbots-app",
+                        "--journal-stall-timeout-secs",
+                        seconds,
+                    ])
+                    .is_err(),
+                    "unbounded or invalid journal deadline {seconds}"
+                );
+            }
+            // SAFETY: this serial parser test still holds the shared environment lock.
+            unsafe {
+                std::env::set_var("SCRIPTBOTS_JOURNAL_STALL_TIMEOUT_SECS", "0");
+            }
+            assert!(AppCli::try_parse_from(["scriptbots-app"]).is_err());
+        });
     }
 
     #[test]
@@ -9511,6 +10409,7 @@ activation = "Sigmoid"
     fn canonical_replay_order_places_narrative_before_interactions() {
         let tick = scriptbots_core::Tick(7);
         let ordinary = PersistedReplayEvent {
+            island_id: IslandId(0),
             tick: tick.0,
             seq: 0,
             event: scriptbots_core::ReplayEvent {
@@ -9540,6 +10439,7 @@ activation = "Sigmoid"
         )
         .expect("canonical narrative record");
         let narrative = PersistedReplayEvent {
+            island_id: IslandId(0),
             tick: tick.0,
             seq: NARRATIVE_INPUT_REPLAY_SEQ,
             event: scriptbots_core::ReplayEvent {
@@ -9553,6 +10453,7 @@ activation = "Sigmoid"
             },
         };
         let interaction = PersistedReplayEvent {
+            island_id: IslandId(0),
             tick: tick.0,
             seq: INTERACTION_REPLAY_SEQ_BASE,
             event: scriptbots_core::ReplayEvent {
@@ -9586,6 +10487,110 @@ activation = "Sigmoid"
     }
 
     #[test]
+    fn replay_identity_preserves_islands_and_single_world_replay_refuses_them() {
+        let event = |island_id, seq| PersistedReplayEvent {
+            island_id: IslandId(island_id),
+            tick: 7,
+            seq,
+            event: scriptbots_core::ReplayEvent {
+                agent_uid: Some(scriptbots_core::AgentUid(9)),
+                position: None,
+                counterpart: None,
+                counterpart_position: None,
+                kind: ReplayEventKind::BrainOutputs {
+                    outputs: vec![0.25],
+                },
+            },
+        };
+        let mut events = vec![event(2, 0), event(0, 2), event(1, 0), event(0, 0)];
+        canonicalize_replay_event_order(&mut events)
+            .expect("overlapping local event identities belong to distinct islands");
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.tick, e.island_id.0, e.seq))
+                .collect::<Vec<_>>(),
+            [(7, 0, 0), (7, 0, 2), (7, 1, 0), (7, 2, 0)]
+        );
+        require_single_world_replay_events(&events[..2]).expect("default island remains valid");
+        require_single_world_replay_events(&[]).expect("empty default stream remains valid");
+        assert_eq!(
+            require_single_world_replay_events(&events).unwrap_err(),
+            ReplayIdentityError::UnsupportedIsland {
+                island_id: IslandId(1),
+                tick: 7,
+                seq: 0,
+            }
+        );
+        let difference = diff_event_stream(&[event(0, 0)], &[event(1, 0)])
+            .expect("equal payloads from different islands cannot compare equal");
+        assert!(matches!(difference.kind, DivergenceKind::IslandMismatch));
+        assert!(diff_event_stream(&events, &events).is_none());
+        let mut duplicates = vec![event(1, 0), event(1, 0)];
+        assert!(matches!(
+            canonicalize_replay_event_order(&mut duplicates),
+            Err(ReplayIdentityError::Duplicate {
+                island_id: IslandId(1),
+                tick: 7,
+                seq: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn run_replay_cli_refuses_archipelago_metadata_even_without_replay_rows() {
+        use scriptbots_runtime::{Archipelago, ArchipelagoConfig, IslandSpec, Topology};
+        use std::num::NonZeroU64;
+
+        let directory = tempdir().expect("temporary archipelago source");
+        let path = directory.path().join("archipelago-replay.sqlite");
+        let path_string = path.display().to_string();
+        let config = ScriptBotsConfig {
+            world_width: 64,
+            world_height: 64,
+            food_cell_size: 16,
+            closed: true,
+            population_minimum: 0,
+            ..ScriptBotsConfig::default()
+        };
+        let archipelago = Archipelago::new(ArchipelagoConfig {
+            islands: vec![
+                IslandSpec::new(IslandId(0), "zero", config.clone()),
+                IslandSpec::new(IslandId(4), "four", config.clone()),
+            ],
+            topology: Topology::Ring,
+            barrier_interval: NonZeroU64::new(1).unwrap(),
+            master_seed: 42,
+            host_options: HostCoreOptions::default(),
+            migration: None,
+        })
+        .expect("actual archipelago owner");
+        let mut storage = scriptbots_storage::Storage::create_unattributed_file(&path_string)
+            .expect("create recorded archipelago");
+        storage
+            .persist_islands(&archipelago.islands().cloned().collect::<Vec<_>>())
+            .expect("record actual configured islands");
+        storage.close().expect("close source");
+        let before = fs::read(&path).expect("original source bytes");
+        for checkpoint_start in [false, true] {
+            for tick_limit in [0, 10] {
+                let mut cli = default_cli();
+                cli.replay_db = Some(path.clone());
+                cli.tick_limit = Some(tick_limit);
+                cli.checkpoint_start = checkpoint_start;
+                let error = run_replay_cli(&cli, &config, FounderRecipe::Spread, &[]).expect_err(
+                    "single-world replay must refuse before an empty prefix hides islands",
+                );
+                let message = format!("{error:#}");
+                assert!(message.contains("island 4"), "{message}");
+                assert!(message.contains("migration barriers"), "{message}");
+            }
+        }
+        assert_eq!(fs::read(&path).expect("source after refusal"), before);
+    }
+
+    #[test]
     fn canonical_replay_order_rejects_duplicate_narrative_identities_and_aliases() {
         let tick = scriptbots_core::Tick(7);
         let event = |config_revision| {
@@ -9606,6 +10611,7 @@ activation = "Sigmoid"
             )
             .expect("canonical narrative record");
             PersistedReplayEvent {
+                island_id: IslandId(0),
                 tick: tick.0,
                 seq: NARRATIVE_INPUT_REPLAY_SEQ,
                 event: scriptbots_core::ReplayEvent {
@@ -10133,8 +11139,10 @@ activation = "Sigmoid"
     /// scenario. Tests that need deterministic provenance clear all of them: an ambient brain
     /// preset changes the population recipe, while an ambient configuration value adds a
     /// digest-recorded layer statement.
-    const CONFIG_ENV_VARS: [&str; 25] = [
+    const CONFIG_ENV_VARS: [&str; 27] = [
         "SCRIPTBOTS_BRAIN",
+        "SCRIPTBOTS_RUN_TICKS",
+        "SCRIPTBOTS_JOURNAL_STALL_TIMEOUT_SECS",
         "SCRIPTBOTS_CONFIG_OVERRIDES",
         "SCRIPTBOTS_NEUROFLOW_ENABLED",
         "SCRIPTBOTS_NEUROFLOW_HIDDEN",
@@ -10543,7 +11551,8 @@ activation = "Sigmoid"
                     brain_preset: BrainPreset::Mixed,
                     storage_mode: StorageMode::File,
                     thresholds: ThresholdsOverride::default(),
-                    bootstrap_ticks: DEFAULT_BOOTSTRAP_TICKS,
+                    bootstrap_ticks: 0,
+                    requested_tick_budget: None,
                     thread_policy: resolve_thread_policy(None, None, None, false),
                     scenario: ScenarioIdentityV0::caller_seeded("invalid-neuroflow-test"),
                     config_overrides: Vec::new(),
@@ -10976,6 +11985,658 @@ activation = "Sigmoid"
     }
 
     #[test]
+    fn bounded_replay_keeps_the_verified_prefix_before_an_unsupported_migration() -> Result<()> {
+        use scriptbots_runtime::{CommandId, HostCommand};
+
+        let directory = tempdir()?;
+        let database = directory.path().join("prefix-before-migration.sqlite");
+        let path = database.to_str().expect("temporary UTF-8 path");
+        let mut pipeline = StoragePipeline::create_unattributed_file(path)?;
+        let (mut config, _) = replay_culling_fixture();
+        config.persistence_interval = 1;
+        config.replay_event_tick_cap = 128;
+        let (mut world, persistence) =
+            WorldState::with_persistence(config.clone(), Box::new(pipeline.sink()))?;
+        let brains = install_brains(&mut world, BrainPreset::Mlp)?.population;
+        seed_agents(&mut world, &brains, FounderRecipe::CornerGrid)?;
+        let handle = world.agents().iter_handles().next().expect("founder");
+        let agent_uid = world.agent_uid(handle).expect("founder UID");
+        let session = HostSessionId::new(71);
+        let journal = pipeline.journal_port(session, Default::default())?;
+        let host = HostThread::spawn_with_bootstrap(
+            session,
+            world,
+            persistence,
+            Box::new(journal),
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                ..HostCoreOptions::default()
+            },
+            ChannelHostOptions::default(),
+            HostBootstrap::default(),
+        )?;
+        let mut port = host.port();
+        for id in 1..=3 {
+            port.request_replay_world_digest()?;
+            submit_durable_replay_command(&mut port, CommandId::new(id), HostCommand::Step)?;
+            if id == 1 {
+                pipeline.checkpoint_writer().record_host(
+                    "before-migration",
+                    &port.capture_host_checkpoint_v1()?,
+                    &serde_json::json!({}),
+                )?;
+            }
+        }
+        submit_durable_replay_command(
+            &mut port,
+            CommandId::new(4),
+            HostCommand::Emigrate { agent_uid },
+        )?;
+        submit_durable_replay_command(&mut port, CommandId::new(5), HostCommand::Shutdown)?;
+        drop(port);
+        host.join()?.final_digest?;
+        pipeline.shutdown()?;
+
+        let mut cli = AppCli::try_parse_from(["scriptbots-app", "--replay-db", path])?;
+        for checkpoint_start in [false, true] {
+            cli.checkpoint_start = checkpoint_start;
+            cli.tick_limit = Some(2);
+            cli.brain = BrainPreset::Mlp;
+            run_replay_cli(&cli, &config, FounderRecipe::CornerGrid, &[])?;
+            for limit in [Some(3), None] {
+                cli.tick_limit = limit;
+                let error = run_replay_cli(&cli, &config, FounderRecipe::CornerGrid, &[])
+                    .expect_err("the applied migration at tick 3 is in scope");
+                assert!(format!("{error:#}").contains("migrated agents between islands at tick 3"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the real file owner proves the exact captured cut, post-capture commands, replay equivalence and independent boundary refusals together"
+    )]
+    fn checkpoint_start_replay_preserves_same_tick_commands_after_the_host_cut() -> Result<()> {
+        use scriptbots_core::ControlCommand;
+        use scriptbots_runtime::{
+            CommandId, HostCommand, HostLifecycle, ShutdownCommitRequirement,
+        };
+
+        let directory = tempdir()?;
+        let database = directory.path().join("same-tick-checkpoint-replay.sqlite");
+        let path = database.to_str().expect("temporary UTF-8 path");
+        let mut pipeline = StoragePipeline::create_unattributed_file(path)?;
+        let (mut config, _) = replay_culling_fixture();
+        config.persistence_interval = 1;
+        config.archive_enabled = true;
+        config.archive_interval = 1;
+        config.archive_min_lifetime_ticks = 1;
+        config.selection_mode = scriptbots_core::EvolutionSelectionMode::Novelty;
+        config.communication_scramble = true;
+        config.communication_scramble_seed = Some(0x6370_7265);
+        let (mut world, persistence) =
+            WorldState::with_persistence(config.clone(), Box::new(pipeline.sink()))?;
+        let width = world.terrain().width();
+        let height = world.terrain().height();
+        let cells = world.terrain().tiles().len();
+        let map = MapArtifact::new(
+            world.terrain().clone(),
+            Some(scriptbots_core::ScalarField::new(
+                width,
+                height,
+                vec![0.25; cells],
+            )?),
+            Some(scriptbots_core::ScalarField::new(
+                width,
+                height,
+                vec![0.9; cells],
+            )?),
+            None,
+            None,
+            scriptbots_core::MapArtifactMetadata {
+                generator: scriptbots_core::MapGeneratorKind::RuleBased,
+                tileset_id: "checkpoint-replay-auxiliary-science".to_owned(),
+                tileset_hash: 1,
+                seed: 42,
+                width,
+                height,
+                attempt_count: 1,
+                succeeded_on: 1,
+                generated_at_epoch_ms: 0,
+            },
+        )?;
+        world.apply_map_artifact(&map)?;
+        let brains = install_brains(&mut world, BrainPreset::Mlp)?.population;
+        seed_agents(&mut world, &brains, FounderRecipe::CornerGrid)?;
+        let agent = world
+            .agents()
+            .iter_handles()
+            .next()
+            .expect("nonempty MLP world");
+        let agent_uid = world.agent_uid(agent).expect("stable founder identity");
+        let session = HostSessionId::new(0x6370_7265);
+        let journal = pipeline.journal_port(session, Default::default())?;
+        let pending_patch = serde_json::json!({"food_growth_rate": 0.03});
+        let host = HostThread::spawn_with_bootstrap(
+            session,
+            world,
+            persistence,
+            Box::new(journal),
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                ..HostCoreOptions::default()
+            },
+            ChannelHostOptions::default(),
+            HostBootstrap {
+                schedule: vec![
+                    ScheduledConfigPatch::new(
+                        1,
+                        scriptbots_core::Tick::zero(),
+                        serde_json::json!({"food_growth_rate": 0.1}),
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                    ScheduledConfigPatch::new(2, scriptbots_core::Tick(1), pending_patch.clone())
+                        .map_err(anyhow::Error::msg)?,
+                ],
+                ..HostBootstrap::default()
+            },
+        )?;
+        let mut port = host.port();
+        submit_durable_replay_command(&mut port, CommandId::new(1), HostCommand::Step)?;
+        let before = ControlCommand::AdjustAgentMutationRates {
+            agent_uid,
+            delta_primary: 0.01,
+            delta_secondary: 0.02,
+        };
+        submit_durable_replay_command(
+            &mut port,
+            CommandId::new(2),
+            HostCommand::try_from(before.clone())?,
+        )?;
+        let checkpoint = port.capture_host_checkpoint_v1()?;
+        assert_eq!(checkpoint.tick().0, 1);
+        assert!(checkpoint.world_checkpoint().agent_count() > 0);
+        let pending_statement =
+            ScheduledConfigPatch::new(2, scriptbots_core::Tick(1), pending_patch)
+                .map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            checkpoint.remaining_schedule(),
+            Some(std::slice::from_ref(&pending_statement)),
+            "the saved owner retains only its unapplied scheduled suffix"
+        );
+        pipeline.checkpoint_writer().record_host(
+            "before-same-tick-command",
+            &checkpoint,
+            &serde_json::json!({"source": "same_tick_replay_regression"}),
+        )?;
+        // Higher ordinal at the same tick. Its science bytes predate the later
+        // operator commands but cannot identify their shared journal boundary.
+        pipeline.checkpoint_writer().record(
+            "same-tick-science-only",
+            checkpoint.world_checkpoint(),
+            &serde_json::json!({}),
+        )?;
+        let cli = AppCli::try_parse_from([
+            "scriptbots-app",
+            "--replay-db",
+            path,
+            "--brain",
+            "mlp",
+            "--checkpoint-start",
+            "--tick-limit",
+            "2",
+        ])?;
+        let live_error = run_replay_cli(&cli, &config, FounderRecipe::CornerGrid, &[])
+            .expect_err("a live writer cannot supply an immutable checkpoint/journal join");
+        assert!(format!("{live_error:#}").contains("finished run"));
+
+        let after = ControlCommand::AdjustAgentMutationRates {
+            agent_uid,
+            delta_primary: 0.03,
+            delta_secondary: 0.04,
+        };
+        submit_durable_replay_command(
+            &mut port,
+            CommandId::new(3),
+            HostCommand::try_from(after.clone())?,
+        )?;
+        let mut operator_config = config.clone();
+        operator_config.food_growth_rate = 0.2;
+        let config_command = ControlCommand::UpdateConfig(Box::new(operator_config));
+        submit_durable_replay_command(
+            &mut port,
+            CommandId::new(4),
+            HostCommand::try_from(config_command.clone())?,
+        )?;
+        assert_eq!(port.snapshot_after(None)?.unwrap().world.tick, 1);
+        port.request_replay_world_digest()?;
+        submit_durable_replay_command(&mut port, CommandId::new(5), HostCommand::Step)?;
+        submit_durable_replay_command(&mut port, CommandId::new(6), HostCommand::Shutdown)?;
+        drop(port);
+        let observed = host.join()?;
+        assert_eq!(observed.snapshot.lifecycle, HostLifecycle::Stopped);
+        let final_digest = observed.final_digest?;
+        pipeline.shutdown()?;
+
+        let reader = StorageReader::open_finished(path)?;
+        assert_eq!(
+            reader.load_latest_checkpoint_before(2)?.expect("later science row").checkpoint_id,
+            "same-tick-science-only",
+        );
+        let history = recorded_input_history(&reader, None)?;
+        assert!(history.has_host_journal);
+        let all_commands = history.operator_commands;
+        assert_eq!(
+            all_commands[&1]
+                .iter()
+                .filter(|command| matches!(command, ReplayOperatorCommand::World(_)))
+                .cloned()
+                .collect::<Vec<_>>(),
+            [
+                ReplayOperatorCommand::World(before),
+                ReplayOperatorCommand::World(after.clone()),
+                ReplayOperatorCommand::World(config_command.clone()),
+            ]
+        );
+        let cut = checkpoint.journal_cut();
+        let commands = recorded_input_history(&reader, Some((1, cut)))?.operator_commands;
+        assert_eq!(
+            commands[&1],
+            [
+                ReplayOperatorCommand::World(after),
+                ReplayOperatorCommand::World(config_command),
+                ReplayOperatorCommand::ScheduledConfigPatch(pending_statement.clone()),
+            ],
+            "same-tick operator config applies before the scheduled patch at the next Step"
+        );
+
+        let progress = reader
+            .host_journal_session_conformance_page(
+                session,
+                None,
+                1,
+                scriptbots_storage::MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+            )?
+            .progress;
+        for (tick, invalid_cut) in [
+            (
+                1,
+                scriptbots_runtime::HostJournalCutV1 {
+                    session_id: HostSessionId::new(session.get() + 1),
+                    ..cut
+                },
+            ),
+            (2, cut),
+            (
+                1,
+                scriptbots_runtime::HostJournalCutV1 {
+                    last_journal_sequence: progress.journal.durable + 1,
+                    ..cut
+                },
+            ),
+            (
+                1,
+                scriptbots_runtime::HostJournalCutV1 {
+                    last_scientific_event_sequence: progress.events.durable + 1,
+                    ..cut
+                },
+            ),
+            (
+                1,
+                scriptbots_runtime::HostJournalCutV1 {
+                    commitment_requirement: ShutdownCommitRequirement::CommittedVolatile,
+                    ..cut
+                },
+            ),
+        ] {
+            assert!(
+                recorded_input_history(&reader, Some((tick, invalid_cut))).is_err(),
+                "foreign, impossible or weaker checkpoint cut must refuse: {tick}, {invalid_cut:?}"
+            );
+        }
+        let mut recorded = reader.load_replay_events()?;
+        let batch_ticks = reader.summary_ticks()?;
+        reader.close()?;
+        canonicalize_replay_event_order(&mut recorded)?;
+        recorded.retain(|event| event.tick > 1);
+        assert!(
+            recorded
+                .iter()
+                .any(|event| matches!(event.event.kind, ReplayEventKind::WorldDigest { .. }))
+        );
+        let mut mirror = ReplayMirror {
+            digest_ticks: Some(recorded_digest_ticks(&recorded, 2)),
+            flush_ticks: recorded_flush_ticks(&batch_ticks, &config, 2),
+            operator_commands: commands,
+        };
+        let source = ReplayCheckpointSource::Host(Box::new(checkpoint.clone()));
+        let mut missing_schedule = mirror.clone();
+        missing_schedule
+            .operator_commands
+            .get_mut(&1)
+            .unwrap()
+            .retain(|action| !matches!(action, ReplayOperatorCommand::ScheduledConfigPatch(_)));
+        assert!(
+            source
+                .validate_recorded_schedule(&missing_schedule, 2)
+                .is_err(),
+            "an unapplied recorded suffix cannot silently cross a due schedule boundary"
+        );
+        let mut forged_schedule = mirror.clone();
+        for action in forged_schedule.operator_commands.get_mut(&1).unwrap() {
+            if let ReplayOperatorCommand::ScheduledConfigPatch(statement) = action {
+                statement.sequence += 1;
+            }
+        }
+        assert!(
+            source
+                .validate_recorded_schedule(&forged_schedule, 2)
+                .is_err(),
+            "equal patch contents do not excuse a different scheduled identity"
+        );
+        let replay = run_headless_simulation_from_checkpoint(
+            &source,
+            &config,
+            2,
+            &[ScenarioInterventionV1 {
+                tick: 1,
+                set: serde_json::json!({"food_growth_rate": 0.9}),
+            }],
+            &mirror,
+        )?;
+        assert_eq!(replay.simulated_ticks, 1);
+        assert_eq!(replay.final_digest, final_digest);
+        assert_eq!(replay.events, recorded);
+        run_replay_cli(&cli, &config, FounderRecipe::CornerGrid, &[])?;
+
+        // Swapping the actual config/schedule journal order changes the future.
+        // This negative control does not commute as a mutation-only fixture would.
+        let mut wrong_order = mirror.clone();
+        wrong_order
+            .operator_commands
+            .get_mut(&1)
+            .unwrap()
+            .swap(1, 2);
+        let reordered =
+            run_headless_simulation_from_checkpoint(&source, &config, 2, &[], &wrong_order)?;
+        assert_ne!(reordered.final_digest, final_digest);
+        assert_ne!(reordered.events, recorded);
+
+        // Omitting only the post-capture mutation still changes the observed future.
+        mirror
+            .operator_commands
+            .get_mut(&1)
+            .unwrap()
+            .retain(|action| {
+                !matches!(
+                    action,
+                    ReplayOperatorCommand::World(ControlCommand::AdjustAgentMutationRates { .. })
+                )
+            });
+        let missing_command = run_headless_simulation_from_checkpoint(
+            &ReplayCheckpointSource::Host(Box::new(checkpoint.clone())),
+            &config,
+            2,
+            &[],
+            &mirror,
+        )?;
+        assert_ne!(missing_command.final_digest, final_digest);
+        assert_ne!(missing_command.events, recorded);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real owner recording independently exercises genesis ordering, full-source cadence and cursor, conflicting launch inputs, and a noncommuting negative control"
+    )]
+    fn replay_uses_recorded_schedules_registry_and_nonunit_persistence_cuts() -> Result<()> {
+        use scriptbots_runtime::{CommandId, HostCommand};
+
+        let directory = tempdir()?;
+        let database = directory
+            .path()
+            .join("recorded-cadence-and-schedule.sqlite");
+        let path = database.to_str().expect("temporary UTF-8 path");
+        let mut pipeline = StoragePipeline::create_unattributed_file(path)?;
+        let (mut config, _) = replay_culling_fixture();
+        config.replay_event_tick_cap = 0;
+        let (mut world, persistence) =
+            WorldState::with_persistence(config.clone(), Box::new(pipeline.sink()))?;
+        let brains = install_brains(&mut world, BrainPreset::Mlp)?.population;
+        seed_agents(&mut world, &brains, FounderRecipe::CornerGrid)?;
+        let agent = world.agents().iter_handles().next().expect("seeded agent");
+        let agent_uid = world.agent_uid(agent).expect("stable founder identity");
+        let session = HostSessionId::new(0x6361_6465);
+        let journal = pipeline.journal_port(session, Default::default())?;
+        let host = HostThread::spawn_with_bootstrap(
+            session,
+            world,
+            persistence,
+            Box::new(journal),
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                ..HostCoreOptions::default()
+            },
+            ChannelHostOptions::default(),
+            HostBootstrap {
+                schedule: vec![
+                    ScheduledConfigPatch::new(
+                        1,
+                        scriptbots_core::Tick(0),
+                        serde_json::json!({"food_growth_rate": 0.1}),
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                    ScheduledConfigPatch::new(
+                        2,
+                        scriptbots_core::Tick(1),
+                        serde_json::json!({"food_growth_rate": 0.03}),
+                    )
+                    .map_err(anyhow::Error::msg)?,
+                ],
+                ..HostBootstrap::default()
+            },
+        )?;
+        let mut port = host.port();
+        submit_durable_replay_command(&mut port, CommandId::new(1), HostCommand::Step)?;
+        submit_durable_replay_command(&mut port, CommandId::new(2), HostCommand::FlushPersistence)?;
+        let mut operator_config = config.clone();
+        operator_config.food_growth_rate = 0.2;
+        operator_config.replay_event_tick_cap = 128;
+        submit_durable_replay_command(
+            &mut port,
+            CommandId::new(3),
+            HostCommand::UpdateConfig(Box::new(operator_config)),
+        )?;
+        // Capture after UpdateConfig: a later command cannot repair an incorrect
+        // persistence binding made from the caller's launch settings.
+        let checkpoint = port.capture_host_checkpoint_v1()?;
+        assert_eq!(checkpoint.config().persistence_interval, 3);
+        assert_eq!(
+            checkpoint.world_checkpoint().config().persistence_interval,
+            0
+        );
+        assert_eq!(
+            checkpoint.persistence_last_admitted_tick(),
+            Some(scriptbots_core::Tick(1))
+        );
+        pipeline.checkpoint_writer().record_host(
+            "cadence-source",
+            &checkpoint,
+            &serde_json::json!({"source": "recorded-native-replay-regression"}),
+        )?;
+        // An immediate repeated flush must retain the already-admitted cut.
+        submit_durable_replay_command(&mut port, CommandId::new(4), HostCommand::FlushPersistence)?;
+        for tick in 2_u64..=4 {
+            port.request_replay_world_digest()?;
+            submit_durable_replay_command(
+                &mut port,
+                CommandId::new(u128::from(tick) + 10),
+                HostCommand::Step,
+            )?;
+            if tick == 2 {
+                submit_durable_replay_command(
+                    &mut port,
+                    CommandId::new(20),
+                    HostCommand::AdjustAgentMutationRates {
+                        agent_uid,
+                        delta_primary: 0.07,
+                        delta_secondary: 0.08,
+                    },
+                )?;
+                submit_durable_replay_command(
+                    &mut port,
+                    CommandId::new(21),
+                    HostCommand::FlushPersistence,
+                )?;
+            }
+        }
+        submit_durable_replay_command(&mut port, CommandId::new(30), HostCommand::Shutdown)?;
+        drop(port);
+        let final_digest = host.join()?.final_digest?;
+        pipeline.shutdown()?;
+
+        let reader = StorageReader::open_finished(path)?;
+        let mut recorded = reader.load_replay_events()?;
+        canonicalize_replay_event_order(&mut recorded)?;
+        let batch_ticks = reader.summary_ticks()?;
+        assert_eq!(batch_ticks, [1, 2, 3, 4]);
+        assert!(recorded.iter().any(|entry| {
+            entry.tick == 1 && matches!(entry.event.kind, ReplayEventKind::NarrativeInputV1 { .. })
+        }));
+        let first_action = recorded
+            .iter()
+            .find(|entry| matches!(entry.event.kind, ReplayEventKind::Action { .. }));
+        assert_eq!(first_action.map(|entry| entry.tick), Some(2));
+        let history = recorded_input_history(&reader, None)?;
+        assert!(history.has_host_journal);
+        assert!(matches!(
+            history.operator_commands[&1].as_slice(),
+            [
+                ReplayOperatorCommand::FlushPersistence,
+                ReplayOperatorCommand::World(_),
+                ReplayOperatorCommand::FlushPersistence,
+                ReplayOperatorCommand::ScheduledConfigPatch(_)
+            ]
+        ));
+        let digest_ticks = Some(recorded_digest_ticks(&recorded, 4));
+        let genesis_mirror = ReplayMirror {
+            digest_ticks: digest_ticks.clone(),
+            flush_ticks: recorded_flush_ticks(&batch_ticks, &config, 4),
+            operator_commands: history.operator_commands,
+        };
+        let genesis = run_headless_simulation(
+            &config,
+            4,
+            BrainPreset::Mlp,
+            FounderRecipe::CornerGrid,
+            &[],
+            &genesis_mirror,
+        )?;
+        assert_eq!(genesis.final_digest, final_digest);
+        assert_eq!(genesis.events, recorded);
+
+        let mut conflicting_launch = config.clone();
+        conflicting_launch.persistence_interval = 1;
+        conflicting_launch.replay_event_tick_cap = 1;
+        conflicting_launch.rng_seed = Some(999);
+        let source = ReplayCheckpointSource::Host(Box::new(checkpoint.clone()));
+        let mut restored = source.restore_world()?;
+        let binding = source.bind_restored_persistence(
+            &mut restored,
+            Box::new(NullPersistence),
+            &conflicting_launch,
+        )?;
+        assert_eq!(binding.last_admitted_tick(), Some(scriptbots_core::Tick(1)));
+        assert_eq!(restored.config().persistence_interval, 3);
+        assert_eq!(restored.config().replay_event_tick_cap, 128);
+        let mirror = ReplayMirror {
+            digest_ticks,
+            flush_ticks: recorded_flush_ticks(
+                &batch_ticks,
+                source.recording_config(&conflicting_launch),
+                4,
+            ),
+            operator_commands: recorded_input_history(
+                &reader,
+                Some((1, checkpoint.journal_cut())),
+            )?
+            .operator_commands,
+        };
+        reader.close()?;
+        let resumed =
+            run_headless_simulation_from_checkpoint(&source, &conflicting_launch, 4, &[], &mirror)?;
+        assert_eq!(resumed.final_digest, final_digest);
+        assert_eq!(
+            resumed.events,
+            recorded
+                .iter()
+                .filter(|entry| entry.tick > 1)
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            resumed
+                .summaries
+                .iter()
+                .map(|summary| summary.tick.0)
+                .collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+
+        let invented_recipe = [ScenarioInterventionV1 {
+            tick: 1,
+            set: serde_json::json!({"food_growth_rate": 0.9}),
+        }];
+        let mut cli = AppCli::try_parse_from([
+            "scriptbots-app",
+            "--replay-db",
+            path,
+            "--brain",
+            "mlp",
+            "--tick-limit",
+            "4",
+        ])?;
+        run_replay_cli(&cli, &config, FounderRecipe::CornerGrid, &invented_recipe)?;
+        cli.checkpoint_start = true;
+        cli.brain = BrainPreset::Mixed;
+        run_replay_cli(
+            &cli,
+            &conflicting_launch,
+            FounderRecipe::Spread,
+            &invented_recipe,
+        )?;
+
+        // Moving the scheduled patch before the operator config is the old
+        // genesis behavior. Both updates apply, but the independently recorded
+        // final world and replay events must distinguish their actual order.
+        let mut reordered = genesis_mirror;
+        reordered.operator_commands.get_mut(&1).unwrap().swap(1, 3);
+        let wrong = run_headless_simulation(
+            &config,
+            4,
+            BrainPreset::Mlp,
+            FounderRecipe::CornerGrid,
+            &[],
+            &reordered,
+        )?;
+        assert_ne!(wrong.final_digest, final_digest);
+        assert_ne!(wrong.events, recorded);
+        Ok(())
+    }
+
+    #[test]
     fn replay_map_journal_preserves_flush_between_same_tick_maps() -> Result<()> {
         use scriptbots_core::{ControlCommand, ExistingAgentPolicy};
         use scriptbots_runtime::{CommandId, HostCommand, HostLifecycle};
@@ -11039,7 +12700,12 @@ activation = "Sigmoid"
         let final_digest = observed.final_digest?;
         pipeline.shutdown()?;
         let reader = StorageReader::open_finished(path)?;
-        let operator_commands = recorded_operator_commands(&reader)?;
+        let history = recorded_input_history(&reader, None)?;
+        assert!(
+            history.has_host_journal,
+            "a journal also owns an empty schedule"
+        );
+        let operator_commands = history.operator_commands;
         assert_eq!(
             operator_commands[&1],
             [
@@ -11125,10 +12791,9 @@ activation = "Sigmoid"
                 recording.step(&mut oracle).unwrap();
             }
             let resumed = run_headless_simulation_from_checkpoint(
-                &checkpoint,
+                &ReplayCheckpointSource::Science(Box::new(checkpoint.clone())),
                 &config,
                 horizon,
-                BrainPreset::Mlp,
                 &[],
                 &mirror,
             )
@@ -11141,10 +12806,9 @@ activation = "Sigmoid"
                 ..ReplayMirror::default()
             };
             let refused = run_headless_simulation_from_checkpoint(
-                &checkpoint,
+                &ReplayCheckpointSource::Science(Box::new(checkpoint.clone())),
                 &config,
                 horizon,
-                BrainPreset::Mlp,
                 &[],
                 &binding_cut,
             )
@@ -11196,10 +12860,9 @@ activation = "Sigmoid"
 
         // 3. Resume from tick 10 up to tick 20.
         let resumed = run_headless_simulation_from_checkpoint(
-            &checkpoint,
+            &ReplayCheckpointSource::Science(Box::new(checkpoint.clone())),
             &config,
             20,
-            BrainPreset::Mlp,
             &[],
             &ReplayMirror::default(),
         )
@@ -11229,13 +12892,51 @@ activation = "Sigmoid"
             assert_eq!(res.event.kind, exp.event.kind, "kind mismatch at event {i}");
         }
 
+        // A raw checkpoint uses the supplied recording policy until the next operator update.
+        let quiet = ScriptBotsConfig {
+            persistence_interval: 1,
+            replay_event_tick_cap: 0,
+            ..config.clone()
+        };
+        let enabled = ScriptBotsConfig {
+            replay_event_tick_cap: 8,
+            ..quiet.clone()
+        };
+        let activation = ReplayMirror {
+            operator_commands: BTreeMap::from([(
+                11,
+                vec![ReplayOperatorCommand::World(
+                    scriptbots_core::ControlCommand::UpdateConfig(Box::new(enabled)),
+                )],
+            )]),
+            ..ReplayMirror::default()
+        };
+        let activated = run_headless_simulation_from_checkpoint(
+            &ReplayCheckpointSource::Science(Box::new(checkpoint.clone())),
+            &quiet,
+            12,
+            &[],
+            &activation,
+        )
+        .expect("enable capture after a disabled checkpoint boundary");
+        assert!(activated.events.iter().any(|entry| {
+            entry.tick == 11 && matches!(entry.event.kind, ReplayEventKind::NarrativeInputV1 { .. })
+        }));
+        let first_action = activated
+            .events
+            .iter()
+            .find(|entry| matches!(entry.event.kind, ReplayEventKind::Action { .. }));
+        assert_eq!(first_action.map(|entry| entry.tick), Some(12));
+        assert!(activated.events.iter().any(|entry| {
+            entry.tick == 12 && matches!(entry.event.kind, ReplayEventKind::WorldDigest { .. })
+        }));
+
         // Negative controls:
         // A. Attempting to resume when checkpoint is already at tick_limit must fail.
         let err_equal = run_headless_simulation_from_checkpoint(
-            &checkpoint,
+            &ReplayCheckpointSource::Science(Box::new(checkpoint.clone())),
             &config,
             10,
-            BrainPreset::Mlp,
             &[],
             &ReplayMirror::default(),
         );
@@ -11249,10 +12950,9 @@ activation = "Sigmoid"
 
         // B. Attempting to resume when checkpoint is past tick_limit must fail.
         let err_past = run_headless_simulation_from_checkpoint(
-            &checkpoint,
+            &ReplayCheckpointSource::Science(Box::new(checkpoint.clone())),
             &config,
             5,
-            BrainPreset::Mlp,
             &[],
             &ReplayMirror::default(),
         );
@@ -11282,6 +12982,12 @@ activation = "Sigmoid"
             Storage::create_unattributed_file_with_thresholds(&db_display, 64, 4096, 1024, 1024)
                 .expect("create storage");
         storage.close().expect("close storage");
+
+        let reader = StorageReader::open_finished(&db_display).expect("legacy finished run");
+        let history = recorded_input_history(&reader, None).expect("no host input history");
+        assert!(!history.has_host_journal);
+        assert!(history.operator_commands.is_empty());
+        reader.close().expect("close legacy reader");
 
         let cli = AppCli::try_parse_from([
             "scriptbots-app",

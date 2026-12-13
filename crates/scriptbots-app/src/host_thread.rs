@@ -25,6 +25,10 @@ use scriptbots_runtime::{
     HostCore, HostCoreOptions, HostFault, HostPort, HostSessionId, JournalPort, JournalState,
     ManualHostDriver, ManualInstant, ScheduledConfigPatch, ShutdownCommitRequirement,
 };
+use std::num::NonZeroU64;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
@@ -48,10 +52,111 @@ pub struct HostThread {
     handle: JoinHandle<Result<HostThreadReceipt>>,
 }
 
+/// File size budget shared by bootstrap and the native simulation owner.
+#[derive(Clone)]
+pub struct RecordingSizeGuard {
+    database: PathBuf,
+    stop_bytes: NonZeroU64,
+    last_check: Option<Instant>,
+    live_enabled: Arc<AtomicBool>,
+    measurement_error: Arc<OnceLock<String>>,
+}
+
+impl RecordingSizeGuard {
+    /// Minimum interval between filesystem observations in a live owner.
+    pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+    /// Observe the file chosen by the storage worker and all recognized sidecars.
+    #[must_use]
+    pub fn new(database: PathBuf, stop_bytes: NonZeroU64) -> Self {
+        Self {
+            database,
+            stop_bytes,
+            last_check: None,
+            live_enabled: Arc::default(),
+            measurement_error: Arc::default(),
+        }
+    }
+
+    /// Arm the owner after frontend controls have completed their initial admissions.
+    pub fn enable_live(&self) {
+        self.live_enabled.store(true, Ordering::Release);
+    }
+
+    /// Surface a live measurement failure after the host and storage have drained.
+    ///
+    /// # Errors
+    /// Returns the first filesystem measurement error observed by the live owner.
+    pub fn measurement_result(&self) -> Result<()> {
+        match self.measurement_error.get() {
+            Some(error) => Err(anyhow!("{error}")),
+            None => Ok(()),
+        }
+    }
+
+    fn live_stop(&mut self, tick: u64) -> bool {
+        if !self.live_enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.measure(tick) {
+            Ok(None) => false,
+            Ok(Some(reason)) => {
+                eprintln!("{reason}; draining recording");
+                true
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                eprintln!("{message}; draining recording");
+                let _ = self.measurement_error.set(message);
+                true
+            }
+        }
+    }
+
+    /// Return a report when this recording has reached its configured size.
+    /// Sample at startup and at most four times per second thereafter.
+    ///
+    /// # Errors
+    /// Returns a filesystem error if the database size cannot be determined.
+    pub fn reached(&mut self, tick: u64) -> Result<Option<String>> {
+        let now = Instant::now();
+        if self.last_check.is_some_and(|previous| now.duration_since(previous) < Self::POLL_INTERVAL) {
+            return Ok(None);
+        }
+        self.last_check = Some(now);
+        self.measure(tick)
+    }
+
+    fn measure(&self, tick: u64) -> Result<Option<String>> {
+        let usage = scriptbots_storage::footprint::measure(&self.database)
+            .with_context(|| format!("check --storage-stop-bytes for {}", self.database.display()))?;
+        Ok((usage.total_bytes >= self.stop_bytes.get()).then(|| format!(
+            "recording {} reached --storage-stop-bytes {} at observed tick {tick} ({} bytes including sidecars)",
+            self.database.display(), self.stop_bytes, usage.total_bytes
+        )))
+    }
+}
+
+/// Options for a newly recorded host. An optional checkpoint writer alone is also accepted.
+#[derive(Default)]
+pub struct HostRecordingOptions {
+    /// Store the initial checkpoint before running bootstrap when supplied.
+    pub origin_writer: Option<scriptbots_storage::StorageCheckpointWriter>,
+    /// Stop this recording after its database and sidecars reach the limit.
+    pub size_guard: Option<RecordingSizeGuard>,
+}
+
+impl From<Option<scriptbots_storage::StorageCheckpointWriter>> for HostRecordingOptions {
+    fn from(origin_writer: Option<scriptbots_storage::StorageCheckpointWriter>) -> Self {
+        Self { origin_writer, size_guard: None }
+    }
+}
+
 enum HostStart {
     Fresh {
         options: HostCoreOptions,
         bootstrap: HostBootstrap,
+        recording: HostRecordingOptions,
     },
     Continued {
         checkpoint: Box<HostCheckpointV1>,
@@ -123,6 +228,24 @@ impl HostThread {
         channel_options: ChannelHostOptions,
         bootstrap: HostBootstrap,
     ) -> Result<Self> {
+        Self::spawn_recorded(
+            session_id, world, persistence, journal, core_options, channel_options, bootstrap, None,
+        )
+    }
+
+    /// Start a fresh owner, optionally committing its exact tick-zero state before
+    /// the first bootstrap step or publication to an external client.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_recorded(
+        session_id: HostSessionId,
+        world: WorldState,
+        persistence: PersistenceAdmissionSession,
+        journal: Box<dyn JournalPort + Send>,
+        core_options: HostCoreOptions,
+        channel_options: ChannelHostOptions,
+        bootstrap: HostBootstrap,
+        recording: impl Into<HostRecordingOptions>,
+    ) -> Result<Self> {
         Self::spawn_owned(
             session_id,
             world,
@@ -132,6 +255,7 @@ impl HostThread {
             HostStart::Fresh {
                 options: core_options,
                 bootstrap,
+                recording: recording.into(),
             },
         )
     }
@@ -221,10 +345,10 @@ impl HostThread {
         start: HostStart,
         ready_tx: &SyncSender<Result<ChannelHostPort, String>>,
     ) -> Result<HostThreadReceipt> {
-        let build = (|| -> Result<(ChannelHostDriver, ChannelHostPort)> {
+        let build = (|| -> Result<(ChannelHostDriver, ChannelHostPort, Option<RecordingSizeGuard>)> {
             let requirement = journal.shutdown_commit_requirement();
-            let (mut core, ticks, observe) = match start {
-                HostStart::Fresh { options, bootstrap } => {
+            let (mut core, ticks, observe, mut recording) = match start {
+                HostStart::Fresh { options, bootstrap, recording } => {
                     let mut core = HostCore::with_journal_and_persistence(
                         session_id,
                         world,
@@ -238,7 +362,7 @@ impl HostThread {
                         crate::resolve_scheduled_config_patch,
                     )
                     .context("invalid owner scenario schedule")?;
-                    (core, bootstrap.ticks, bootstrap.on_completed)
+                    (core, bootstrap.ticks, bootstrap.on_completed, recording)
                 }
                 HostStart::Continued { checkpoint, ticks } => {
                     let resolver = checkpoint.has_schedule().then_some(
@@ -254,14 +378,23 @@ impl HostThread {
                         ManualInstant::from_nanos(0),
                     )
                     .context("HostCore checkpoint continuation refused")?;
-                    (core, ticks, None)
+                    (core, ticks, None, HostRecordingOptions::default())
                 }
             };
-            let completed =
-                drive_bootstrap(&mut core, ticks, requirement).and_then(|()| match observe {
+            let completed = (|| -> Result<()> {
+                if let Some(writer) = recording.origin_writer {
+                    let checkpoint = core.capture_host_checkpoint_v1()
+                        .context("capture requested initial owner checkpoint")?;
+                    anyhow::ensure!(checkpoint.tick().0 == 0, "initial checkpoint requires tick zero");
+                    writer.record_host("genesis-t0", &checkpoint, &serde_json::json!({"source": "genesis"}))
+                        .context("commit requested genesis-t0 checkpoint before bootstrap")?;
+                }
+                drive_bootstrap(&mut core, ticks, requirement, recording.size_guard.as_mut())?;
+                match observe {
                     Some(observe) => core.with_world(observe),
                     None => Ok(()),
-                });
+                }
+            })();
             if let Err(error) = completed {
                 // Preserve the original failure; ordered shutdown attempts to retain the
                 // completed persistence tail before the storage controller closes.
@@ -273,11 +406,12 @@ impl HostThread {
                     }
                 };
             }
-            ChannelHostDriver::new(FixedDeadlineHost::new(core), channel_options)
-                .context("channel host driver rejected its options")
+            let (driver, port) = ChannelHostDriver::new(FixedDeadlineHost::new(core), channel_options)
+                .context("channel host driver rejected its options")?;
+            Ok((driver, port, recording.size_guard))
         })();
 
-        let (mut driver, port) = match build {
+        let (mut driver, port, size_guard) = match build {
             Ok(parts) => parts,
             Err(error) => {
                 // Report before returning, or the caller blocks on a rendezvous
@@ -296,9 +430,18 @@ impl HostThread {
         // the driver only ever compares and orders these, so an arbitrary epoch
         // is fine as long as it never goes backwards.
         let epoch = Instant::now();
-        let run = match driver.run(|| {
+        let now = || {
             ManualInstant::from_nanos(u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX))
-        }) {
+        };
+        let driven = match size_guard {
+            Some(mut guard) => driver.run_with_shutdown_monitor(
+                now,
+                RecordingSizeGuard::POLL_INTERVAL,
+                |tick| guard.live_stop(tick),
+            ),
+            None => driver.run(now),
+        };
+        let run = match driven {
             Ok(run) => run,
             Err(error) => {
                 // This thread gives up on the host here. Publish that as a terminal fault first:
@@ -404,10 +547,16 @@ fn drive_bootstrap(
     core: &mut HostCore,
     ticks: u64,
     requirement: ShutdownCommitRequirement,
+    mut size_guard: Option<&mut RecordingSizeGuard>,
 ) -> Result<()> {
     let mut port = core.local_port();
     for step in 1..=ticks {
         let before_tick = core.world().tick().0;
+        if let Some(guard) = size_guard.as_deref_mut()
+            && let Some(reason) = guard.reached(before_tick)?
+        {
+            anyhow::bail!("{reason}; stopped before completing the requested bootstrap");
+        }
         let sequence = before_tick
             .checked_add(1)
             .context("owner bootstrap or continuation tick sequence overflowed")?;
@@ -585,6 +734,43 @@ mod tests {
             Box::new(NullPersistence),
         )
         .expect("deterministic test world")
+    }
+
+    #[test]
+    fn recording_guard_stops_a_paused_native_owner_and_retains_measurement_failures() -> Result<()> {
+        for fail_measurement in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let database = directory.path().join("live.sqlite");
+            std::fs::write(&database, [0; 12])?;
+            let mut guard = RecordingSizeGuard::new(database, NonZeroU64::new(20).unwrap());
+            assert!(guard.reached(0)?.is_none());
+            let (world, persistence) = world_and_session();
+            let host = HostThread::spawn_recorded(
+                HostSessionId::new(0x325), world, persistence, Box::new(VolatileJournal::default()),
+                HostCoreOptions {
+                    initial_playback: PlaybackSnapshot { paused: true, speed_multiplier: 1.0 },
+                    ..Default::default()
+                },
+                ChannelHostOptions::default(), HostBootstrap::default(),
+                HostRecordingOptions { origin_writer: None, size_guard: Some(guard.clone()) },
+            )?;
+            let port = host.port();
+            let wal = directory.path().join("live.sqlite-wal");
+            if fail_measurement {
+                std::fs::create_dir(wal)?;
+            } else {
+                std::fs::write(wal, [0; 8])?;
+            }
+            guard.enable_live();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while port.snapshot_hub().latest().lifecycle != scriptbots_runtime::HostLifecycle::Stopped {
+                assert!(Instant::now() < deadline, "native owner did not drain on recording limit");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(host.join()?.snapshot.world.tick, 0);
+            assert_eq!(guard.measurement_result().is_err(), fail_measurement);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1041,6 +1227,89 @@ mod tests {
             scriptbots_runtime::HostLifecycle::Stopped
         );
         assert!(receipt.run.drives > 0);
+    }
+
+    /// No batch reaches admission, so an adapter's accepted-receipt timeout
+    /// cannot protect this boundary. The native owner must bound its own wait.
+    struct FullJournal;
+
+    impl JournalPort for FullJournal {
+        fn try_admit(
+            &mut self,
+            batch: &std::sync::Arc<scriptbots_runtime::JournalBatch>,
+        ) -> scriptbots_runtime::JournalAdmission {
+            scriptbots_runtime::JournalAdmission::Full {
+                batch_id: batch.id(),
+                capacity: 1,
+            }
+        }
+
+        fn poll_receipts(&mut self, _limit: usize) -> Vec<scriptbots_runtime::JournalReceipt> {
+            Vec::new()
+        }
+
+        fn shutdown_commit_requirement(&self) -> ShutdownCommitRequirement {
+            ShutdownCommitRequirement::CommittedVolatile
+        }
+    }
+
+    #[test]
+    fn pre_admission_journal_stall_faults_the_owner_without_claiming_commitment() {
+        let (world, persistence) = world_and_session();
+        let host = HostThread::spawn(
+            HostSessionId::new(85),
+            world,
+            persistence,
+            Box::new(FullJournal),
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                ..HostCoreOptions::default()
+            },
+            ChannelHostOptions {
+                journal_stall_timeout: Some(Duration::from_millis(50)),
+                maintenance_period: Duration::from_millis(5),
+                ..ChannelHostOptions::default()
+            },
+        )
+        .expect("paused owner starts before any journal work");
+        let mut port = host.port();
+        let command_id = CommandId::new(86);
+        port.submit(CommandEnvelope::new(command_id, HostCommand::Pause))
+            .expect("command reaches the real owner admission boundary");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !host.handle.is_finished() && Instant::now() < deadline {
+            std::thread::park_timeout(Duration::from_millis(2));
+        }
+        assert!(
+            host.handle.is_finished(),
+            "the live owner must terminate even though no adapter receipt can time out"
+        );
+        let snapshot = port
+            .snapshot_after(None)
+            .expect("last published owner evidence")
+            .expect("the final snapshot remains visible after owner exit");
+        let Some(HostFault::Journal { failure, .. }) = snapshot.health.fault() else {
+            panic!("expected the owner journal fault: {:?}", snapshot.health);
+        };
+        assert_eq!(failure.code, "journal_stalled");
+        assert_eq!(snapshot.world.tick, 0);
+        let status = port
+            .command_status(command_id)
+            .expect("known command status remains queryable")
+            .expect("original admitted command remains on the bounded status board");
+        assert_eq!(status.journal(), &JournalState::Pending);
+        drop(port);
+        let error = host.join().expect_err("a stalled journal is a failed run");
+        let fault = error
+            .downcast_ref::<HostThreadFaultError>()
+            .expect("the application retains the typed owner failure and observations");
+        assert_eq!(fault.receipt.run.outcome, ChannelRunOutcome::Faulted);
+        assert_eq!(fault.receipt.snapshot.world.tick, 0);
+        assert_eq!(fault.receipt.required_persistence_tick, None);
     }
 
     /// A sink that refuses every batch, as storage refuses one over its size budget.

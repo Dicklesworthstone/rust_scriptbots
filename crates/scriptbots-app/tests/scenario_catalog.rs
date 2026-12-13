@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use scriptbots_app::precedence::{ConfigLayerKind, ConfigLayerStatement, resolve_config_layers};
+use scriptbots_app::terminal::MAX_HEADLESS_FRAMES;
 use scriptbots_app::{ScenarioDocumentV1, ScenarioEnvelopeV1};
 use scriptbots_core::ScriptBotsConfig;
 
-const CATALOG: [&str; 7] = [
+const CATALOG: [&str; 8] = [
     "meadow",
+    "evolution_meadow_v1",
     "food_funded_meadow_v1",
     "drought_recovery",
     "predator_prey",
@@ -45,6 +47,7 @@ fn run_dir(label: &str) -> PathBuf {
 
 #[derive(Debug, serde::Deserialize)]
 struct HeadlessSummaryDto {
+    frame_count: usize,
     final_agent_count: usize,
     total_births: usize,
     total_deaths: usize,
@@ -66,7 +69,7 @@ struct CohortRun {
 fn launch_scenario(
     document_path: &Path,
     seed: u64,
-    frames: u64,
+    ticks: u64,
     report_path: &Path,
 ) -> std::process::Output {
     let mut command = Command::new(binary());
@@ -78,7 +81,11 @@ fn launch_scenario(
         .env("SCRIPTBOTS_RNG_SEED", seed.to_string())
         .env("SCRIPTBOTS_MODE", "terminal")
         .env("SCRIPTBOTS_TERMINAL_HEADLESS", "1")
-        .env("SCRIPTBOTS_TERMINAL_HEADLESS_FRAMES", frames.to_string())
+        .env("SCRIPTBOTS_TERMINAL_HEADLESS_TICKS", ticks.to_string())
+        .env(
+            "SCRIPTBOTS_TERMINAL_HEADLESS_FRAMES",
+            ticks.min(MAX_HEADLESS_FRAMES as u64).to_string(),
+        )
         .env("SCRIPTBOTS_TERMINAL_HEADLESS_REPORT", report_path)
         .env("SCRIPTBOTS_CONTROL_REST_ENABLED", "0")
         .env("SCRIPTBOTS_CONTROL_MCP", "disabled")
@@ -95,28 +102,10 @@ fn launch_scenario(
     command.output().expect("the app binary runs")
 }
 
-fn parse_digest(stdout: &str, stderr: &str) -> String {
-    for line in stderr.lines().chain(stdout.lines()) {
-        if let Some(index) = line.find("world_digest=") {
-            let raw = &line[index + "world_digest=".len()..];
-            let token = raw
-                .split_whitespace()
-                .next()
-                .expect("digest token")
-                .trim_matches('"')
-                .trim_matches(',');
-            return token.to_owned();
-        }
-    }
-    panic!(
-        "no world digest found in run output:\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}"
-    );
-}
-
-fn run_cohort(document_path: &Path, seed: u64, frames: u64) -> CohortRun {
+fn run_cohort(document_path: &Path, seed: u64, ticks: u64) -> CohortRun {
     let dir = run_dir(&format!("s{seed}"));
     let report_path = dir.join("report.json");
-    let output = launch_scenario(document_path, seed, frames, &report_path);
+    let output = launch_scenario(document_path, seed, ticks, &report_path);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     eprintln!(
@@ -132,10 +121,16 @@ fn run_cohort(document_path: &Path, seed: u64, frames: u64) -> CohortRun {
     let report: HeadlessReportDto =
         serde_json::from_slice(&std::fs::read(&report_path).expect("headless report exists"))
             .expect("headless report parses");
-    let world_digest = match report.summary.world_digest.clone() {
-        Some(d) => d,
-        None => parse_digest(&stdout, &stderr),
-    };
+    assert_eq!(
+        report.summary.frame_count,
+        ticks.min(MAX_HEADLESS_FRAMES as u64) as usize,
+        "the requested capture budget is distinct from the complete scientific horizon"
+    );
+    let world_digest = report
+        .summary
+        .world_digest
+        .clone()
+        .expect("the completed report must contain its final scientific digest");
     let _ = std::fs::remove_dir_all(&dir);
     CohortRun {
         summary: report.summary,
@@ -183,6 +178,66 @@ fn assert_envelope(id: &str, seed: u64, envelope: &ScenarioEnvelopeV1, run: &Coh
             run.summary.total_spike_hits
         );
     }
+}
+
+fn launch_renderless(
+    scenario: &Path,
+    seed: u64,
+    ticks: u64,
+    output: &Path,
+) -> std::process::Output {
+    Command::new(binary())
+        .args(["evolve", "--scenario"])
+        .arg(scenario)
+        .args(["--threads", "2", "--rng-seed", &seed.to_string()])
+        .args(["--ticks", &ticks.to_string(), "--output"])
+        .arg(output)
+        .output()
+        .expect("renderless scenario runs")
+}
+
+#[test]
+fn renderless_scenario_saves_the_same_drought_boundary_as_the_terminal() {
+    let scenario = catalog_dir().join("drought_recovery.scenario.toml");
+    let seed = 42;
+    let ticks = 300;
+    let directory = tempfile::tempdir().expect("independent checkpoint directory");
+    let cut = directory.path().join("restored-meadow.sbworld");
+
+    let invalid = launch_renderless(&scenario, seed, 220, &cut);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("the patch at tick 220"));
+    assert!(
+        !cut.exists(),
+        "an omitted scheduled patch must leave no cut"
+    );
+
+    let result = launch_renderless(&scenario, seed, ticks, &cut);
+    assert!(
+        result.status.success(),
+        "renderless run failed: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&result.stdout).expect("summary");
+    let bytes = std::fs::read(&cut).expect("portable cut exists");
+    let checkpoint =
+        scriptbots_core::WorldCheckpointV1::decode(&bytes).expect("the published cut validates");
+    assert_eq!(checkpoint.config().persistence_interval, 0);
+
+    let terminal = run_cohort(&scenario, seed, ticks);
+    assert_eq!(summary["start_tick"], 0);
+    assert_eq!(summary["end_tick"], ticks);
+    assert_eq!(summary["seed"], seed);
+    assert_eq!(summary["final_digest"], terminal.world_digest);
+    assert_eq!(summary["living"], terminal.summary.final_agent_count);
+    assert_eq!(summary["births"], terminal.summary.total_births);
+    assert_eq!(summary["deaths"], terminal.summary.total_deaths);
+    assert_eq!(summary["spike_hits"], terminal.summary.total_spike_hits);
+
+    let duplicate = launch_renderless(&scenario, seed + 1, ticks, &cut);
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("world output already exists"));
+    assert_eq!(std::fs::read(&cut).expect("original cut remains"), bytes);
 }
 
 #[test]

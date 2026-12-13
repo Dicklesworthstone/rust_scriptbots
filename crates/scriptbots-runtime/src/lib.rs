@@ -93,6 +93,10 @@ pub mod lab_guide;
 pub mod lab_workflows;
 pub mod migrator;
 pub mod native;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native_preferences;
+pub mod observatory;
+pub mod portable_replay;
 pub mod remote;
 pub mod remote_subscription;
 
@@ -580,6 +584,25 @@ pub struct SnapshotBuildStats {
     pub total_payload_capacity_bytes: usize,
 }
 
+/// UTF-8 byte ceiling for the owner's exact automatic-pause diagnosis.
+pub const MAX_AUTO_PAUSE_REASON_BYTES: usize = 512;
+
+fn deserialize_auto_pause_reason<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let reason = Option::<String>::deserialize(deserializer)?;
+    if reason
+        .as_ref()
+        .is_some_and(|value| value.is_empty() || value.len() > MAX_AUTO_PAUSE_REASON_BYTES)
+    {
+        return Err(serde::de::Error::custom(format!(
+            "automatic-pause reason must contain 1..={MAX_AUTO_PAUSE_REASON_BYTES} UTF-8 bytes"
+        )));
+    }
+    Ok(reason)
+}
+
 /// Immutable renderer-neutral publication from the sole-owner host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenderSnapshot {
@@ -591,6 +614,13 @@ pub struct RenderSnapshot {
     pub revisions: HostRevisions,
     /// Playback state captured at this boundary.
     pub playback: PlaybackSnapshot,
+    /// Exact owner-latched automatic-pause reason for this completed, stopped boundary.
+    ///
+    /// Manual pauses, explicit steps and faults do not invent a trigger. The field is
+    /// required in serialized snapshots, including an explicit `null` when absent.
+    /// Host checkpoint codec 6 validates it against the retained latch and summary.
+    #[serde(deserialize_with = "deserialize_auto_pause_reason")]
+    pub auto_pause_reason: Option<String>,
     /// Host lifecycle captured at this boundary.
     pub lifecycle: HostLifecycle,
     /// Queryable health captured at this boundary.
@@ -3862,11 +3892,14 @@ pub enum HostFault {
         /// Human-readable diagnostic detail.
         message: String,
     },
-    /// An accepted journal batch later failed.
+    /// A journal failure or unresolved commitment prevents the host from continuing.
+    ///
+    /// A host deadline does not establish whether an external write committed and
+    /// does not turn its pending command/event journal states into failed receipts.
     Journal {
-        /// Stable failed batch identity.
+        /// Stable affected batch identity, including pre-admission retained work.
         batch_id: JournalBatchId,
-        /// Typed journal failure detail.
+        /// Typed journal failure or unresolved-commitment detail.
         failure: JournalFailure,
     },
     /// The host detected an internal protocol invariant violation.
@@ -5364,7 +5397,7 @@ pub enum HostAccessError {
         /// Maximum number of returned pre-admission statuses awaiting journal admission.
         capacity: usize,
     },
-    /// The ordered shutdown barrier closed the command-evidence ingress path.
+    /// Ordered shutdown or a terminal journal deadline closed command-evidence ingress.
     #[error("command evidence ingress is closed while host lifecycle is {lifecycle:?}")]
     CommandEvidenceClosed {
         /// Lifecycle observed when the caller attempted submission.
@@ -6242,6 +6275,7 @@ mod tests {
                 config: ConfigRevision::new(2),
             },
             playback: PlaybackSnapshot::default(),
+            auto_pause_reason: None,
             lifecycle: HostLifecycle::Running,
             health: HostHealth::Healthy,
             command_queue_depth: 0,
@@ -8188,6 +8222,7 @@ mod tests {
                 revision,
                 revisions: self.revisions,
                 playback: self.playback,
+                auto_pause_reason: None,
                 lifecycle: self.lifecycle,
                 health: HostHealth::Healthy,
                 command_queue_depth: self.queue.len(),
