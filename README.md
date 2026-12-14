@@ -930,6 +930,10 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
    file does not turn them into a complete durable event history. Inputs are bounded
    to 256 MiB and 64 islands, with at most 10 million aggregate island transitions
    per invocation. Deterministic comparisons remain within the same executable lane.
+   Recording-disabled islands can also checkpoint immediately after migration:
+   pending arrivals and their genome declarations are retained and reported exactly
+   once at the next scientific boundary. Capturing this cut does not advance islands
+   or issue replacement commands.
 
    At the runtime API, transient journal-capacity pressure during a migration
    preserves the frozen plan, completed transfers and current command identity.

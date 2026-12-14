@@ -359,17 +359,26 @@ impl WorldHostCheckpointV1 {
             self.pending_genomes.len(),
             MAX_CHECKPOINT_AGENTS,
         )?;
+        let pending_origins = &world.state.pending_birth_records;
         if world.tick() != Tick::zero()
-            && (!world.state.pending_birth_records.is_empty() || !self.pending_genomes.is_empty())
+            && (!pending_origins.is_empty() || !self.pending_genomes.is_empty())
+            && (self.config.persistence_interval != 0
+                || self.persistence_boundary
+                    != (PersistenceBoundaryStatus::Open { tick: world.tick() })
+                || self.reported_lifecycle_records != (0, 0)
+                || pending_origins
+                    .iter()
+                    .any(|record| record.origin != BirthOrigin::Injected))
         {
             return contract_error(
                 "host.pending_genomes",
-                "only initial founder records may precede the first owner boundary",
+                "after tick zero only unreported injected arrivals at an open disabled-recording boundary may remain pending",
             );
         }
-        let founders: BTreeSet<_> = world
-            .state
-            .pending_birth_records
+        // The science component already binds each origin to the current tick and exact live
+        // identity. Preserve its matching genome declaration until the next owner step reports
+        // that arrival; recording-disabled worlds cannot settle it by flushing persistence.
+        let origins: BTreeSet<_> = pending_origins
             .iter()
             .map(|record| record.agent_uid)
             .collect();
@@ -379,7 +388,7 @@ impl WorldHostCheckpointV1 {
             .iter()
             .filter_map(|agent| match &agent.brain {
                 AgentBrainCheckpointV1::Protocol { genome, .. }
-                    if founders.contains(&agent.identity.uid) =>
+                    if origins.contains(&agent.identity.uid) =>
                 {
                     Some((agent.identity.uid, genome))
                 }
@@ -389,14 +398,14 @@ impl WorldHostCheckpointV1 {
         let mut observed = BTreeSet::new();
         if self.pending_genomes.len() != expected.len()
             || self.pending_genomes.iter().any(|record| {
-                record.created_at_tick != Tick::zero()
+                record.created_at_tick != world.tick()
                     || expected.get(&record.agent_uid).copied() != Some(&record.envelope)
                     || !observed.insert(record.agent_uid)
             })
         {
             return contract_error(
                 "host.pending_genomes",
-                "founder declarations must exactly match the retained origin records and genomes",
+                "pending genome declarations must exactly match the current-boundary origin records and live genomes",
             );
         }
         Ok(())
@@ -1486,6 +1495,7 @@ impl WorldState {
     ) -> Result<WorldHostCheckpointV1, WorldCheckpointError> {
         self.ensure_checkpoint_has_no_deferred_host_output()?;
         if (self.tick != Tick::zero()
+            && self.config.persistence_interval != 0
             && (!self.pending_birth_records.is_empty() || !self.pending_genomes.is_empty()))
             || !self.narrative.pending_persistence().is_empty()
             || self.replay_interactions_observed_pending != 0
@@ -3501,7 +3511,7 @@ where
 {
     deserialize_bounded_vec::<D, PersistedGenome, MAX_CHECKPOINT_AGENTS>(
         deserializer,
-        "checkpoint pending founder genomes",
+        "checkpoint pending origin genomes",
     )
 }
 
@@ -3759,6 +3769,218 @@ mod tests {
         let mut registry = BrainRegistry::new();
         assert_eq!(register_checkpoint_family(&mut registry), 0);
         registry
+    }
+
+    fn world_with_pending_host_arrival(protocol_bound: bool) -> (WorldState, AgentUid) {
+        let config = ScriptBotsConfig {
+            reproduction_energy_threshold: f32::MAX,
+            ..checkpoint_config()
+        };
+        let mut world = WorldState::new(config.clone()).unwrap();
+        let key = world
+            .register_brain_family(
+                CHECKPOINT_KIND,
+                boxed_fixture_brain_family(CHECKPOINT_FAMILY_ID),
+            )
+            .unwrap();
+        let resident = world.try_spawn_agent(AgentData::default()).unwrap();
+        assert!(world.bind_agent_brain(resident, key).unwrap());
+        assert!(world.step_outcome().unwrap().fault.is_none());
+        assert!(world.pending_birth_records.is_empty());
+        assert!(world.pending_genomes.is_empty());
+
+        let mut donor = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(0xcafe),
+            ..config
+        })
+        .unwrap();
+        let donor_key = donor
+            .register_brain_family(
+                CHECKPOINT_KIND,
+                boxed_fixture_brain_family(CHECKPOINT_FAMILY_ID),
+            )
+            .unwrap();
+        let agent = donor
+            .try_spawn_agent(AgentData {
+                position: Position::new(65.0, 75.0),
+                ..AgentData::default()
+            })
+            .unwrap();
+        if protocol_bound {
+            assert!(donor.bind_agent_brain(agent, donor_key).unwrap());
+        }
+        let origin_uid = donor.agent_uid(agent).unwrap();
+        let arrival_uid = world
+            .immigrate(donor.emigrate(origin_uid).unwrap())
+            .unwrap();
+        assert_ne!(
+            arrival_uid, origin_uid,
+            "the destination assigns its own UID"
+        );
+        (world, arrival_uid)
+    }
+
+    #[test]
+    fn full_host_checkpoint_retains_pending_migration_arrivals_exactly_once() {
+        for protocol_bound in [false, true] {
+            let (mut original, arrival_uid) = world_with_pending_host_arrival(protocol_bound);
+            let arrivals = original.pending_birth_records.clone();
+            let genomes = original.pending_genomes.clone();
+            assert_eq!(arrivals.len(), 1);
+            assert_eq!(arrivals[0].agent_uid, arrival_uid);
+            assert_eq!(arrivals[0].tick, Tick(1));
+            assert_eq!(arrivals[0].origin, BirthOrigin::Injected);
+            assert_eq!(genomes.len(), usize::from(protocol_bound));
+            if protocol_bound {
+                assert_eq!(genomes[0].created_at_tick, Tick(1));
+                assert_eq!(genomes[0].envelope.provenance().created_at, Tick::zero());
+            }
+
+            let (science, companion) = original.capture_host_checkpoint_parts_v1().unwrap();
+            let science_wire = science.encode().unwrap();
+            let companion_wire = serde_json::to_vec(&companion).unwrap();
+            let decoded = WorldCheckpointV1::decode(&science_wire).unwrap();
+            let continuity = serde_json::from_slice(&companion_wire).unwrap();
+            let mut restored = WorldState::restore_host_checkpoint_v1(
+                &decoded,
+                &continuity,
+                prepared_checkpoint_registry(),
+            )
+            .unwrap();
+            assert_eq!(original.pending_birth_records, arrivals);
+            assert_eq!(restored.pending_birth_records, arrivals);
+            assert_eq!(original.pending_genomes, genomes);
+            assert_eq!(restored.pending_genomes, genomes);
+            assert_eq!(restored.reported_lifecycle_records, (0, 0));
+            assert_eq!(restored.persistence_discarded_records_at, Some(Tick(1)));
+            assert_protocol_state_equal(&original, &restored);
+            let (recaptured_science, recaptured_companion) =
+                restored.capture_host_checkpoint_parts_v1().unwrap();
+            assert_eq!(recaptured_science.encode().unwrap(), science_wire);
+            assert_eq!(
+                serde_json::to_vec(&recaptured_companion).unwrap(),
+                companion_wire
+            );
+
+            for expected_births in [arrivals, Vec::new()] {
+                let source = original.step_outcome().unwrap();
+                let continued = restored.step_outcome().unwrap();
+                assert!(source.fault.is_none());
+                assert!(continued.fault.is_none());
+                assert_eq!(source.outcome.births, expected_births);
+                assert_eq!(continued.outcome.births, expected_births);
+                assert_protocol_state_equal(&original, &restored);
+                assert_eq!(
+                    original.world_digest_v1().unwrap(),
+                    restored.world_digest_v1().unwrap()
+                );
+                assert!(restored.pending_birth_records.is_empty());
+                assert!(restored.pending_genomes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn pending_host_arrival_continuation_rejects_changed_genome_and_observation_state() {
+        let (world, arrival_uid) = world_with_pending_host_arrival(true);
+        let (science, companion) = world.capture_host_checkpoint_parts_v1().unwrap();
+        for defect in [
+            "missing genome",
+            "duplicate genome",
+            "unknown genome owner",
+            "stale genome tick",
+            "future genome tick",
+            "changed genome",
+            "already reported arrival",
+            "sealed boundary",
+            "recording enabled",
+        ] {
+            let mut changed = companion.clone();
+            match defect {
+                "missing genome" => changed.pending_genomes.clear(),
+                "duplicate genome" => {
+                    changed
+                        .pending_genomes
+                        .push(changed.pending_genomes[0].clone());
+                }
+                "unknown genome owner" => {
+                    changed.pending_genomes[0].agent_uid = AgentUid(arrival_uid.get() + 1);
+                }
+                "stale genome tick" => changed.pending_genomes[0].created_at_tick = Tick::zero(),
+                "future genome tick" => {
+                    changed.pending_genomes[0].created_at_tick = world.tick().next();
+                }
+                "changed genome" => {
+                    let genome = &changed.pending_genomes[0].envelope;
+                    let mut payload = genome.payload().to_vec();
+                    payload[0] ^= 1;
+                    changed.pending_genomes[0].envelope = BrainGenomeEnvelope::new(
+                        genome.family_id().clone(),
+                        genome.schema_version(),
+                        genome.codec_version(),
+                        payload,
+                        genome.provenance().clone(),
+                    )
+                    .unwrap();
+                }
+                "already reported arrival" => changed.reported_lifecycle_records.0 = 1,
+                "sealed boundary" => {
+                    changed.persistence_boundary =
+                        PersistenceBoundaryStatus::Sealed { tick: world.tick() };
+                }
+                "recording enabled" => {
+                    changed.config.persistence_interval = 1;
+                    changed.persistence_discarded_records_at = None;
+                }
+                _ => unreachable!(),
+            }
+            let wire = serde_json::to_vec(&changed).unwrap();
+            let decoded = serde_json::from_slice(&wire).unwrap();
+            assert!(
+                matches!(
+                    WorldState::restore_host_checkpoint_v1(
+                        &science,
+                        &decoded,
+                        prepared_checkpoint_registry()
+                    ),
+                    Err(WorldCheckpointError::Contract { ref path, .. })
+                        if path == "host.pending_genomes"
+                ),
+                "{defect}"
+            );
+        }
+        for tick in [Tick::zero(), world.tick().next()] {
+            let mut changed = science.clone();
+            changed.state.pending_birth_records[0].tick = tick;
+            assert!(matches!(
+                WorldCheckpointV1::decode(&encode_unvalidated_state(&changed.state)),
+                Err(WorldCheckpointError::Contract { ref path, .. })
+                    if path == "pending_birth_records[0].tick"
+            ));
+        }
+        assert_eq!(world.pending_birth_records.len(), 1);
+        assert_eq!(world.pending_genomes.len(), 1);
+        assert_eq!(world.reported_lifecycle_records, (0, 0));
+    }
+
+    #[test]
+    fn full_host_checkpoint_still_refuses_a_genome_rebind_without_a_pending_arrival() {
+        let (mut world, arrival_uid) = world_with_pending_host_arrival(true);
+        let boundary = world.step_outcome().unwrap();
+        assert!(boundary.fault.is_none());
+        assert_eq!(boundary.outcome.births.len(), 1);
+        assert!(world.pending_birth_records.is_empty());
+        let agent = agent_id_for_uid(&world, arrival_uid);
+        assert!(world.bind_agent_brain(agent, 0).unwrap());
+        assert_eq!(world.pending_genomes.len(), 1);
+        let genome = world.pending_genomes[0].clone();
+        assert!(matches!(
+            world.capture_host_checkpoint_parts_v1(),
+            Err(WorldCheckpointError::Contract { ref path, .. })
+                if path == "host.pending_genomes"
+        ));
+        assert_eq!(world.pending_genomes, vec![genome]);
+        assert!(world.pending_birth_records.is_empty());
     }
 
     #[test]

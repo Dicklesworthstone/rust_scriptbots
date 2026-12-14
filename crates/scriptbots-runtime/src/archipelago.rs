@@ -3256,6 +3256,112 @@ mod tests {
     }
 
     #[test]
+    fn archipelago_checkpoint_reports_migration_arrivals_once_across_repeated_handoffs() {
+        for start_tick in [0, 2] {
+            for protocol in [
+                MigrationProtocol::AbsoluteSharedV1,
+                MigrationProtocol::RelativeIslandV2,
+            ] {
+                let mut source = checkpoint_archipelago_at(true, start_tick);
+                source.migration_protocol = protocol;
+                let mut expected_arrivals: Vec<AppliedMigration> = Vec::new();
+                let mut observed_arrivals = 0;
+                for _ in 0..4 {
+                    let before_tick = source.barrier_tick();
+                    let before: Vec<_> = source
+                        .islands
+                        .iter()
+                        .map(|island| {
+                            (
+                                island.core.scientific_digest_v1().unwrap(),
+                                island.next_command_sequence,
+                            )
+                        })
+                        .collect();
+                    let checkpoint = source.checkpoint_v1().unwrap();
+                    assert_eq!(checkpoint.barrier_tick(), before_tick);
+                    assert_eq!(
+                        source
+                            .islands
+                            .iter()
+                            .map(|island| {
+                                (
+                                    island.core.scientific_digest_v1().unwrap(),
+                                    island.next_command_sequence,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        before,
+                        "capture must retain science and admit no replacement commands"
+                    );
+                    let wire = checkpoint.encode().unwrap();
+                    let decoded = ArchipelagoCheckpointV1::decode(&wire).unwrap();
+                    let mut restored =
+                        Archipelago::restore_checkpoint_v1(&decoded, |_| Ok(BrainRegistry::new()))
+                            .unwrap();
+                    assert_same_checkpoint_science(&source, &restored);
+                    let original_report = source.step_to_barrier().unwrap();
+                    let continued_report = restored.step_to_barrier().unwrap();
+                    assert_eq!(original_report.migration, continued_report.migration);
+                    assert_same_checkpoint_science(&source, &restored);
+                    for (original, continued) in source.islands.iter().zip(&restored.islands) {
+                        let read = |island: &Island| {
+                            let crate::EventPoll::Contiguous(page) = island
+                                .core
+                                .event_hub()
+                                .poll(crate::EventCursor::beginning(island.meta.session_id), 64)
+                                .unwrap()
+                            else {
+                                panic!("the retained island events must remain contiguous");
+                            };
+                            page
+                        };
+                        let page = read(original);
+                        assert_eq!(page, read(continued));
+                        let expected: Vec<_> = expected_arrivals
+                            .iter()
+                            .filter(|arrival| arrival.to.island == original.meta.id)
+                            .map(|arrival| arrival.to.uid)
+                            .collect();
+                        let first = page
+                            .events
+                            .iter()
+                            .find(|entry| entry.event.tick == before_tick.next())
+                            .unwrap();
+                        let births = first.event.boundary.births();
+                        assert_eq!(
+                            births
+                                .iter()
+                                .map(|record| record.agent_uid)
+                                .collect::<Vec<_>>(),
+                            expected
+                        );
+                        assert!(births.iter().all(|record| {
+                            record.tick == before_tick
+                                && record.origin == scriptbots_core::BirthOrigin::Injected
+                        }));
+                        let second = page
+                            .events
+                            .iter()
+                            .find(|entry| entry.event.tick == before_tick.next().next())
+                            .unwrap();
+                        assert!(second.event.boundary.births().is_empty());
+                        observed_arrivals += births.len();
+                    }
+                    expected_arrivals = original_report
+                        .migration
+                        .map_or_else(Vec::new, |migration| migration.moves);
+                    source = restored;
+                }
+                assert!(
+                    observed_arrivals > 0,
+                    "the handoffs must retain actual migrants"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn archipelago_checkpoint_rejects_inconsistent_union_before_registry_construction() {
         let mut source = checkpoint_archipelago(true);
         source.step_to_barrier().unwrap();

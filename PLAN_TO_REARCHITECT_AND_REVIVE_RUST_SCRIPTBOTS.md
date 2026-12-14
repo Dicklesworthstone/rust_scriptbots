@@ -9794,6 +9794,17 @@ bytes unchanged. The unchanged baseline DSR dependency fetch failed with ENOSPC
 before compilation; executor recovery then required reinstalling the toolchain.
 Candidate native/DSR acceptance remains open.]
 
+[Source implemented and independently reviewed — Codex, 2026-12-13,
+`bd-2z0.5.13`: full-host continuity now retains exact pending injected arrivals
+at the current open boundary when recording is disabled and no arrival has been
+reported. Protocol genome declarations must match the retained origins and live
+genomes exactly. Capture does not step or drain the owner; wire layout is unchanged.
+Regression source covers protocol-bound and unbound migrants, immediate round trips,
+first-boundary delivery exactly once, malformed origins/genomes, unrelated genome
+rebinds, and repeated island handoffs under both migration protocols from zero and
+prestepped starts. Native/DSR execution and the broader continuation qualification
+remain required.]
+
 **Status:** [Completed — `bd-2z0.5.2` ("Persist sequenced command status and domain event
 journals") is closed; the formerly pending centralized DSR union for the runtime lifecycle
 source (`211bfa2`) and V8/V9 storage projections (`ae8cea3`) is superseded by that close.
