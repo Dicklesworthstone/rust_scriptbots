@@ -8437,12 +8437,16 @@ mod tests {
     }
 
     fn continuation_world() -> WorldState {
+        continuation_world_with_interval(1)
+    }
+
+    fn continuation_world_with_interval(persistence_interval: u32) -> WorldState {
         let mut world = WorldState::new(ScriptBotsConfig {
             world_width: 200,
             world_height: 200,
             food_cell_size: 20,
             rng_seed: Some(0x5eed_cafe),
-            persistence_interval: 1,
+            persistence_interval,
             closed: true,
             population_spawn_interval: 0,
             reproduction_energy_threshold: f32::MAX,
@@ -8733,8 +8737,9 @@ mod tests {
 
     fn recovery_source(
         schedule: Vec<ScheduledConfigPatch>,
+        persistence_interval: u32,
     ) -> (HostCore, HostCheckpointV1, Rc<RefCell<RecoveryJournalState>>) {
-        let world = continuation_world();
+        let world = continuation_world_with_interval(persistence_interval);
         let cut = HostJournalCutV1 {
             session_id: HostSessionId::new(0xc0a5),
             last_journal_sequence: 0,
@@ -8764,11 +8769,13 @@ mod tests {
 
     #[test]
     fn paused_host_tail_recovery_replays_real_commands_and_exact_persistence_once() {
-        for schedule in [
-            Vec::new(),
-            vec![scheduled(1, 2, serde_json::json!({"food_max": 0.9}))],
+        for (persistence_interval, schedule) in [
+            (1, Vec::new()),
+            (1, vec![scheduled(1, 2, serde_json::json!({"food_max": 0.9}))]),
+            (5, Vec::new()),
+            (5, vec![scheduled(1, 2, serde_json::json!({"food_max": 0.9}))]),
         ] {
-            let (mut original, source, recorded) = recovery_source(schedule);
+            let (mut original, source, recorded) = recovery_source(schedule, persistence_interval);
             let mut config = original.world.config().clone();
             config.food_max = 0.63;
             let commands = [
@@ -8788,6 +8795,22 @@ mod tests {
                     100 + index as u64,
                 );
             }
+            if persistence_interval > 1 {
+                assert!(matches!(
+                    original.capture_host_checkpoint_v1(),
+                    Err(HostCheckpointError::World(
+                        scriptbots_core::WorldCheckpointError::DeferredHostOutput { .. }
+                            | scriptbots_core::WorldCheckpointError::PersistenceBoundary { .. }
+                    ))
+                ));
+                assert_eq!(original.persistence.last_admitted_tick(), Some(Tick::zero()));
+                assert!(
+                    recorded.borrow().batches[1..]
+                        .iter()
+                        .all(|batch| batch.persistence().is_none()),
+                    "science before the cadence must retain its exact unflushed rows"
+                );
+            }
             let flush = original.request_persistence_flush().unwrap();
             settle_continuation_command(
                 &mut original,
@@ -8801,7 +8824,22 @@ mod tests {
                 .map(|batch| batch.command_lifecycle().unwrap().clone())
                 .collect::<Vec<_>>();
             assert!(suffix.iter().any(|batch| batch.persistence().is_some()));
-            let world = source.restore_world(scriptbots_core::BrainRegistry::new()).unwrap();
+            if persistence_interval > 1 {
+                let tail = suffix
+                    .last()
+                    .unwrap()
+                    .persistence()
+                    .expect("the internal flush owns the real partial cadence tail");
+                assert_eq!(tail.summary.tick, Tick(2));
+                assert!(!tail.replay_events.is_empty());
+                assert!(tail.births.iter().any(|birth| {
+                    birth.origin == scriptbots_core::BirthOrigin::Injected
+                }));
+                assert_eq!(expected.persistence_last_admitted_tick(), Some(Tick(2)));
+            }
+            let world = source
+                .restore_world(scriptbots_core::BrainRegistry::new())
+                .unwrap();
             let (persistence, journal, verifier, calls) =
                 recovery_adapters(&world, source.journal_cut(), Some(suffix));
             let recovered = HostCore::recover_paused_checkpoint_tail_v1(
@@ -8816,37 +8854,110 @@ mod tests {
             .unwrap();
             assert!(verifier.borrow().expected.as_ref().unwrap().is_empty());
             assert!(!verifier.borrow().failed);
-            assert_eq!(*calls.lock().unwrap(), 0, "recovery must not write persistence again");
-            assert_eq!(recovered.world_checkpoint().encode().unwrap(), expected.world_checkpoint().encode().unwrap());
+            assert_eq!(
+                *calls.lock().unwrap(),
+                0,
+                "recovery must not write persistence again"
+            );
+            assert_eq!(
+                recovered.world_checkpoint().encode().unwrap(),
+                expected.world_checkpoint().encode().unwrap()
+            );
             assert_eq!(recovered.journal_cut(), expected.journal_cut());
             assert_eq!(recovered.state.revisions, expected.state.revisions);
             assert_eq!(recovered.state.playback, expected.state.playback);
             assert_eq!(recovered.state.next_admission, expected.state.next_admission);
-            assert_eq!(recovered.state.next_lifecycle_command_sequence, expected.state.next_lifecycle_command_sequence);
-            assert_eq!(recovered.state.persistence_last_admitted_tick, expected.state.persistence_last_admitted_tick);
+            assert_eq!(
+                recovered.state.next_lifecycle_command_sequence,
+                expected.state.next_lifecycle_command_sequence
+            );
+            assert_eq!(
+                recovered.state.persistence_last_admitted_tick,
+                expected.state.persistence_last_admitted_tick
+            );
             assert_eq!(recovered.remaining_schedule(), expected.remaining_schedule());
 
-            let world = recovered.restore_world(scriptbots_core::BrainRegistry::new()).unwrap();
-            let (persistence, journal, continued, _) = recovery_adapters(&world, recovered.journal_cut(), None);
+            let world = recovered
+                .restore_world(scriptbots_core::BrainRegistry::new())
+                .unwrap();
+            let (persistence, journal, continued, continued_calls) =
+                recovery_adapters(&world, recovered.journal_cut(), None);
             let mut restored = HostCore::restore_host_checkpoint_v1(
-                &recovered, world, persistence, journal, Some(resolve_test_schedule), ManualInstant::from_nanos(900),
-            ).unwrap();
+                &recovered,
+                world,
+                persistence,
+                journal,
+                Some(resolve_test_schedule),
+                ManualInstant::from_nanos(900),
+            )
+            .unwrap();
             let previous = lifecycles[0].envelope().clone();
             let retry = restored.local_port().submit(previous).unwrap();
             assert_eq!(retry.journal(), &JournalState::Durable);
             assert!(matches!(retry.application(), ApplicationState::Applied(_)));
-            assert!(continued.borrow().batches.is_empty(), "retry must not create another batch");
+            assert!(
+                continued.borrow().batches.is_empty(),
+                "retry must not create another batch"
+            );
             let next = CommandEnvelope::new(CommandId::new(200), HostCommand::Step);
             settle_continuation_command(&mut original, next.clone(), 900);
             settle_continuation_command(&mut restored, next, 900);
-            assert_eq!(restored.scientific_digest_v1().unwrap(), original.scientific_digest_v1().unwrap());
-            assert!(recovery_batches_match(continued.borrow().batches.last().unwrap(), recorded.borrow().batches.last().unwrap()));
+            assert_eq!(
+                restored.scientific_digest_v1().unwrap(),
+                original.scientific_digest_v1().unwrap()
+            );
+            assert!(recovery_batches_match(
+                continued.borrow().batches.last().unwrap(),
+                recorded.borrow().batches.last().unwrap()
+            ));
+
+            // A second real flush after resumption must allocate the original next
+            // lifecycle identity and, for interval five, drain a new partial tail once.
+            let original_flush = original.request_persistence_flush().unwrap();
+            let restored_flush = restored.request_persistence_flush().unwrap();
+            assert_eq!(original_flush.command_id(), restored_flush.command_id());
+            let flush = CommandEnvelope::new(
+                original_flush.command_id(),
+                HostCommand::FlushPersistence,
+            );
+            settle_continuation_command(&mut original, flush.clone(), 900);
+            settle_continuation_command(&mut restored, flush, 900);
+            assert!(recovery_batches_match(
+                continued.borrow().batches.last().unwrap(),
+                recorded.borrow().batches.last().unwrap()
+            ));
+            if persistence_interval > 1 {
+                assert_eq!(
+                    continued
+                        .borrow()
+                        .batches
+                        .last()
+                        .unwrap()
+                        .persistence()
+                        .expect("continued internal flush must persist the new partial tail")
+                        .summary
+                        .tick,
+                    Tick(3)
+                );
+            }
+            let resumed = restored.capture_host_checkpoint_v1().unwrap();
+            let uninterrupted = original.capture_host_checkpoint_v1().unwrap();
+            assert_eq!(resumed.journal_cut(), uninterrupted.journal_cut());
+            assert_eq!(
+                resumed.state.next_lifecycle_command_sequence,
+                uninterrupted.state.next_lifecycle_command_sequence
+            );
+            assert_eq!(
+                resumed.world_checkpoint().encode().unwrap(),
+                uninterrupted.world_checkpoint().encode().unwrap()
+            );
+            assert_eq!(*continued_calls.lock().unwrap(), 0);
         }
     }
 
     #[test]
     fn paused_host_tail_recovery_refuses_incomplete_nonserial_and_running_suffixes() {
-        let (mut original, source, recorded) = recovery_source(Vec::new());
+        let (mut original, source, recorded) = recovery_source(Vec::new(), 1);
         for id in [100, 101] {
             settle_continuation_command(
                 &mut original,

@@ -47917,6 +47917,15 @@ mod tests {
         session_id: HostSessionId,
         seed: u64,
     ) -> (StoragePipeline, HostCore, NullFrontend<LocalHostPort>) {
+        host_checkpoint_file_owner_with_interval(path, session_id, seed, 1)
+    }
+
+    fn host_checkpoint_file_owner_with_interval(
+        path: &str,
+        session_id: HostSessionId,
+        seed: u64,
+        persistence_interval: u32,
+    ) -> (StoragePipeline, HostCore, NullFrontend<LocalHostPort>) {
         let pipeline = StoragePipeline::create_unattributed_file(path)
             .expect("real file-backed host checkpoint worker");
         let (mut world, persistence) = WorldState::with_persistence(
@@ -47926,7 +47935,7 @@ mod tests {
                 food_cell_size: 16,
                 rng_seed: Some(seed),
                 closed: true,
-                persistence_interval: 1,
+                persistence_interval,
                 population_minimum: 0,
                 population_spawn_interval: 0,
                 reproduction_energy_threshold: f32::MAX,
@@ -48542,6 +48551,517 @@ mod tests {
             stored.durable_journal,
             before.overall
         );
+        Ok(())
+    }
+
+    fn apply_host_recovery_flush(
+        frontend: &mut NullFrontend<LocalHostPort>,
+        owner: &mut HostCore,
+        next_nanos: &mut u64,
+    ) -> CommandStatus {
+        for _ in 0..JOURNAL_WORKER_RETRY_LIMIT {
+            match owner.request_persistence_flush() {
+                Ok(admitted) => {
+                    let settled = drive_journal_command_to_terminal(
+                        frontend,
+                        owner,
+                        admitted.command_id(),
+                        next_nanos,
+                    );
+                    assert!(matches!(settled.application(), ApplicationState::Applied(_)));
+                    assert_eq!(settled.journal(), &JournalState::Durable);
+                    return settled;
+                }
+                Err(HostAccessError::CommandAuthorityLookup {
+                    failure:
+                        CommandAuthorityLookupFailure::Pending
+                        | CommandAuthorityLookupFailure::Busy
+                        | CommandAuthorityLookupFailure::Capacity { .. },
+                    ..
+                }) => {
+                    frontend
+                        .drive_at(owner, ManualInstant::from_nanos(*next_nanos))
+                        .expect("resolve actual durable lifecycle authority");
+                    *next_nanos = next_nanos.checked_add(1).expect("bounded manual clock");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("actual internal flush refused: {error}"),
+            }
+        }
+        panic!("internal flush authority did not settle within the journal poll bound");
+    }
+
+    struct HostRecoveryFixture {
+        path: String,
+        source: HostCheckpointReceipt,
+        head: scriptbots_runtime::HostCheckpointV1,
+    }
+
+    fn host_recovery_file_fixture(
+        label: &str,
+        with_suffix: bool,
+    ) -> Result<HostRecoveryFixture, Box<dyn std::error::Error>> {
+        let path = temp_db_path(label).to_string_lossy().into_owned();
+        let session = HostSessionId::new(0xc05f);
+        let (mut pipeline, mut owner, mut frontend) =
+            host_checkpoint_file_owner_with_interval(&path, session, 4246, 3);
+        let mut clock = 0;
+        apply_host_checkpoint_command(
+            &mut frontend,
+            &mut owner,
+            &CommandEnvelope::new(
+                CommandId::from_client_sequence(session.get(), 1),
+                HostCommand::Step,
+            ),
+            &mut clock,
+        );
+        apply_host_recovery_flush(&mut frontend, &mut owner, &mut clock);
+        let checkpoint = settled_file_host_checkpoint(&mut frontend, &mut owner, &mut clock);
+        assert_eq!(checkpoint.persistence_last_admitted_tick(), Some(Tick(1)));
+        let source = pipeline.checkpoint_writer().record_host(
+            "recovery-source",
+            &checkpoint,
+            &json!({"scope": "retained source"}),
+        )?;
+        if with_suffix {
+            for (index, command) in [
+                HostCommand::SetSpeed(2.0),
+                HostCommand::Step,
+                HostCommand::SetSpeed(0.5),
+                HostCommand::Step,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                apply_host_checkpoint_command(
+                    &mut frontend,
+                    &mut owner,
+                    &CommandEnvelope::new(
+                        CommandId::from_client_sequence(session.get(), u64::try_from(index)? + 2),
+                        command,
+                    ),
+                    &mut clock,
+                );
+                if index == 1 {
+                    assert_eq!(owner.world_tick(), Tick(2));
+                    assert!(
+                        owner.capture_host_checkpoint_v1().is_err(),
+                        "the partial cadence must contain actual unflushed scientific rows"
+                    );
+                    apply_host_recovery_flush(&mut frontend, &mut owner, &mut clock);
+                }
+            }
+        }
+        let head = settled_file_host_checkpoint(&mut frontend, &mut owner, &mut clock);
+        drop(frontend);
+        drop(owner);
+        pipeline.shutdown()?;
+        Ok(HostRecoveryFixture { path, source, head })
+    }
+
+    fn replay_host_recovery_fixture(
+        recovery: &HostCheckpointRecovery,
+    ) -> Result<scriptbots_runtime::HostCheckpointV1, Box<dyn std::error::Error>> {
+        let checkpoint = recovery.source_record().host_checkpoint()?;
+        let commands = recovery
+            .records
+            .iter()
+            .map(|record| {
+                record
+                    .command_lifecycle
+                    .clone()
+                    .expect("fixture suffix contains only actual owner commands")
+            })
+            .collect::<Vec<_>>();
+        let world = checkpoint.restore_world(host_checkpoint_brain_registry())?;
+        let persistence = world.bind_persistence(Box::new(recovery.persistence()))?;
+        let recovered = HostCore::recover_paused_checkpoint_tail_v1(
+            &checkpoint,
+            world,
+            persistence,
+            Box::new(recovery.journal()),
+            &commands,
+            recovery.expected_cut(),
+            None,
+        )?;
+        recovery.ensure_verified()?;
+        Ok(recovered)
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real partial-cadence replay proves immutable capture, canonical rows, and exact-cut publication"
+    )]
+    fn durable_host_recovery_verifies_partial_cadence_without_rewriting_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = host_recovery_file_fixture("host-recovery-verified-suffix", true)?;
+        let before = journal_database_snapshot(&fixture.path);
+        let before_bytes = fs::read(&fixture.path)?;
+        let reader = StorageReader::open_for_run(&fixture.path, fixture.source.run_id)?;
+        assert!(
+            reader
+                .host_checkpoint_recovery(
+                    &fixture.source.record,
+                    16,
+                    MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+                )
+                .is_err(),
+            "recovery requires an immutable finished-reader lease"
+        );
+        reader.close()?;
+        let reader =
+            StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
+        for (records, bytes) in [
+            (0, MAX_HOST_JOURNAL_ARCHIVE_BYTES),
+            (MAX_STORAGE_QUERY_PAGE + 1, MAX_HOST_JOURNAL_ARCHIVE_BYTES),
+            (16, 0),
+            (16, MAX_HOST_JOURNAL_ARCHIVE_BYTES + 1),
+            (1, MAX_HOST_JOURNAL_ARCHIVE_BYTES),
+            (16, 1),
+        ] {
+            assert!(
+                reader
+                    .host_checkpoint_recovery(&fixture.source.record, records, bytes)
+                    .is_err(),
+                "invalid or insufficient bounds must refuse before decoding the suffix"
+            );
+        }
+        let mut changed_source = fixture.source.record.clone();
+        let mut metadata: Value = serde_json::from_str(&changed_source.metadata_json)?;
+        metadata["scope"] = json!("changed requested source");
+        changed_source.metadata_json = metadata.to_string();
+        assert!(
+            reader
+                .host_checkpoint_recovery(
+                    &changed_source,
+                    16,
+                    MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+                )
+                .is_err()
+        );
+        let recovery = reader.host_checkpoint_recovery(
+            &fixture.source.record,
+            16,
+            MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+        )?;
+        assert_eq!(recovery.source_record(), &fixture.source.record);
+        assert_eq!(recovery.expected_cut(), fixture.head.journal_cut());
+        assert_eq!(recovery.records.len(), 5);
+        let flush = recovery
+            .records
+            .iter()
+            .find(|record| {
+                record.command_lifecycle.as_ref().is_some_and(|lifecycle| {
+                    matches!(&lifecycle.envelope().command, HostCommand::FlushPersistence)
+                        && record.applied.tick == Tick(2)
+                })
+            })
+            .expect("the suffix retains its actual internal partial-cadence flush");
+        let identity = recovery
+            .journal
+            .binding
+            .archives
+            .iter()
+            .find(|archive| archive.batch_id == flush.batch_id)
+            .expect("flush archive identity");
+        assert!(identity.linked_persistence.is_some());
+        let payload: String = reader
+            .finished_connection()?
+            .query_row_with_params(
+                "SELECT payload_json FROM host_journal_archive
+                 WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3",
+                &[
+                    sqlite_run_id(fixture.source.run_id),
+                    encode_journal_u64(flush.batch_id.session_id().get()).into(),
+                    encode_journal_u64(flush.batch_id.sequence()).into(),
+                ],
+            )?
+            .get_typed(0)?;
+        let mut archive = HostJournalArchive::decode(
+            &payload,
+            &identity.payload_digest,
+            fixture.source.run_id,
+            flush.batch_id,
+            MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+        )?;
+        let persisted = archive.take_persistence().expect("actual partial flush rows");
+        assert!(persisted.ticks.iter().any(|tick| tick.tick == 2));
+        assert!(!persisted.agents.is_empty());
+        assert!(recovery.ensure_verified().is_err());
+        assert!(
+            StoragePipeline::recover_verified_host(&fixture.path, &recovery).is_err(),
+            "an unverified suffix must never acquire writable recovery authority"
+        );
+        let rebuilt = replay_host_recovery_fixture(&recovery)?;
+        assert_eq!(
+            rebuilt.world_checkpoint().encode()?,
+            fixture.head.world_checkpoint().encode()?
+        );
+        assert_eq!(rebuilt.journal_cut(), fixture.head.journal_cut());
+        assert_eq!(rebuilt.step_traces(), fixture.head.step_traces());
+        assert_eq!(rebuilt.playback(), fixture.head.playback());
+        assert_eq!(
+            rebuilt.persistence_last_admitted_tick(),
+            fixture.head.persistence_last_admitted_tick()
+        );
+        assert_eq!(reader.load_checkpoints()?, vec![fixture.source.record.clone()]);
+        assert_eq!(journal_database_snapshot(&fixture.path), before);
+        assert_eq!(
+            fs::read(&fixture.path)?,
+            before_bytes,
+            "read-only replay must not rewrite archived persistence or command authority"
+        );
+        reader.close()?;
+
+        let mut pipeline = StoragePipeline::recover_verified_host(&fixture.path, &recovery)?;
+        assert!(
+            pipeline
+                .continue_journal_port(&fixture.source.record, Default::default())
+                .is_err(),
+            "the original exact-cut continuation gate must still refuse a stale source"
+        );
+        assert!(
+            pipeline
+                .checkpoint_writer()
+                .record_recovered_host(
+                    &recovery,
+                    &fixture.source.record.checkpoint_id,
+                    &rebuilt,
+                    &json!({}),
+                )
+                .is_err(),
+            "the retained source cannot be replaced"
+        );
+        let receipt = pipeline.checkpoint_writer().record_recovered_host(
+            &recovery,
+            "recovered-head",
+            &rebuilt,
+            &json!({"scope": "verified suffix"}),
+        )?;
+        assert_eq!(
+            receipt.record.host_checkpoint()?.encode()?,
+            rebuilt.encode()?
+        );
+        assert_eq!(
+            receipt.record.checkpoint_ordinal,
+            fixture.source.record.checkpoint_ordinal + 1
+        );
+        let journal = pipeline.continue_journal_port(&receipt.record, Default::default())?;
+        assert_eq!(journal.continuation_cut(), Some(rebuilt.journal_cut()));
+        drop(journal);
+        pipeline.shutdown()?;
+        assert_eq!(journal_database_snapshot(&fixture.path), before);
+        let reader =
+            StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
+        assert_eq!(
+            reader.load_checkpoints()?,
+            vec![fixture.source.record, receipt.record]
+        );
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn durable_host_recovery_empty_suffix_reuses_the_exact_source_without_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = host_recovery_file_fixture("host-recovery-empty-suffix", false)?;
+        let before = journal_database_snapshot(&fixture.path);
+        let reader =
+            StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
+        let recovery = reader.host_checkpoint_recovery(
+            &fixture.source.record,
+            1,
+            MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+        )?;
+        assert!(recovery.records.is_empty());
+        recovery.ensure_verified()?;
+        assert_eq!(recovery.expected_cut(), fixture.head.journal_cut());
+        assert_eq!(
+            recovery.journal().continuation_cut(),
+            Some(fixture.head.journal_cut())
+        );
+        reader.close()?;
+        let mut pipeline = StoragePipeline::recover_verified_host(&fixture.path, &recovery)?;
+        let journal =
+            pipeline.continue_journal_port(&fixture.source.record, Default::default())?;
+        assert_eq!(journal.continuation_cut(), Some(fixture.head.journal_cut()));
+        drop(journal);
+        pipeline.shutdown()?;
+        assert_eq!(journal_database_snapshot(&fixture.path), before);
+        let reader =
+            StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
+        assert_eq!(reader.load_checkpoints()?, vec![fixture.source.record]);
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn durable_host_recovery_rechecks_source_and_archive_bytes_before_writable_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for change_archive in [false, true] {
+            let fixture = host_recovery_file_fixture(
+                if change_archive {
+                    "host-recovery-changed-archive"
+                } else {
+                    "host-recovery-changed-source"
+                },
+                true,
+            )?;
+            let reader =
+                StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
+            let recovery = reader.host_checkpoint_recovery(
+                &fixture.source.record,
+                16,
+                MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+            )?;
+            replay_host_recovery_fixture(&recovery)?;
+            reader.close()?;
+            let connection = Connection::open_existing(&fixture.path)?;
+            let changed = if change_archive {
+                let session = encode_journal_u64(fixture.head.journal_cut().session_id.get());
+                let source_cut = fixture.source.record.host_checkpoint()?.journal_cut();
+                let sequence = encode_journal_u64(source_cut.last_journal_sequence + 1);
+                let payload: String = connection
+                    .query_row_with_params(
+                        "SELECT payload_json FROM host_journal_archive
+                         WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3",
+                        &[
+                            sqlite_run_id(fixture.source.run_id),
+                            session.as_str().into(),
+                            sequence.as_str().into(),
+                        ],
+                    )?
+                    .get_typed(0)?;
+                assert!(payload.starts_with('{'));
+                let mut changed_payload = payload.clone();
+                changed_payload.replace_range(..1, "[");
+                assert_eq!(changed_payload.len(), payload.len());
+                connection.execute_with_params(
+                    "UPDATE host_journal_archive SET payload_json = ?4
+                     WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence = ?3",
+                    &[
+                        sqlite_run_id(fixture.source.run_id),
+                        session.as_str().into(),
+                        sequence.as_str().into(),
+                        changed_payload.as_str().into(),
+                    ],
+                )?
+            } else {
+                let mut metadata: Value =
+                    serde_json::from_str(&fixture.source.record.metadata_json)?;
+                metadata["scope"] = json!("changed during the reader/writer lease gap");
+                let changed_metadata = metadata.to_string();
+                connection.execute_with_params(
+                    "UPDATE checkpoints SET metadata_json = ?3
+                     WHERE run_id = ?1 AND checkpoint_id = ?2",
+                    &[
+                        sqlite_run_id(fixture.source.run_id),
+                        fixture.source.record.checkpoint_id.as_str().into(),
+                        changed_metadata.as_str().into(),
+                    ],
+                )?
+            };
+            assert_eq!(changed, 1, "the negative must alter its exact retained row");
+            connection.close_without_checkpoint()?;
+            let before_bytes = fs::read(&fixture.path)?;
+            let before = journal_database_snapshot(&fixture.path);
+            let error = match StoragePipeline::recover_verified_host(&fixture.path, &recovery) {
+                Ok(mut unexpected) => {
+                    unexpected.shutdown()?;
+                    panic!("changed recovery proof unexpectedly opened a writable pipeline");
+                }
+                Err(error) => error,
+            };
+            if change_archive {
+                assert!(
+                    error.to_string().contains("payload_digest"),
+                    "equal-length archive corruption must be re-decoded, not trusted by metadata"
+                );
+            } else {
+                assert!(
+                    error.to_string().contains("exact source checkpoint row changed"),
+                    "the original source must remain bound across the reader/writer lease gap"
+                );
+            }
+            assert_eq!(journal_database_snapshot(&fixture.path), before);
+            assert_eq!(
+                fs::read(&fixture.path)?,
+                before_bytes,
+                "stale proof refusal must precede writable recovery and checkpoint insertion"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn durable_host_recovery_refuses_a_new_same_tick_head_without_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = host_recovery_file_fixture("host-recovery-changed-head", true)?;
+        let reader =
+            StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
+        let recovery = reader.host_checkpoint_recovery(
+            &fixture.source.record,
+            16,
+            MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+        )?;
+        replay_host_recovery_fixture(&recovery)?;
+        reader.close()?;
+
+        let mut concurrent =
+            StoragePipeline::recover_existing_run(&fixture.path, fixture.source.run_id)?;
+        let receipt = concurrent.checkpoint_writer().record_host(
+            "concurrent-head",
+            &fixture.head,
+            &json!({}),
+        )?;
+        let journal = concurrent.continue_journal_port(&receipt.record, Default::default())?;
+        let world = fixture.head.restore_world(host_checkpoint_brain_registry())?;
+        let persistence = world.bind_persistence(Box::new(concurrent.sink()))?;
+        let mut owner = HostCore::restore_host_checkpoint_v1(
+            &fixture.head,
+            world,
+            persistence,
+            Box::new(journal),
+            None,
+            ManualInstant::from_nanos(0),
+        )?;
+        let mut frontend = NullFrontend::new(owner.local_port(), 0xc05f);
+        let mut clock = 0;
+        apply_host_checkpoint_command(
+            &mut frontend,
+            &mut owner,
+            &CommandEnvelope::new(
+                CommandId::from_client_sequence(0xc05f, 6),
+                HostCommand::Pause,
+            ),
+            &mut clock,
+        );
+        let advanced = settled_file_host_checkpoint(&mut frontend, &mut owner, &mut clock);
+        assert_eq!(advanced.tick(), fixture.head.tick());
+        assert_eq!(
+            advanced.journal_cut().last_scientific_event_sequence,
+            fixture.head.journal_cut().last_scientific_event_sequence
+        );
+        assert_eq!(
+            advanced.journal_cut().last_journal_sequence,
+            fixture.head.journal_cut().last_journal_sequence + 1
+        );
+        drop(frontend);
+        drop(owner);
+        concurrent.shutdown()?;
+        let before = journal_database_snapshot(&fixture.path);
+        let before_bytes = fs::read(&fixture.path)?;
+        let error = match StoragePipeline::recover_verified_host(&fixture.path, &recovery) {
+            Ok(mut unexpected) => {
+                unexpected.shutdown()?;
+                panic!("advanced journal head unexpectedly accepted the old recovery proof");
+            }
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("journal or science head changed"));
+        assert_eq!(journal_database_snapshot(&fixture.path), before);
+        assert_eq!(fs::read(&fixture.path)?, before_bytes);
         Ok(())
     }
 
