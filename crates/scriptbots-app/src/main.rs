@@ -2627,12 +2627,26 @@ fn continue_host_checkpoint_cli(
     source_tick
         .checked_add(ticks)
         .context("host continuation tick limit overflowed")?;
-    let manifest: RunManifestV3 = serde_json::from_str(&reader.run_manifest()?.manifest_json)
-        .context("host continuation requires readable launch provenance")?;
+    let manifest = host_continuation_manifest(&reader.run_manifest()?)
+        .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused launch provenance"))?;
+    ensure!(
+        manifest.identity.run_id == run_id,
+        "host checkpoint {checkpoint_id} launch provenance belongs to a different run"
+    );
     reader.close()?;
-    configure_simulation_parallelism(manifest.thread_policy.and_then(|policy| policy.threads))?;
-    let world = prepare_bounded_host_continuation(&checkpoint, requested_brain)
-        .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused world reconstruction"))?;
+    configure_simulation_parallelism(
+        manifest
+            .thread_policy
+            .as_ref()
+            .and_then(|policy| policy.threads),
+    )?;
+    let world = prepare_recorded_host_continuation(
+        &checkpoint,
+        requested_brain,
+        &manifest,
+        &scriptbots_app::BuildProvenanceV0::current(),
+    )
+    .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused world reconstruction"))?;
     let mut pipeline = StoragePipeline::recover_existing_run(path, run_id)
         .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused leased run recovery"))?;
     let prepared = (|| -> Result<HostThread> {
@@ -2674,6 +2688,40 @@ fn continue_host_checkpoint_cli(
             "requested_steps": ticks,
         }),
     )
+}
+
+fn host_continuation_manifest(
+    record: &scriptbots_storage::RunManifestRecord,
+) -> Result<RunManifestV3> {
+    let manifest: RunManifestV3 = serde_json::from_str(&record.manifest_json)
+        .context("host continuation requires readable launch provenance")?;
+    ensure!(
+        manifest.to_storage_record()? == *record,
+        "host continuation manifest and queryable run provenance disagree"
+    );
+    Ok(manifest)
+}
+
+fn prepare_recorded_host_continuation(
+    checkpoint: &scriptbots_runtime::HostCheckpointV1,
+    requested_brain: Option<BrainPreset>,
+    manifest: &RunManifestV3,
+    current: &scriptbots_app::BuildProvenanceV0,
+) -> Result<WorldState> {
+    ensure!(
+        manifest.build.permits_same_run_continuation(current),
+        "host continuation build provenance mismatch or incomplete clean-source identity: recorded source {:?}, current source {:?}; use the original fully identified build",
+        manifest.build.source_revision,
+        current.source_revision,
+    );
+    let world = prepare_bounded_host_continuation(checkpoint, requested_brain)?;
+    // `config.rng_seed` is an editable launch setting; changing it does not reseed
+    // an existing world. Bind to the actual restored stream root instead.
+    ensure!(
+        world.random_streams_checkpoint().root_seed == manifest.root_seed,
+        "host continuation checkpoint RNG root differs from the retained launch provenance"
+    );
+    Ok(world)
 }
 
 fn prepare_bounded_host_continuation(
@@ -2786,7 +2834,14 @@ fn finish_checkpoint_handoff(
     // This claim belongs to the independently retained full-owner artifact. The immutable
     // launch manifest cannot attest a later host/session cut and remains conservative.
     let retained_checkpoint = retained.host_checkpoint()?;
-    let continuation = prepare_bounded_host_continuation(&retained_checkpoint, None);
+    let continuation = host_continuation_manifest(&manifest).and_then(|launch| {
+        prepare_recorded_host_continuation(
+            &retained_checkpoint,
+            None,
+            &launch,
+            &scriptbots_app::BuildProvenanceV0::current(),
+        )
+    });
     let limitations = CharacterizationLimitationsV0 {
         purpose: "retained_full_host_checkpoint_continuation".to_owned(),
         evaluator_state_covered: retained_checkpoint
@@ -2805,7 +2860,7 @@ fn finish_checkpoint_handoff(
             "checkpoint_id": checkpoint_id, "checkpoint_tick": checkpoint.tick().0,
             "checkpoint_schema": scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA,
             "checkpoint_format": retained.format, "payload_digest": retained.payload_digest,
-            "artifact_path": pipeline.storage_path(), "root_seed": checkpoint.config().rng_seed,
+            "artifact_path": pipeline.storage_path(), "root_seed": manifest.root_seed,
             "config": checkpoint.config(), "brain_roster": manifest.brain_roster_json,
             "source_commit": manifest.source_revision, "boundary_digest": checkpoint.world_checkpoint().source_digest(),
             "step_traces": checkpoint.step_traces(),
@@ -2927,7 +2982,7 @@ fn read_host_checkpoint_for_comparison(
         "session_id": checkpoint.session_id().get(), "checkpoint_id": checkpoint_id,
         "checkpoint_tick": checkpoint.tick().0, "payload_digest": record.payload_digest,
         "continuation_source": continuation_source, "source_commit": manifest.source_revision,
-        "root_seed": checkpoint.config().rng_seed, "brain_roster": manifest.brain_roster_json,
+        "root_seed": manifest.root_seed, "brain_roster": manifest.brain_roster_json,
         "watermarks": actual_watermarks, "journal_cut": cut,
     });
     reader.close()?;
@@ -9682,6 +9737,156 @@ mod tests {
             ])
             .is_err(),
             "repair mode must not silently ignore run-mode arguments"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real owner proves the independent manifest projection and actual RNG-root continuation contracts"
+    )]
+    fn recorded_host_continuation_binds_actual_rng_root_and_manifest_projection() {
+        use scriptbots_runtime::{
+            ApplicationState, CommandEnvelope, CommandId, HostCommand, HostCore, JournalState,
+            ManualHostDriver, ManualInstant,
+        };
+
+        // Constructed unit-test identity only; this never attests the running binary.
+        let mut build = scriptbots_app::BuildProvenanceV0::current();
+        build.source_revision = Some("unit-fixture-source".to_owned());
+        build.source_tree_clean = Some(true);
+        build.source_status_digest = Some("fnv1a64:1111111111111111".to_owned());
+        build.source_diff_digest = Some("fnv1a64:2222222222222222".to_owned());
+        build.declared_toolchain = "unit-fixture-toolchain".to_owned();
+        build.compiler_toolchain = Some("unit-fixture-toolchain".to_owned());
+        build.rustc_vv = Some("unit-fixture-compiler".to_owned());
+        build.target_triple = Some("unit-fixture-target".to_owned());
+        build.toolchain_file_digest = "fnv1a64:3333333333333333".to_owned();
+        build.lockfile_digest = "fnv1a64:4444444444444444".to_owned();
+        build.provenance_complete = true;
+        build.warnings.clear();
+        assert!(build.derived_provenance_complete());
+
+        let seeded_world = |seed| {
+            let mut world = WorldState::new(ScriptBotsConfig {
+                rng_seed: Some(seed),
+                persistence_interval: 0,
+                population_minimum: scriptbots_app::SPREAD_FOUNDER_COUNT,
+                ..ScriptBotsConfig::default()
+            })
+            .expect("real seeded world");
+            let brains = install_brains(&mut world, BrainPreset::Mlp)
+                .expect("real MLP registry")
+                .population;
+            scriptbots_app::seed_founders(&mut world, &brains, FounderRecipe::Spread)
+                .expect("real nonempty founders");
+            world
+        };
+        let mut world = seeded_world(0xC017);
+        let identity = RunIdentityV1::new(
+            RunId::new(0xC017),
+            1_752_515_200_000,
+            None,
+            Some(LIVE_RUN_POLICY.to_owned()),
+        );
+        let manifest_for = |world: &WorldState| {
+            RunManifestV3::from_world_with_provenance(
+                identity.clone(),
+                ScenarioIdentityV0::caller_seeded("continuation-root-test"),
+                world,
+                build.clone(),
+            )
+            .expect("valid independently captured launch manifest")
+        };
+        let manifest = manifest_for(&world);
+        let record = manifest
+            .to_storage_record()
+            .expect("exact storage projection");
+        assert_eq!(host_continuation_manifest(&record).unwrap(), manifest);
+        let mut inconsistent = record.clone();
+        inconsistent.root_seed += 1;
+        assert!(
+            host_continuation_manifest(&inconsistent)
+                .expect_err("a scalar projection mismatch must refuse")
+                .to_string()
+                .contains("queryable run provenance disagree")
+        );
+
+        let foreign_world = seeded_world(0xC018);
+        let foreign = manifest_for(&foreign_world);
+        let foreign = host_continuation_manifest(&foreign.to_storage_record().unwrap())
+            .expect("the wrong-root control must remain a valid complete manifest");
+        assert_ne!(foreign.root_seed, manifest.root_seed);
+        let mut updated = world.config().clone();
+        updated.rng_seed = Some(foreign.root_seed);
+        world
+            .apply_config_update(updated)
+            .expect("editable launch metadata");
+        assert_eq!(
+            world.random_streams_checkpoint().root_seed,
+            manifest.root_seed
+        );
+
+        let mut core = HostCore::new(
+            HostSessionId::new(0xC017),
+            world,
+            HostCoreOptions {
+                initial_playback: PlaybackSnapshot {
+                    paused: true,
+                    speed_multiplier: 1.0,
+                },
+                ..HostCoreOptions::default()
+            },
+        )
+        .expect("real paused owner");
+        let mut port = core.local_port();
+        let command_id = CommandId::new(1);
+        port.submit(CommandEnvelope::new(command_id, HostCommand::Step))
+            .expect("real Step admission");
+        let mut settled = false;
+        for _ in 0..64 {
+            core.drive(ManualInstant::from_nanos(0))
+                .expect("owner progress");
+            let status = port.command_status(command_id).unwrap().unwrap();
+            assert!(
+                !matches!(
+                    status.application(),
+                    ApplicationState::Rejected(_) | ApplicationState::Failed(_)
+                ),
+                "actual command failed: {status:?}"
+            );
+            if matches!(status.application(), ApplicationState::Applied(_))
+                && matches!(status.journal(), JournalState::CommittedVolatile)
+            {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled,
+            "disabled-recording output must settle before capture"
+        );
+        let checkpoint = core
+            .capture_host_checkpoint_v1()
+            .expect("settled owner capture");
+        assert_eq!(checkpoint.tick().0, 1);
+        assert_eq!(checkpoint.config().rng_seed, Some(foreign.root_seed));
+        let restored = prepare_recorded_host_continuation(&checkpoint, None, &manifest, &build)
+            .expect("editing launch seed metadata must not invalidate the actual RNG root");
+        assert_eq!(
+            restored.random_streams_checkpoint().root_seed,
+            manifest.root_seed
+        );
+        assert_eq!(restored.config().rng_seed, Some(foreign.root_seed));
+        assert_eq!(
+            restored.world_digest_v1().unwrap(),
+            *checkpoint.world_checkpoint().source_digest()
+        );
+        assert!(
+            prepare_recorded_host_continuation(&checkpoint, None, &foreign, &build)
+                .expect_err("matching editable seed metadata cannot substitute for the RNG root")
+                .to_string()
+                .contains("checkpoint RNG root differs")
         );
     }
 

@@ -1984,6 +1984,102 @@ fn checkpoint_continuation_and_comparison_select_independent_runs() {
     untouched.close().unwrap();
 }
 
+#[test]
+fn host_checkpoint_continuation_refuses_foreign_build_without_writing() {
+    let directory = tempfile::Builder::new()
+        .prefix("host-continuation-provenance-")
+        .tempdir()
+        .expect("unique continuation provenance evidence")
+        .keep();
+    let database = directory.join("source.sqlite");
+    let output = produce_host_handoff(
+        &directory,
+        "source",
+        &database,
+        1,
+        "source-cut",
+        "0.0005",
+        "mlp",
+    );
+    assert!(output.status.success(), "{}", stderr_text(&output));
+    let reader = StorageReader::open(database.to_str().unwrap()).unwrap();
+    let source = reader.run_manifest().unwrap();
+    reader.close().unwrap();
+    let mut manifest: scriptbots_app::RunManifestV3 =
+        serde_json::from_str(&source.manifest_json).unwrap();
+    assert!(
+        manifest
+            .build
+            .permits_same_run_continuation(&scriptbots_app::BuildProvenanceV0::current()),
+        "the unmodified source must have complete matching provenance before the compiler mutation"
+    );
+    // Keep a structurally valid manifest and its exact scalar
+    // projection. This must reach executable matching, not fail a checksum gate.
+    manifest.build.rustc_vv = Some("rustc foreign compiler identity".to_owned());
+    let foreign = manifest.to_storage_record().unwrap();
+    assert_ne!(foreign.manifest_json, source.manifest_json);
+    let connection = Connection::open_existing(database.to_str().unwrap()).unwrap();
+    assert_eq!(
+        connection
+            .execute_with_params(
+                "UPDATE runs SET manifest_json = ?1, manifest_digest = ?2 WHERE run_id = ?3",
+                &[
+                    foreign.manifest_json.clone().into(),
+                    foreign.manifest_digest().unwrap().into(),
+                    foreign.run_id.to_string().into(),
+                ],
+            )
+            .unwrap(),
+        1
+    );
+    connection.close().unwrap();
+    let reader = StorageReader::open(database.to_str().unwrap()).unwrap();
+    assert_eq!(reader.run_manifest().unwrap(), foreign);
+    reader.close().unwrap();
+
+    let before_prefix = host_database_prefix(&database);
+    let recorded_files = || {
+        fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("source.sqlite")
+                    && entry.file_type().unwrap().is_file()
+            })
+            .map(|entry| (entry.file_name(), fs::read(entry.path()).unwrap()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before_files = recorded_files();
+    assert!(before_files.contains_key(&OsString::from("source.sqlite")));
+    let output = continue_host_handoff(
+        &directory,
+        "foreign-build",
+        &database,
+        "source-cut",
+        1,
+        "mlp",
+    );
+    assert!(
+        !output.status.success(),
+        "foreign compiler must not append science"
+    );
+    let text = strip_ansi(&format!("{}{}", stdout_text(&output), stderr_text(&output)));
+    assert!(
+        text.contains("source-cut") && text.contains("build provenance mismatch"),
+        "refusal must identify the source and executable mismatch: {text}"
+    );
+    assert_eq!(
+        recorded_files(),
+        before_files,
+        "refusal must leave the database and every existing companion file byte-identical"
+    );
+    assert_eq!(host_database_prefix(&database), before_prefix);
+    assert!(!stdout_text(&output).contains("\"status\":\"handed_off\""));
+}
+
 /// Exercise the production full-host handoff and same-session continuation with real SQL.
 /// Every database and subprocess stream remains beneath the unique external proof directory.
 #[test]

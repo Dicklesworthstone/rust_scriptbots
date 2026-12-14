@@ -9783,6 +9783,17 @@ These become separate implementation beads for terrain, camera/input, HUD, and c
 
 #### 4.1 command/event journal and product checkpoint integration
 
+[Source implemented and independently reviewed — Codex, 2026-12-13,
+`bd-2z0.5.13`: same-run continuation validates the retained manifest projection,
+complete matching clean-source executable identity and actual restored RNG root
+before writable recovery. The handoff report applies the same prerequisites.
+Regression source covers build-identity mismatches, equal unknown or dirty
+identities, thread-count variation, editable seed metadata, manifest projection
+consistency and a real CLI refusal that must leave database and companion-file
+bytes unchanged. The unchanged baseline DSR dependency fetch failed with ENOSPC
+before compilation; executor recovery then required reinstalling the toolchain.
+Candidate native/DSR acceptance remains open.]
+
 **Status:** [Completed — `bd-2z0.5.2` ("Persist sequenced command status and domain event
 journals") is closed; the formerly pending centralized DSR union for the runtime lifecycle
 source (`211bfa2`) and V8/V9 storage projections (`ae8cea3`) is superseded by that close.

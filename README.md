@@ -1030,7 +1030,13 @@ The second command is a bounded continuation from tick 7 to tick 18. It requires
 deliberately handed-off owner and its unchanged science/journal cut; it is not a way to
 resume an arbitrary interrupted or already shut-down host. Keep the returned checkpoint
 ID for the next continuation. Opaque factory state, corrupt checkpoints and stale cuts
-are refused. Ordinary launch manifests retain `checkpoint_replay_guarantee=false`;
+are refused. Continuing the same run also requires complete clean-source build
+provenance matching the recorded source, compiler, target, features, lockfile and
+build flags. Different launch thread settings are allowed; unknown or dirty build
+identity cannot authorize appending to the original run. These checks and the
+restored RNG-root binding run before writable recovery. The handoff report includes
+these prerequisites in its scoped continuation result. Ordinary launch manifests
+retain `checkpoint_replay_guarantee=false`;
 the handoff report's scoped guarantee does not discharge the remaining native acceptance.
 
 Full-owner artifacts retain the successful scientific-command observations used by

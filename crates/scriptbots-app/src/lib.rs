@@ -251,6 +251,32 @@ impl BuildProvenanceV0 {
             && is_nonblank_text(&self.toolchain_file_digest)
             && is_nonblank_text(&self.lockfile_digest)
     }
+
+    /// Whether another executable may append science under this build's run identity.
+    ///
+    /// Both sides must carry complete clean-source provenance. Equal missing fields or
+    /// a dirty-tree status/diff digest cannot identify untracked source contents. The
+    /// launch environment and observed Rayon pool size are the only excluded fields:
+    /// thread-count variation is supported within the same compilation lane.
+    #[must_use]
+    pub fn permits_same_run_continuation(&self, candidate: &Self) -> bool {
+        if !self.provenance_complete
+            || !candidate.provenance_complete
+            || !self.derived_provenance_complete()
+            || !candidate.derived_provenance_complete()
+        {
+            return false;
+        }
+        let mut expected = candidate.clone();
+        expected
+            .rayon_num_threads
+            .clone_from(&self.rayon_num_threads);
+        expected
+            .scriptbots_max_threads
+            .clone_from(&self.scriptbots_max_threads);
+        expected.core.rayon_threads = self.core.rayon_threads;
+        self == &expected
+    }
 }
 
 /// Temporary identity for the scenario construction used by a V0 characterization run.
@@ -2356,6 +2382,122 @@ mod characterization_tests {
 
     pub(crate) fn test_run_identity(run_id: u128) -> RunIdentityV1 {
         RunIdentityV1::new(RunId::new(run_id), 1_752_515_200_000, Some(256), None)
+    }
+
+    #[test]
+    fn same_run_continuation_binds_complete_build_identity_but_allows_thread_counts() {
+        let recorded = complete_test_build();
+        assert!(recorded.permits_same_run_continuation(&recorded));
+        let mut threads = recorded.clone();
+        threads.rayon_num_threads = Some("2".to_owned());
+        threads.scriptbots_max_threads = None;
+        threads.core.rayon_threads = 2;
+        assert!(recorded.permits_same_run_continuation(&threads));
+        assert!(threads.permits_same_run_continuation(&recorded));
+
+        let original = serde_json::to_value(&recorded).unwrap();
+        for (field, replacement) in [
+            ("/package_name", serde_json::json!("different-app")),
+            ("/package_version", serde_json::json!("0.99.0")),
+            ("/source_revision", serde_json::json!("fedcba9876543210")),
+            ("/source_branch", serde_json::json!("different-branch")),
+            (
+                "/source_status_digest",
+                serde_json::json!("fnv1a64:5555555555555555"),
+            ),
+            (
+                "/source_diff_digest",
+                serde_json::json!("fnv1a64:6666666666666666"),
+            ),
+            (
+                "/declared_toolchain",
+                serde_json::json!("nightly-2026-08-31"),
+            ),
+            (
+                "/compiler_toolchain",
+                serde_json::json!("different-compiler"),
+            ),
+            (
+                "/rustc_vv",
+                serde_json::json!("different compiler identity"),
+            ),
+            (
+                "/target_triple",
+                serde_json::json!("different-target-triple"),
+            ),
+            (
+                "/toolchain_file_digest",
+                serde_json::json!("fnv1a64:7777777777777777"),
+            ),
+            (
+                "/lockfile_digest",
+                serde_json::json!("fnv1a64:8888888888888888"),
+            ),
+            ("/compiled_features", serde_json::json!(["ml"])),
+            ("/rustflags", serde_json::json!("-C target-cpu=native")),
+            ("/core/parallel", serde_json::json!(false)),
+            ("/core/simd_wide", serde_json::json!(false)),
+            ("/core/target_arch", serde_json::json!("aarch64")),
+            ("/core/target_os", serde_json::json!("macos")),
+            ("/core/target_family", serde_json::json!("wasm")),
+            ("/core/target_endian", serde_json::json!("big")),
+            ("/core/pointer_width", serde_json::json!(32)),
+        ] {
+            let mut value = original.clone();
+            *value.pointer_mut(field).unwrap() = replacement;
+            let candidate: BuildProvenanceV0 = serde_json::from_value(value).unwrap();
+            assert_ne!(
+                candidate, recorded,
+                "the {field} control must change identity"
+            );
+            assert!(candidate.derived_provenance_complete(), "{field}");
+            assert!(
+                !recorded.permits_same_run_continuation(&candidate),
+                "{field}"
+            );
+            assert!(
+                !candidate.permits_same_run_continuation(&recorded),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_run_continuation_refuses_equal_missing_dirty_and_forged_provenance() {
+        let original = serde_json::to_value(complete_test_build()).unwrap();
+        for (field, replacement) in [
+            ("/source_revision", serde_json::Value::Null),
+            ("/source_tree_clean", serde_json::Value::Null),
+            ("/source_tree_clean", serde_json::json!(false)),
+            ("/source_status_digest", serde_json::Value::Null),
+            ("/source_diff_digest", serde_json::Value::Null),
+            ("/rustc_vv", serde_json::Value::Null),
+            ("/target_triple", serde_json::Value::Null),
+            ("/declared_toolchain", serde_json::json!(" ")),
+            ("/toolchain_file_digest", serde_json::json!("")),
+            ("/lockfile_digest", serde_json::json!("")),
+        ] {
+            let mut value = original.clone();
+            *value.pointer_mut(field).unwrap() = replacement;
+            let mut incomplete: BuildProvenanceV0 = serde_json::from_value(value).unwrap();
+            assert!(!incomplete.derived_provenance_complete(), "{field}");
+            assert!(
+                incomplete.provenance_complete,
+                "exercise a forged true claim"
+            );
+            assert!(
+                !incomplete.permits_same_run_continuation(&incomplete),
+                "{field}"
+            );
+            incomplete.provenance_complete = false;
+            assert!(
+                !incomplete.permits_same_run_continuation(&incomplete),
+                "{field}"
+            );
+        }
+        let mut understated = complete_test_build();
+        understated.provenance_complete = false;
+        assert!(!understated.permits_same_run_continuation(&understated));
     }
 
     #[test]
