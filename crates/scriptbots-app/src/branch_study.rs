@@ -1617,8 +1617,9 @@ impl BranchStudyOrchestrator {
                 {
                     return Err(BranchStudyError::InvalidIntervention {
                         branch_id: branch.branch_id.clone(),
-                        reason: "archive resurrection requires archive_enabled during seeded warmup"
-                            .to_owned(),
+                        reason:
+                            "archive resurrection requires archive_enabled during seeded warmup"
+                                .to_owned(),
                     });
                 }
                 intervention
@@ -3538,8 +3539,7 @@ mod tests {
             }
 
             let retained_plan: BranchStudyPlan =
-                serde_json::from_slice(&fs::read(output.join("study_plan.json")).unwrap())
-                    .unwrap();
+                serde_json::from_slice(&fs::read(output.join("study_plan.json")).unwrap()).unwrap();
             assert_eq!(retained_plan, plan);
             assert!(retained_plan.source_checkpoint.is_none());
             let reproduced = BranchStudyOrchestrator::new(
@@ -3550,7 +3550,8 @@ mod tests {
             .unwrap();
             assert_eq!(reproduced.source, BranchStudySource::SeededWarmup);
             assert_eq!(reproduced.pre_intervention_digest, expected_pre);
-            for (expected, observed) in report.branch_reports.iter().zip(&reproduced.branch_reports) {
+            for (expected, observed) in report.branch_reports.iter().zip(&reproduced.branch_reports)
+            {
                 assert_eq!(observed.terminal_sample, expected.terminal_sample);
                 assert_eq!(exported_run_id(observed), exported_run_id(expected));
             }
@@ -3602,7 +3603,10 @@ mod tests {
             let control = &report.branch_reports[0];
             let treatment = &report.branch_reports[1];
             assert_eq!(report.source, BranchStudySource::SeededWarmup);
-            assert_eq!(treatment.final_digest, oracle.world_digest_v1().unwrap().overall);
+            assert_eq!(
+                treatment.final_digest,
+                oracle.world_digest_v1().unwrap().overall
+            );
             assert_eq!(treatment.command_applied_tick, Some(due));
             assert_eq!(treatment.first_divergence.as_ref().unwrap().tick, due + 1);
             assert_ne!(treatment.final_digest, control.final_digest);
@@ -3683,7 +3687,8 @@ mod tests {
     }
 
     #[test]
-    fn complete_and_seeded_checkpoint_archive_treatments_match_real_resurrection_at_the_due_boundary() {
+    fn complete_and_seeded_checkpoint_archive_treatments_match_real_resurrection_at_the_due_boundary()
+     {
         let directory = tempdir().unwrap();
         for delay in [0, 1] {
             let (mut plan, checkpoint, mut oracle) = complete_study_fixture();
@@ -3756,12 +3761,17 @@ mod tests {
 
             let seeded = BranchStudyOrchestrator::new(
                 plan,
-                directory.path().join(format!("seeded-archive-delay-{delay}")),
+                directory
+                    .path()
+                    .join(format!("seeded-archive-delay-{delay}")),
             )
             .execute_study(None)
             .unwrap();
             assert_eq!(seeded.source, BranchStudySource::SeededWarmup);
-            assert_eq!(seeded.pre_intervention_digest, report.pre_intervention_digest);
+            assert_eq!(
+                seeded.pre_intervention_digest,
+                report.pre_intervention_digest
+            );
             for (expected, observed) in report.branch_reports.iter().zip(&seeded.branch_reports) {
                 assert_eq!(observed.terminal_sample, expected.terminal_sample);
                 assert_eq!(observed.command_applied_tick, expected.command_applied_tick);
@@ -4404,7 +4414,10 @@ mod tests {
                     }
                     oracle.step().unwrap();
                 }
-                assert_eq!(branch.final_digest, oracle.world_digest_v1().unwrap().overall);
+                assert_eq!(
+                    branch.final_digest,
+                    oracle.world_digest_v1().unwrap().overall
+                );
                 assert_eq!(branch.terminal_sample.tick, report.endpoint_tick);
                 assert!(run_ids.insert(exported_run_id(branch)));
                 if branch.branch_id == "control" {

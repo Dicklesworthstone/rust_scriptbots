@@ -4926,11 +4926,41 @@ pub mod renderer {
     ) -> Result<scriptbots_runtime::lab_workflows::LabBranchOutcome, crate::control::ControlError>
     {
         use crate::control::ControlError;
-        use scriptbots_runtime::lab_workflows::{LabBranchDivergence, LabBranchOutcome};
+        use scriptbots_runtime::lab_workflows::{
+            LabBranchDivergence, LabBranchOutcome, LabBranchPopulationDifference, LabBranchRecovery,
+        };
 
         let sample = outcome.terminal_sample;
         let expected_command = if is_control { None } else { intervention_tick };
         let baseline_tick = expected_command.unwrap_or(status.source_tick);
+        let recovery = LabBranchRecovery {
+            trough_tick: outcome.recovery.trough_tick,
+            threshold_population: LabBranchRecovery::population_target(
+                outcome.recovery.pre_intervention_population,
+            ),
+            recovered_at_end: outcome.recovery.recovered,
+            ticks_from_trough: outcome.recovery.recovery_ticks,
+        };
+        let population_difference = LabBranchPopulationDifference {
+            integrated_deficit: outcome.hysteresis.integrated_trajectory_deficit,
+            normalized_difference: outcome.hysteresis.normalized_trajectory_difference,
+            terminal_gap: outcome.hysteresis.terminal_trajectory_gap,
+            residual_deficit_fraction: outcome.hysteresis.hysteresis_index,
+            exceeds_five_percent: outcome.hysteresis.path_dependence_detected,
+        };
+        let population_mean_matches = outcome.effect_sizes.get("population").is_none_or(|effect| {
+            let Ok(observations) = u32::try_from(effect.n_samples) else {
+                return false;
+            };
+            let expected = -effect.mean_diff * f64::from(observations);
+            effect.metric == "population"
+                && observations > 0
+                && status.target_tick.checked_sub(status.source_tick)
+                    == Some(u64::from(observations) - 1)
+                && expected.is_finite()
+                && (population_difference.integrated_deficit - expected).abs()
+                    <= 1e-12 * expected.abs().max(1.0)
+        });
         if sample.tick != status.target_tick
             || (!is_control && expected_command.is_none())
             || outcome.command_applied_tick != expected_command
@@ -4944,13 +4974,28 @@ pub mod renderer {
             || outcome.recovery.final_population != sample.population
             || outcome.recovery.baseline_tick != baseline_tick
             || outcome.extinction.min_population > sample.population
+            || outcome.recovery.trough_population != outcome.extinction.min_population
+            || !recovery.matches_observations(
+                baseline_tick,
+                outcome.recovery.pre_intervention_population,
+                outcome.extinction.min_population,
+                status.target_tick,
+                sample.population,
+            )
+            || !population_difference.is_bounded()
+            || !population_mean_matches
+            || (is_control
+                && (population_difference.integrated_deficit != 0.0
+                    || population_difference.normalized_difference != 0.0
+                    || population_difference.terminal_gap != 0.0))
             || !outcome.recovery.recovery_ratio.is_finite()
             || outcome.recovery.recovery_ratio < 0.0
             || outcome.extinction.extinct != outcome.extinction.extinction_tick.is_some()
+            || outcome.extinction.extinct != (outcome.extinction.min_population == 0)
             || outcome
                 .extinction
                 .extinction_tick
-                .is_some_and(|tick| tick < baseline_tick || tick > status.target_tick)
+                .is_some_and(|tick| tick != recovery.trough_tick)
             || (is_control && outcome.first_divergence.is_some())
         {
             return Err(ControlError::Conflict(
@@ -5003,6 +5048,8 @@ pub mod renderer {
             baseline_population: outcome.recovery.pre_intervention_population,
             recovery_ratio: (outcome.recovery.pre_intervention_population > 0)
                 .then_some(outcome.recovery.recovery_ratio),
+            recovery,
+            population_difference: (!is_control).then_some(population_difference),
             first_divergence,
         })
     }
@@ -5095,11 +5142,25 @@ pub mod renderer {
         })?;
         if treatment.is_some() != intervention_tick.is_some()
             || treatment.as_ref().is_some_and(|outcome| {
-                outcome.final_digest != control.final_digest && outcome.first_divergence.is_none()
+                !outcome
+                    .population_difference
+                    .as_ref()
+                    .is_some_and(|difference| {
+                        difference.matches_terminal(control.population, outcome.population)
+                            && (outcome.first_divergence.is_some()
+                                || (difference.integrated_deficit == 0.0
+                                    && difference.normalized_difference == 0.0))
+                    })
+                    || (outcome.first_divergence.is_none()
+                        && (outcome.final_digest != control.final_digest
+                            || outcome.population != control.population
+                            || outcome.total_food != control.total_food
+                            || outcome.total_energy != control.total_energy
+                            || outcome.average_health != control.average_health))
             })
         {
             return Err(ControlError::Conflict(
-                "checkpoint study has differing terminal digests without divergence evidence"
+                "checkpoint study population differences or divergence evidence disagree with its observations"
                     .into(),
             ));
         }
@@ -6775,6 +6836,49 @@ pub mod renderer {
                 raw.branch_reports[0].terminal_sample.food_total
             );
             assert_eq!(treatment.final_digest, raw.branch_reports[1].final_digest);
+            for (projected, retained) in [
+                (&report.control, &raw.branch_reports[0]),
+                (treatment, &raw.branch_reports[1]),
+            ] {
+                assert_eq!(
+                    projected.recovery.trough_tick,
+                    retained.recovery.trough_tick
+                );
+                assert_eq!(
+                    projected.recovery.recovered_at_end,
+                    retained.recovery.recovered
+                );
+                assert_eq!(
+                    projected.recovery.ticks_from_trough,
+                    retained.recovery.recovery_ticks
+                );
+                assert_eq!(
+                    projected.recovery.threshold_population,
+                    scriptbots_runtime::lab_workflows::LabBranchRecovery::population_target(
+                        retained.recovery.pre_intervention_population,
+                    ),
+                );
+            }
+            assert!(report.control.population_difference.is_none());
+            let difference = treatment.population_difference.as_ref().unwrap();
+            let retained = &raw.branch_reports[1].hysteresis;
+            assert_eq!(
+                difference.integrated_deficit,
+                retained.integrated_trajectory_deficit
+            );
+            assert_eq!(
+                difference.normalized_difference,
+                retained.normalized_trajectory_difference
+            );
+            assert_eq!(difference.terminal_gap, retained.terminal_trajectory_gap);
+            assert_eq!(
+                difference.residual_deficit_fraction,
+                retained.hysteresis_index
+            );
+            assert_eq!(
+                difference.exceeds_five_percent,
+                retained.path_dependence_detected
+            );
             let project = |report| {
                 project_lab_branch_report(&completed, intervention_tick, metadata.clone(), report)
             };
@@ -6807,6 +6911,28 @@ pub mod renderer {
             let mut wrong_baseline = raw.clone();
             wrong_baseline.branch_reports[1].recovery.baseline_tick = saved.tick + 1 - delay;
             assert!(project(wrong_baseline).is_err());
+            for mismatch in 0..8 {
+                let mut changed = raw.clone();
+                let outcome = &mut changed.branch_reports[1];
+                match mismatch {
+                    0 => outcome.recovery.recovered = !outcome.recovery.recovered,
+                    1 => outcome.recovery.trough_tick = completed.target_tick + 1,
+                    2 => outcome.recovery.recovery_ticks = Some(u64::MAX),
+                    3 => outcome.recovery.trough_population += 1,
+                    4 => outcome.hysteresis.terminal_trajectory_gap = 0.5,
+                    5 => outcome.hysteresis.integrated_trajectory_deficit += 1.0,
+                    6 => outcome.hysteresis.normalized_trajectory_difference = f64::NAN,
+                    7 => {
+                        outcome.hysteresis.path_dependence_detected =
+                            !outcome.hysteresis.path_dependence_detected
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(
+                    project(changed).is_err(),
+                    "population observation mismatch {mismatch}"
+                );
+            }
             let mut wrong_boundary = raw;
             wrong_boundary.branch_reports[1].terminal_sample.tick += 1;
             assert!(project(wrong_boundary).is_err());

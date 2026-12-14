@@ -13,9 +13,10 @@ use scriptbots_runtime::lab_workflows::{
 };
 #[cfg(test)]
 use scriptbots_runtime::lab_workflows::{
-    LabBranchCapabilities, LabBranchDivergence, LabBranchDraft, LabBranchOutcome, LabBranchReport,
-    LabCheckpoint, LabCheckpointBranch, LabCheckpointBranchPage, LabCheckpointPage, LabComparison,
-    LabExperiment, LabExperimentDraft, LabExperimentPage, LabExperimentParameter,
+    LabBranchCapabilities, LabBranchDivergence, LabBranchDraft, LabBranchOutcome,
+    LabBranchPopulationDifference, LabBranchRecovery, LabBranchReport, LabCheckpoint,
+    LabCheckpointBranch, LabCheckpointBranchPage, LabCheckpointPage, LabComparison, LabExperiment,
+    LabExperimentDraft, LabExperimentPage, LabExperimentParameter,
     LabExperimentParameterCapability, LabExperimentSummary, LabVariantProgress, LabWorkflowRequest,
     LabWorkflowResponse,
 };
@@ -3530,6 +3531,13 @@ mod tests {
             baseline_tick: checkpoint.tick,
             baseline_population: checkpoint.agent_count,
             recovery_ratio: (checkpoint.agent_count > 0).then_some(1.0),
+            recovery: LabBranchRecovery {
+                trough_tick: checkpoint.tick,
+                threshold_population: LabBranchRecovery::population_target(checkpoint.agent_count),
+                recovered_at_end: checkpoint.agent_count > 0,
+                ticks_from_trough: (checkpoint.agent_count > 0).then_some(1),
+            },
+            population_difference: None,
             first_divergence: None,
         };
         let report = LabBranchReport {
@@ -3552,6 +3560,17 @@ mod tests {
                     baseline_tick: draft.intervention_tick().unwrap(),
                     extinction_tick: (checkpoint.agent_count == 0)
                         .then_some(draft.intervention_tick().unwrap()),
+                    recovery: LabBranchRecovery {
+                        trough_tick: draft.intervention_tick().unwrap(),
+                        ..control.recovery.clone()
+                    },
+                    population_difference: Some(LabBranchPopulationDifference {
+                        integrated_deficit: 0.0,
+                        normalized_difference: 0.0,
+                        terminal_gap: 0.0,
+                        residual_deficit_fraction: 0.0,
+                        exceeds_five_percent: false,
+                    }),
                     first_divergence: Some(LabBranchDivergence {
                         tick: draft.intervention_tick().unwrap() + 1,
                         stage: "food".into(),
@@ -3783,6 +3802,29 @@ mod tests {
             assert_eq!(treatment.baseline_tick, expected_checkpoint.tick + 10);
             assert_eq!(treatment.total_food - report.control.total_food, 2.0);
             assert_eq!(treatment.first_divergence.as_ref().unwrap().stage, "food");
+            assert_eq!(report.control.recovery.trough_tick, expected_checkpoint.tick);
+            assert!(report.control.population_difference.is_none());
+            assert_eq!(
+                treatment.recovery.trough_tick,
+                expected_checkpoint.tick + 10
+            );
+            assert_eq!(
+                treatment.recovery.recovered_at_end,
+                expected_checkpoint.agent_count > 0
+            );
+            let lines = branch_report_lines(report).join("\n");
+            assert!(lines.contains(
+                "Whole-trajectory population difference (control minus treatment): +0.000 agent-ticks",
+            ));
+            assert!(lines.contains("normalized absolute difference 0.000000"));
+            if expected_checkpoint.agent_count == 0 {
+                assert_eq!(treatment.recovery.threshold_population, 1);
+                assert!(treatment.recovery.ticks_from_trough.is_none());
+                assert!(lines.contains(
+                    "Treatment baseline-relative recovery: unavailable (empty baseline population)",
+                ));
+                assert!(lines.contains("Terminal population gap relative to control: unavailable"));
+            }
         });
         click(&mut lab, "lab-branches-catalog");
         wait(&mut lab, &|state| {

@@ -84,8 +84,21 @@ test("schema 4 saved report binds source and separates endpoint deltas from traj
   assert.equal(model.trajectoryComparisons.find((row) => row.metric === "population").meanDifference, -2 / 3);
   assert.equal(model.trajectoryComparisons[0].observations, 3);
   assert.equal(model.arms[1].divergence.tick, 11);
+  assert.deepEqual(model.arms[0].recovery, {
+    thresholdPopulation: 3, recoveredAtEnd: true, ticksFromTrough: 1, thresholdTick: 11,
+  });
+  assert.deepEqual(model.arms[1].recovery, {
+    thresholdPopulation: 3, recoveredAtEnd: false, ticksFromTrough: null, thresholdTick: null,
+  });
+  assert.equal(model.arms[0].populationDifference, null);
+  assert.deepEqual(model.arms[1].populationDifference, {
+    integratedDeficit: 2, normalizedDifference: 2 / 9, terminalGap: 1 / 3,
+    residualDeficitFraction: 1, exceedsFivePercent: true,
+  });
   assert.ok(Object.isFrozen(model));
   assert.ok(Object.isFrozen(model.arms[1].terminal));
+  assert.ok(Object.isFrozen(model.arms[1].recovery));
+  assert.ok(Object.isFrozen(model.arms[1].populationDifference));
   assert.throws(() => { model.endpoints[0].difference = 900; }, TypeError);
 });
 
@@ -354,10 +367,173 @@ test("a zero-population baseline never becomes a fabricated recovery percentage"
   assert.equal(model.arms[0].recoveryRatio, null);
   assert.equal(model.arms[0].firstZeroTick, 10);
   assert.equal(model.arms[0].terminal.population, 3);
+  assert.deepEqual(model.arms[0].recovery, {
+    thresholdPopulation: 1, recoveredAtEnd: true, ticksFromTrough: 1, thresholdTick: 11,
+  });
   const container = containerFixture();
   renderStudyReport(container, model);
   assert.match(container.textContent, /recovery percentage is undefined/);
+  assert.match(container.textContent, /recovery threshold and recovery duration are unavailable for this empty baseline/);
+  assert.ok(!container.textContent.includes("Recovery threshold:"));
+  assert.ok(!container.textContent.includes("First qualifying observation"));
   assert.ok(!container.textContent.includes("300%"));
+});
+
+test("recovery retains the observed time from the earliest trough, with no residual terminal deficit", async () => {
+  const report = reportFixture(), [control, treatment] = report.branch_reports;
+  // At ticks 10..15, control is [3, 3, 3, 3, 3, 3] and treatment is
+  // [3, 2, 1, 1, 2, 3]. The first post-trough threshold observation is tick 15.
+  report.horizon_ticks = 5;
+  control.terminal_sample.tick = 15;
+  treatment.terminal_sample.tick = 15;
+  treatment.terminal_sample.population = 3;
+  treatment.extinction.min_population = 1;
+  treatment.extinction.final_population = 3;
+  treatment.recovery = { baseline_tick: 10, pre_intervention_population: 3, trough_population: 1,
+    trough_tick: 12, final_population: 3, recovered: true, recovery_ratio: 1, recovery_ticks: 3 };
+  treatment.hysteresis = { integrated_trajectory_deficit: 6, normalized_trajectory_difference: 1 / 3,
+    terminal_trajectory_gap: 0, hysteresis_index: 0, path_dependence_detected: false };
+  treatment.effect_sizes = { population: { metric: "population",
+    analysis_basis: { kind: "single_seed_trajectory", seed: 42 }, n_samples: 6,
+    mean_diff: -1, sd_diff: Math.sqrt(4 / 5) } };
+  const model = await parse(report, { status: { ...status, target_tick: 15 } });
+  assert.deepEqual(model.arms[1].recovery, {
+    thresholdPopulation: 3, recoveredAtEnd: true, ticksFromTrough: 3, thresholdTick: 15,
+  });
+  const container = containerFixture();
+  renderStudyReport(container, model);
+  assert.match(container.textContent, /tick 15, 3 tick\(s\) after the trough at tick 12/);
+  assert.deepEqual(populationDifferenceRows(container), [
+    ["Accumulated control − treatment", "+6 agent-ticks"],
+    ["Normalized absolute trajectory difference", fixedDecimal("0.3333333")],
+    ["Terminal control − treatment", "0 agents"],
+    ["Terminal gap relative to control", "0%"],
+    ["Terminal deficit / largest observed deficit", "0"],
+    ["Absolute terminal gap above 5%", "No"],
+  ]);
+});
+
+test("a threshold-met terminal trough has no invented later recovery observation", async () => {
+  const report = reportFixture(); report.branch_reports.length = 1;
+  const arm = report.branch_reports[0];
+  arm.terminal_sample.population = 4;
+  arm.extinction.min_population = 4;
+  arm.extinction.final_population = 4;
+  arm.recovery = { baseline_tick: 10, pre_intervention_population: 5, trough_population: 4,
+    trough_tick: 12, final_population: 4, recovered: true, recovery_ratio: 0.8, recovery_ticks: null };
+  const model = await parse(report, { checkpoint: null }), container = containerFixture();
+  assert.deepEqual(model.arms[0].recovery, {
+    thresholdPopulation: 4, recoveredAtEnd: true, ticksFromTrough: null, thresholdTick: null,
+  });
+  renderStudyReport(container, model);
+  assert.match(container.textContent, /Recovery threshold: 4 living agents/);
+  assert.match(container.textContent, /final population meets that threshold/);
+  assert.match(container.textContent, /no later observation exists to measure a recovery duration/);
+  assert.ok(!container.textContent.includes("First qualifying observation"));
+  arm.terminal_sample.population = 5;
+  arm.extinction.final_population = 5;
+  arm.recovery.final_population = 5;
+  arm.recovery.recovery_ratio = 1;
+  await assert.rejects(parse(report, { checkpoint: null }), /earliest observed minimum/);
+});
+
+test("zero terminal control population keeps the signed count but no relative percentage claim", async () => {
+  const report = reportFixture(), [control, treatment] = report.branch_reports;
+  // Control [3, 1, 0], treatment [3, 2, 2]: accumulated deficit -3,
+  // absolute difference sum 3 / control sum 4, terminal deficit -2.
+  control.terminal_sample.population = 0;
+  control.terminal_sample.total_energy = 0;
+  control.terminal_sample.average_health = 0;
+  control.extinction = { extinct: true, extinction_tick: 12, min_population: 0, final_population: 0 };
+  control.recovery = { baseline_tick: 10, pre_intervention_population: 3, trough_population: 0,
+    trough_tick: 12, final_population: 0, recovered: false, recovery_ratio: 0, recovery_ticks: null };
+  treatment.hysteresis = { integrated_trajectory_deficit: -3, normalized_trajectory_difference: 0.75,
+    terminal_trajectory_gap: -2, hysteresis_index: 0, path_dependence_detected: true };
+  treatment.effect_sizes = { population: { metric: "population",
+    analysis_basis: { kind: "single_seed_trajectory", seed: 42 }, n_samples: 3, mean_diff: 1, sd_diff: 1 } };
+  const model = await parse(report), container = containerFixture();
+  assert.equal(model.arms[1].populationDifference.terminalGap, -2);
+  renderStudyReport(container, model);
+  assert.deepEqual(populationDifferenceRows(container), [
+    ["Accumulated control − treatment", "-3 agent-ticks"],
+    ["Normalized absolute trajectory difference", fixedDecimal("0.75")],
+    ["Terminal control − treatment", "-2 agents"],
+    ["Terminal gap relative to control", "Unavailable: the control population is zero."],
+    ["Terminal deficit / largest observed deficit", "0"],
+    ["Absolute terminal gap above 5%", "Unavailable: the control population is zero."],
+  ]);
+  assert.ok(!container.textContent.includes("-200%"));
+});
+
+test("recovery threshold uses an exact integer ceiling for large supported populations", async () => {
+  const report = reportFixture(); report.branch_reports.length = 1;
+  const arm = report.branch_reports[0], baseline = 9007199254740991, threshold = 7205759403792793;
+  arm.terminal_sample.population = threshold;
+  arm.extinction.min_population = threshold;
+  arm.extinction.final_population = threshold;
+  arm.recovery = { baseline_tick: 10, pre_intervention_population: baseline, trough_population: threshold,
+    trough_tick: 12, final_population: threshold, recovered: true,
+    recovery_ratio: threshold / baseline, recovery_ticks: null };
+  assert.equal((await parse(report, { checkpoint: null })).arms[0].recovery.thresholdPopulation, threshold);
+});
+
+test("recovery flags, durations and earliest-trough observations must agree", async (t) => {
+  const cases = [
+    ["recovery flag below threshold", (r) => { r.branch_reports[1].recovery.recovered = true; }, /recovery flag/],
+    ["unrecovered flag above threshold", (r) => { r.branch_reports[0].recovery.recovered = false; }, /recovery flag/],
+    ["missing observed duration", (r) => { r.branch_reports[0].recovery.recovery_ticks = null; }, /recovery duration/],
+    ["duration despite unrecovered endpoint", (r) => { r.branch_reports[1].recovery.recovery_ticks = 1; }, /recovery duration/],
+    ["zero duration", (r) => { r.branch_reports[0].recovery.recovery_ticks = 0; }, /recovery duration/],
+    ["fractional duration", (r) => { r.branch_reports[0].recovery.recovery_ticks = 1.5; }, /recovery duration/],
+    ["duration beyond observed horizon", (r) => { r.branch_reports[0].recovery.recovery_ticks = 3; }, /recovery duration/],
+    ["string duration", (r) => { r.branch_reports[0].recovery.recovery_ticks = "1"; }, /recovery duration/],
+    ["delayed first threshold while every observation qualifies", (r) => { r.branch_reports[0].recovery.recovery_ticks = 2; }, /recovery duration/],
+    ["later trough tied with baseline", (r) => { r.branch_reports[0].recovery.trough_tick = 11; }, /earliest observed minimum/],
+    ["baseline trough below baseline population", (r) => { r.branch_reports[1].recovery.trough_tick = 10; }, /earliest observed minimum/],
+    ["first zero disagrees with trough", (r) => {
+      r.branch_reports[1].extinction = { extinct: true, extinction_tick: 12, min_population: 0, final_population: 2 };
+      r.branch_reports[1].recovery.trough_population = 0;
+    }, /earliest observed minimum/],
+  ];
+  for (const [label, change, reason] of cases) await t.test(label, async () => {
+    const report = reportFixture(); change(report);
+    await assert.rejects(parse(report), reason);
+  });
+});
+
+test("population-difference values bind their domains, endpoint pair and recorded mean", async (t) => {
+  const cases = [
+    ["negative normalized difference", (r) => { r.branch_reports[1].hysteresis.normalized_trajectory_difference = -1; }, /normalized population difference/],
+    ["residual fraction above one", (r) => { r.branch_reports[1].hysteresis.hysteresis_index = 1.1; }, /residual population deficit fraction/],
+    ["negative residual fraction", (r) => { r.branch_reports[1].hysteresis.hysteresis_index = -0.1; }, /residual population deficit fraction/],
+    ["terminal gap from different endpoints", (r) => { r.branch_reports[1].hysteresis.terminal_trajectory_gap = 0.5; }, /paired endpoint observations/],
+    ["five-percent marker contradicts gap", (r) => { r.branch_reports[1].hysteresis.path_dependence_detected = false; }, /population difference observations/],
+    ["missing residual for positive endpoint deficit", (r) => { r.branch_reports[1].hysteresis.hysteresis_index = 0; }, /population difference observations/],
+    ["zero absolute difference with a deficit", (r) => { r.branch_reports[1].hysteresis.normalized_trajectory_difference = 0; }, /population difference observations/],
+    ["control has accumulated self-difference", (r) => { r.branch_reports[0].hysteresis.integrated_trajectory_deficit = 1; }, /population difference observations/],
+    ["control has normalized self-difference", (r) => { r.branch_reports[0].hysteresis.normalized_trajectory_difference = 0.1; }, /population difference observations/],
+    ["integral contradicts paired population mean", (r) => { r.branch_reports[1].hysteresis.integrated_trajectory_deficit = 3; }, /recorded trajectory mean/],
+    ["finite mean overflows the accumulated comparison", (r) => { r.branch_reports[1].effect_sizes.population.mean_diff = 1e308; }, /recorded trajectory mean/],
+    ["string integral", (r) => { r.branch_reports[1].hysteresis.integrated_trajectory_deficit = "2"; }, /finite bounded number/],
+    ["null normalized difference", (r) => { r.branch_reports[1].hysteresis.normalized_trajectory_difference = null; }, /finite bounded number/],
+    ["numeric marker", (r) => { r.branch_reports[1].hysteresis.path_dependence_detected = 1; }, /terminal population difference marker/],
+  ];
+  for (const [label, change, reason] of cases) await t.test(label, async () => {
+    const report = reportFixture(); change(report);
+    await assert.rejects(parse(report), reason);
+  });
+  const wire = JSON.stringify(reportFixture()).replace('"normalized_trajectory_difference":0', '"normalized_trajectory_difference":1e309');
+  await assert.rejects(parse(wire), /finite bounded number/);
+});
+
+test("a historical population difference requires divergence even when endpoints agree", async () => {
+  const report = reportFixture();
+  const treatment = structuredClone(report.branch_reports[0]);
+  treatment.branch_id = "treatment";
+  treatment.command_applied_tick = 10;
+  treatment.hysteresis.normalized_trajectory_difference = 1 / 3;
+  report.branch_reports[1] = treatment;
+  await assert.rejects(parse(report), /changed outcomes lack a reported first divergence/);
 });
 
 test("oversized, malformed, duplicate-field and excessively nested reports fail before presentation", async () => {
@@ -417,6 +593,33 @@ function containerFixture() {
 }
 function descendants(node) { return [node, ...node.children.flatMap(descendants)]; }
 
+function populationDifferenceRows(container) {
+  const table = descendants(container).find((node) => node.tagName === "table"
+    && node.children.some((child) => child.tagName === "caption"
+      && child.textContent === "Persistent population differences across the recorded interval"));
+  assert.ok(table, "the saved report needs its observed population-difference table");
+  return table.children.find((node) => node.tagName === "tbody").children
+    .map((row) => row.children.map((cell) => cell.textContent));
+}
+
+test("rendered outcomes expose the measured recovery threshold and descriptive population differences", async () => {
+  const container = containerFixture();
+  renderStudyReport(container, await parse(reportFixture()));
+  assert.match(container.textContent, /Recovery threshold: 3 living agents \(at least 80% of the baseline, rounded up\)/);
+  assert.match(container.textContent, /tick 11, 1 tick\(s\) after the trough at tick 10/);
+  assert.match(container.textContent, /No recovery duration is reported because the final population is below the threshold/);
+  assert.deepEqual(populationDifferenceRows(container), [
+    ["Accumulated control − treatment", "+2 agent-ticks"],
+    ["Normalized absolute trajectory difference", fixedDecimal("0.2222222")],
+    ["Terminal control − treatment", "+1 agents"],
+    ["Terminal gap relative to control", "+" + fixedDecimal("33.33333") + "%"],
+    ["Terminal deficit / largest observed deficit", "1"],
+    ["Absolute terminal gap above 5%", "Yes"],
+  ]);
+  assert.match(container.textContent, /whole recorded interval, including the shared boundary and any ticks before the intervention/);
+  assert.match(container.textContent, /do not establish causality, irreversible change or statistical significance/);
+});
+
 test("report rendering uses safe text, measured endpoint labels and exact provenance", async () => {
   const report = reportFixture();
   report.summary_markdown = "<img src=x onerror=alert(1)>";
@@ -425,7 +628,7 @@ test("report rendering uses safe text, measured endpoint labels and exact proven
   renderStudyReport(container, model);
   const nodes = descendants(container), text = container.textContent;
   assert.equal(container.hidden, false);
-  assert.equal(nodes.filter((node) => node.tagName === "table").length, 2);
+  assert.equal(nodes.filter((node) => node.tagName === "table").length, 3);
   assert.ok(nodes.every((node) => !["img", "script", "a"].includes(node.tagName)));
   assert.match(text, /Δ treatment − control/);
   assert.match(text, /Births in final tick/);

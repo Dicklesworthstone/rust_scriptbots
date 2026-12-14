@@ -1402,6 +1402,106 @@ pub struct LabBranchDivergence {
     pub details: String,
 }
 
+/// Observed population recovery from the actual intervention baseline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabBranchRecovery {
+    /// Earliest completed boundary at the minimum population since the baseline.
+    pub trough_tick: u64,
+    /// Integer population required by the report's 80% recovery rule, with a floor of one.
+    pub threshold_population: usize,
+    /// Whether the terminal population meets that threshold.
+    pub recovered_at_end: bool,
+    /// First post-trough threshold observation, measured in ticks from the trough.
+    /// Absent if the terminal population does not recover or no later sample exists.
+    pub ticks_from_trough: Option<u64>,
+}
+
+impl LabBranchRecovery {
+    /// Exact integer ceiling of 80% of the baseline, with the producer's one-agent floor.
+    #[must_use]
+    pub fn population_target(baseline_population: usize) -> usize {
+        (baseline_population - baseline_population / 5).max(1)
+    }
+
+    /// Check recovery metadata against its retained baseline, trough and terminal observations.
+    #[must_use]
+    pub fn matches_observations(
+        &self,
+        baseline_tick: u64,
+        baseline_population: usize,
+        minimum_population: usize,
+        terminal_tick: u64,
+        terminal_population: usize,
+    ) -> bool {
+        let target = Self::population_target(baseline_population);
+        let later_ticks = terminal_tick.checked_sub(self.trough_tick);
+        self.threshold_population == target
+            && (baseline_tick..=terminal_tick).contains(&self.trough_tick)
+            && minimum_population <= baseline_population
+            && minimum_population <= terminal_population
+            && (self.trough_tick != baseline_tick || minimum_population == baseline_population)
+            && (minimum_population != baseline_population || self.trough_tick == baseline_tick)
+            && (self.trough_tick != terminal_tick || minimum_population == terminal_population)
+            && self.recovered_at_end == (terminal_population >= target)
+            && match (self.recovered_at_end, later_ticks, self.ticks_from_trough) {
+                (false, Some(_), None) | (true, Some(0), None) => true,
+                (true, Some(remaining), Some(elapsed)) => {
+                    elapsed > 0
+                        && elapsed <= remaining
+                        && (minimum_population < target || elapsed == 1)
+                }
+                _ => false,
+            }
+    }
+}
+
+/// Descriptive differences across the complete recorded control/treatment trajectories.
+/// These observations do not establish statistical significance or causal hysteresis.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LabBranchPopulationDifference {
+    /// Sum of control population minus treatment population over all recorded boundaries.
+    pub integrated_deficit: f64,
+    /// Sum of absolute population differences divided by max(sum of control populations, 1).
+    pub normalized_difference: f64,
+    /// Terminal control-minus-treatment population divided by max(control population, 1).
+    pub terminal_gap: f64,
+    /// Positive terminal population deficit divided by the peak positive deficit, or zero.
+    pub residual_deficit_fraction: f64,
+    /// Whether the absolute reported terminal gap exceeds the descriptive 5% threshold.
+    pub exceeds_five_percent: bool,
+}
+
+impl LabBranchPopulationDifference {
+    /// Validate the producer's descriptive ratios without inventing missing trajectory samples.
+    #[must_use]
+    pub fn is_bounded(&self) -> bool {
+        self.integrated_deficit.is_finite()
+            && self.normalized_difference.is_finite()
+            && self.normalized_difference >= 0.0
+            && self.terminal_gap.is_finite()
+            && self.terminal_gap <= 1.0
+            && self.residual_deficit_fraction.is_finite()
+            && (0.0..=1.0).contains(&self.residual_deficit_fraction)
+            && self.exceeds_five_percent == (self.terminal_gap.abs() > 0.05)
+            && ((self.terminal_gap > 0.0) == (self.residual_deficit_fraction > 0.0))
+            && (self.normalized_difference > 0.0
+                || (self.integrated_deficit == 0.0 && self.terminal_gap == 0.0))
+    }
+
+    /// Bind the reported terminal gap to the two actual endpoint populations.
+    #[must_use]
+    pub fn matches_terminal(&self, control_population: usize, treatment_population: usize) -> bool {
+        let (Ok(control), Ok(treatment)) = (
+            u32::try_from(control_population),
+            u32::try_from(treatment_population),
+        ) else {
+            return false;
+        };
+        let expected = (f64::from(control) - f64::from(treatment)) / f64::from(control.max(1));
+        self.is_bounded() && (self.terminal_gap - expected).abs() <= 1e-12 * expected.abs().max(1.0)
+    }
+}
+
 /// Compact terminal observations for one verified branch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LabBranchOutcome {
@@ -1430,6 +1530,10 @@ pub struct LabBranchOutcome {
     pub baseline_population: usize,
     /// Final/baseline population ratio, unavailable for an empty baseline population.
     pub recovery_ratio: Option<f64>,
+    /// Retained trough and recovery timing, including a final-threshold observation.
+    pub recovery: LabBranchRecovery,
+    /// Whole-trajectory observations against control; absent on the control itself.
+    pub population_difference: Option<LabBranchPopulationDifference>,
     /// First observed divergence against control, absent for control.
     pub first_divergence: Option<LabBranchDivergence>,
 }
@@ -2041,8 +2145,20 @@ fn branch_outcome_is_bounded(
         && (outcome.minimum_population == 0) == outcome.extinction_tick.is_some()
         && outcome
             .extinction_tick
-            .is_none_or(|tick| (outcome.baseline_tick..=target_tick).contains(&tick))
+            .is_none_or(|tick| tick == outcome.recovery.trough_tick)
         && ratio_valid
+        && outcome.recovery.matches_observations(
+            outcome.baseline_tick,
+            outcome.baseline_population,
+            outcome.minimum_population,
+            target_tick,
+            outcome.population,
+        )
+        && outcome.population_difference.is_some() == intervention_tick.is_some()
+        && outcome
+            .population_difference
+            .as_ref()
+            .is_none_or(LabBranchPopulationDifference::is_bounded)
         && outcome.first_divergence.as_ref().is_none_or(|divergence| {
             intervention_tick.is_some_and(|tick| divergence.tick > tick)
                 && divergence.tick <= target_tick
@@ -2086,14 +2202,27 @@ pub(crate) fn branch_report_matches_receipt(
         && report.treatment.as_ref().is_none_or(|treatment| {
             (branch.intervention_tick != Some(report.source_tick)
                 || treatment.baseline_population == report.control.baseline_population)
-                && (treatment.final_digest == report.control.final_digest
-                    || treatment.first_divergence.is_some())
+                && (treatment.first_divergence.is_some()
+                    || (treatment.final_digest == report.control.final_digest
+                        && treatment.population == report.control.population
+                        && treatment.total_food == report.control.total_food
+                        && treatment.total_energy == report.control.total_energy
+                        && treatment.average_health == report.control.average_health))
                 && branch_outcome_is_bounded(
                     treatment,
                     report.source_tick,
                     report.target_tick,
                     branch.intervention_tick,
                 )
+                && treatment
+                    .population_difference
+                    .as_ref()
+                    .is_some_and(|difference| {
+                        difference.matches_terminal(report.control.population, treatment.population)
+                            && (treatment.first_divergence.is_some()
+                                || (difference.integrated_deficit == 0.0
+                                    && difference.normalized_difference == 0.0))
+                    })
         })
 }
 
@@ -5238,6 +5367,28 @@ pub fn branch_report_lines(report: &LabBranchReport) -> Vec<String> {
             (Some(treatment), Some(control)) => format!("Terminal mean-health difference: {:+.3} health units.", treatment - control),
             _ => "Terminal mean-health difference: unavailable because at least one arm has no living agents.".into(),
         });
+        if let Some(difference) = &treatment.population_difference {
+            lines.push(format!(
+                "Whole-trajectory population difference (control minus treatment): {:+.3} agent-ticks; normalized absolute difference {:.6}.",
+                difference.integrated_deficit, difference.normalized_difference,
+            ));
+            lines.push(if control.population == 0 {
+                "Terminal population gap relative to control: unavailable (empty control population); the 5% marker is also unavailable.".into()
+            } else {
+                format!(
+                    "Terminal population gap relative to control: {:+.2}%; absolute gap above 5%: {}.",
+                    100.0 * difference.terminal_gap,
+                    if difference.exceeds_five_percent { "yes" } else { "no" },
+                )
+            });
+            lines.push(format!(
+                "Positive terminal population deficit / largest observed positive deficit: {:.6}.",
+                difference.residual_deficit_fraction,
+            ));
+            lines.push("Trajectory differences include the saved boundary and any observations before intervention. Positive accumulated control minus treatment means fewer treatment agents across those observations.".into());
+            lines.push("Normalized absolute difference divides by the sum of control populations, with a denominator of at least one. The residual fraction is zero when no positive terminal deficit remains.".into());
+            lines.push("These are descriptive population observations. The 5% marker does not establish causality, irreversible change or statistical significance.".into());
+        }
         if let Some(divergence) = &treatment.first_divergence {
             lines.push(format!(
                 "First observed divergence: tick {}, digest lane {}; intervention applied at completed boundary {}.",
@@ -5451,6 +5602,36 @@ fn append_branch_outcome_metrics(lines: &mut Vec<String>, label: &str, outcome: 
         },
         |ratio| format!("{label} final/baseline population ratio: {ratio:.3}."),
     ));
+    lines.push(format!(
+        "{label} earliest population trough: {} agents at tick {}.",
+        outcome.minimum_population, outcome.recovery.trough_tick,
+    ));
+    if outcome.baseline_population == 0 {
+        lines.push(format!(
+            "{label} baseline-relative recovery: unavailable (empty baseline population)."
+        ));
+    } else {
+        lines.push(format!(
+            "{label} recovery threshold: {} living agents (80% of baseline, rounded up); final population {} threshold.",
+            outcome.recovery.threshold_population,
+            if outcome.recovery.recovered_at_end { "meets" } else { "is below" },
+        ));
+        if let Some(elapsed) = outcome.recovery.ticks_from_trough {
+            if let Some(tick) = outcome.recovery.trough_tick.checked_add(elapsed) {
+                lines.push(format!(
+                    "{label} first qualifying observation after the trough: tick {tick}, {elapsed} ticks after the trough."
+                ));
+            }
+        } else if outcome.recovery.recovered_at_end {
+            lines.push(format!(
+                "{label} earliest trough is the terminal observation; no later observation exists to measure a recovery duration."
+            ));
+        } else {
+            lines.push(format!(
+                "{label} recovery duration: unavailable because the final population is below the threshold."
+            ));
+        }
+    }
     lines.push(format!(
         "{label} terminal scientific digest: {}.",
         outcome.final_digest
@@ -6342,6 +6523,13 @@ mod tests {
             baseline_tick: receipt.source_tick,
             baseline_population: 3,
             recovery_ratio: Some(1.0),
+            recovery: LabBranchRecovery {
+                trough_tick: receipt.source_tick,
+                threshold_population: 3,
+                recovered_at_end: true,
+                ticks_from_trough: Some(1),
+            },
+            population_difference: None,
             first_divergence: None,
         };
         let treatment = LabBranchOutcome {
@@ -6353,6 +6541,19 @@ mod tests {
             command_applied_tick: Some(receipt.source_tick),
             minimum_population: 2,
             recovery_ratio: Some(2.0 / 3.0),
+            recovery: LabBranchRecovery {
+                trough_tick: receipt.target_tick,
+                threshold_population: 3,
+                recovered_at_end: false,
+                ticks_from_trough: None,
+            },
+            population_difference: Some(LabBranchPopulationDifference {
+                integrated_deficit: 1.0,
+                normalized_difference: 1.0 / 36.0,
+                terminal_gap: 1.0 / 3.0,
+                residual_deficit_fraction: 1.0,
+                exceeds_five_percent: true,
+            }),
             first_divergence: Some(LabBranchDivergence {
                 tick: receipt.source_tick + 1,
                 stage: "food".into(),
@@ -6378,6 +6579,161 @@ mod tests {
             control,
             treatment: Some(treatment),
         }
+    }
+
+    #[test]
+    fn observed_recovery_preserves_terminal_troughs_and_exact_large_boundaries() {
+        // Observed populations [10, 3, 8, 9] at the last four representable ticks.
+        let recovered = LabBranchRecovery {
+            trough_tick: u64::MAX - 2,
+            threshold_population: 8,
+            recovered_at_end: true,
+            ticks_from_trough: Some(1),
+        };
+        assert!(recovered.matches_observations(u64::MAX - 3, 10, 3, u64::MAX, 9));
+        let mut invalid = recovered.clone();
+        invalid.ticks_from_trough = Some(3);
+        assert!(!invalid.matches_observations(u64::MAX - 3, 10, 3, u64::MAX, 9));
+
+        // [10, 9, 8] still meets the threshold, but no sample follows its trough.
+        let terminal_trough = LabBranchRecovery {
+            trough_tick: 42,
+            threshold_population: 8,
+            recovered_at_end: true,
+            ticks_from_trough: None,
+        };
+        assert!(terminal_trough.matches_observations(40, 10, 8, 42, 8));
+        assert!(!terminal_trough.matches_observations(40, 10, 7, 42, 8));
+        let mut invalid = terminal_trough.clone();
+        invalid.ticks_from_trough = Some(1);
+        assert!(!invalid.matches_observations(40, 10, 8, 42, 8));
+
+        // [10, 10, 10] qualifies immediately after the earliest trough.
+        let mut constant = terminal_trough;
+        constant.trough_tick = 40;
+        constant.ticks_from_trough = Some(1);
+        assert!(constant.matches_observations(40, 10, 10, 42, 10));
+        constant.ticks_from_trough = Some(2);
+        assert!(!constant.matches_observations(40, 10, 10, 42, 10));
+
+        // An empty baseline can acquire agents, but has no baseline-relative percentage.
+        let empty = LabBranchRecovery {
+            trough_tick: 40,
+            threshold_population: 1,
+            recovered_at_end: true,
+            ticks_from_trough: Some(2),
+        };
+        assert!(empty.matches_observations(40, 0, 0, 42, 1));
+        assert_eq!(LabBranchRecovery::population_target(0), 1);
+        assert_eq!(LabBranchRecovery::population_target(6), 5);
+        assert_eq!(
+            LabBranchRecovery::population_target(usize::MAX),
+            usize::MAX - usize::MAX / 5,
+        );
+    }
+
+    #[test]
+    fn saved_study_recovery_and_population_path_evidence_is_validated_and_displayed() {
+        let receipt = branch_test_receipt(&branch_test_draft(), "completed");
+        let report = branch_test_report();
+        assert!(branch_report_matches_receipt(&report, &receipt));
+        let lines = branch_report_lines(&report).join("\n");
+        assert!(lines.contains("Control recovery threshold: 3 living agents"));
+        assert!(lines.contains(
+            "Treatment recovery duration: unavailable because the final population is below"
+        ));
+        assert!(lines.contains(
+            "Whole-trajectory population difference (control minus treatment): +1.000 agent-ticks"
+        ));
+        assert!(lines.contains("Terminal population gap relative to control: +33.33%"));
+        assert!(lines.contains(
+            "does not establish causality, irreversible change or statistical significance"
+        ));
+
+        for mismatch in 0..14 {
+            let mut changed = report.clone();
+            let treatment = changed.treatment.as_mut().unwrap();
+            match mismatch {
+                0 => treatment.recovery.threshold_population = 2,
+                1 => treatment.recovery.recovered_at_end = true,
+                2 => treatment.recovery.ticks_from_trough = Some(1),
+                3 => treatment.recovery.trough_tick = changed.source_tick,
+                4 => treatment.recovery.trough_tick = changed.target_tick + 1,
+                5 => treatment.population_difference = None,
+                6 => {
+                    treatment
+                        .population_difference
+                        .as_mut()
+                        .unwrap()
+                        .terminal_gap = 0.5
+                }
+                7 => {
+                    treatment
+                        .population_difference
+                        .as_mut()
+                        .unwrap()
+                        .normalized_difference = -1.0
+                }
+                8 => {
+                    treatment
+                        .population_difference
+                        .as_mut()
+                        .unwrap()
+                        .integrated_deficit = f64::NAN
+                }
+                9 => {
+                    treatment
+                        .population_difference
+                        .as_mut()
+                        .unwrap()
+                        .residual_deficit_fraction = 1.1
+                }
+                10 => {
+                    treatment
+                        .population_difference
+                        .as_mut()
+                        .unwrap()
+                        .residual_deficit_fraction = 0.0
+                }
+                11 => {
+                    treatment
+                        .population_difference
+                        .as_mut()
+                        .unwrap()
+                        .exceeds_five_percent = false
+                }
+                12 => {
+                    changed.control.population_difference = treatment.population_difference.clone()
+                }
+                13 => changed.control.recovery.ticks_from_trough = Some(2),
+                _ => unreachable!(),
+            }
+            assert!(
+                !branch_report_matches_receipt(&changed, &receipt),
+                "mismatch {mismatch}"
+            );
+        }
+
+        // More treatment agents produces a negative signed deficit, without a positive residual.
+        let mut increased = report;
+        let treatment = increased.treatment.as_mut().unwrap();
+        treatment.population = 4;
+        treatment.minimum_population = 3;
+        treatment.recovery_ratio = Some(4.0 / 3.0);
+        treatment.recovery = increased.control.recovery.clone();
+        treatment.population_difference = Some(LabBranchPopulationDifference {
+            integrated_deficit: -1.0,
+            normalized_difference: 1.0 / 36.0,
+            terminal_gap: -1.0 / 3.0,
+            residual_deficit_fraction: 0.0,
+            exceeds_five_percent: true,
+        });
+        assert!(branch_report_matches_receipt(&increased, &receipt));
+        assert!(
+            branch_report_lines(&increased)
+                .join("\n")
+                .contains("-1.000 agent-ticks")
+        );
     }
 
     #[test]
@@ -6862,7 +7218,7 @@ mod tests {
         let report = branch_test_report();
         assert!(branch_report_matches_receipt(&report, &receipt));
         let lines = branch_report_lines(&report);
-        assert!(lines.len() <= 32);
+        assert!(lines.len() <= 48);
         let rendered = lines.join("\n");
         assert!(rendered.contains(&u64::MAX.to_string()));
         assert!(rendered.contains("descriptive outcomes"));
@@ -6965,6 +7321,7 @@ mod tests {
         treatment.baseline_tick = due;
         treatment.baseline_population = 4;
         treatment.recovery_ratio = Some(0.5);
+        treatment.recovery.threshold_population = 4;
         let divergence = treatment.first_divergence.as_mut().unwrap();
         divergence.tick = due + 1;
         divergence.command_applied_tick = due;
@@ -7065,6 +7422,10 @@ mod tests {
         treatment.total_energy = 0.0;
         treatment.average_health = None;
         treatment.recovery_ratio = Some(0.0);
+        let difference = treatment.population_difference.as_mut().unwrap();
+        difference.integrated_deficit = 3.0;
+        difference.normalized_difference = 3.0 / 36.0;
+        difference.terminal_gap = 1.0;
         assert!(branch_report_matches_receipt(&extinct, &receipt));
         assert!(
             branch_report_lines(&extinct)
@@ -7079,9 +7440,24 @@ mod tests {
         empty_source.control.average_health = None;
         empty_source.control.total_energy = 0.0;
         empty_source.control.recovery_ratio = None;
+        empty_source.control.recovery = LabBranchRecovery {
+            trough_tick: empty_source.source_tick,
+            threshold_population: 1,
+            recovered_at_end: false,
+            ticks_from_trough: None,
+        };
         let treatment = empty_source.treatment.as_mut().unwrap();
         treatment.baseline_population = 0;
         treatment.recovery_ratio = None;
+        treatment.extinction_tick = Some(empty_source.source_tick);
+        treatment.recovery = empty_source.control.recovery.clone();
+        treatment.population_difference = Some(LabBranchPopulationDifference {
+            integrated_deficit: 0.0,
+            normalized_difference: 0.0,
+            terminal_gap: 0.0,
+            residual_deficit_fraction: 0.0,
+            exceeds_five_percent: false,
+        });
         assert!(branch_report_matches_receipt(&empty_source, &receipt));
         assert!(
             branch_report_lines(&empty_source)

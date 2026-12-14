@@ -147,6 +147,10 @@ function finite(value, label, minimum = -Infinity, maximum = Infinity) {
       || value.value < minimum || value.value > maximum) refuse(label + " is not a finite bounded number");
   return value.value;
 }
+function observationsAgree(actual, expected) {
+  return Number.isFinite(actual) && Number.isFinite(expected)
+    && Math.abs(actual - expected) <= 1e-12 * Math.max(1, Math.abs(expected));
+}
 function tick(value, label, low, high) {
   const result = count(value, label);
   if (result < low || result > high) refuse(label + " falls outside the observed study");
@@ -201,21 +205,41 @@ function readArm(value, status, rootSeed) {
       || count(recovery.trough_population, "trough population") !== minimum) refuse("recovery observations disagree");
   const baselinePopulation = count(recovery.pre_intervention_population, "baseline population");
   const troughTick = tick(recovery.trough_tick, "trough tick", baselineTick, high);
-  if (minimum > baselinePopulation) refuse("trough exceeds its population baseline");
+  if (minimum > baselinePopulation || (troughTick === baselineTick) !== (minimum === baselinePopulation)
+      || (troughTick === high && minimum !== terminal.population)
+      || (minimum === 0 && firstZero !== troughTick)) refuse("trough disagrees with its earliest observed minimum");
   const ratio = finite(recovery.recovery_ratio, "recovery ratio", 0);
   const expectedRatio = terminal.population / Math.max(1, baselinePopulation);
-  if (Math.abs(ratio - expectedRatio) > 1e-12 * Math.max(1, expectedRatio)) refuse("recovery ratio disagrees with its populations");
+  if (!observationsAgree(ratio, expectedRatio)) refuse("recovery ratio disagrees with its populations");
+  // Match the producer's integer ceiling without multiplying a large exact count.
+  const thresholdPopulation = Math.max(1, baselinePopulation - Math.floor(baselinePopulation / 5));
   const recovered = boolean(recovery.recovered, "recovery flag");
   const recoveryTicks = optionalTick(recovery.recovery_ticks, "recovery duration", 1, high - troughTick);
-  if (!recovered && recoveryTicks !== null) refuse("unrecovered trajectory declares a recovery duration");
+  if (recovered !== (terminal.population >= thresholdPopulation)) refuse("recovery flag disagrees with the terminal population threshold");
+  if ((recoveryTicks !== null) !== (recovered && troughTick < high)
+      || (recoveryTicks !== null && minimum >= thresholdPopulation && recoveryTicks !== 1)) {
+    refuse("recovery duration disagrees with the observed trough and terminal boundary");
+  }
 
   const hysteresis = value.hysteresis;
   shape(hysteresis, ["integrated_trajectory_deficit", "normalized_trajectory_difference",
     "terminal_trajectory_gap", "hysteresis_index", "path_dependence_detected"], [], "trajectory assessment");
-  for (const key of ["integrated_trajectory_deficit", "normalized_trajectory_difference", "terminal_trajectory_gap", "hysteresis_index"]) {
-    finite(hysteresis[key], key);
+  const populationDifference = {
+    integratedDeficit: finite(hysteresis.integrated_trajectory_deficit, "integrated population deficit"),
+    normalizedDifference: finite(hysteresis.normalized_trajectory_difference, "normalized population difference", 0),
+    terminalGap: finite(hysteresis.terminal_trajectory_gap, "terminal population gap"),
+    residualDeficitFraction: finite(hysteresis.hysteresis_index, "residual population deficit fraction", 0, 1),
+    exceedsFivePercent: boolean(hysteresis.path_dependence_detected, "terminal population difference marker"),
+  };
+  if (populationDifference.exceedsFivePercent !== (Math.abs(populationDifference.terminalGap) > 0.05)
+      || (populationDifference.residualDeficitFraction > 0) !== (populationDifference.terminalGap > 0)
+      || (populationDifference.normalizedDifference === 0
+        && (populationDifference.integratedDeficit !== 0 || populationDifference.terminalGap !== 0))
+      || (isControl && (populationDifference.integratedDeficit !== 0 || populationDifference.normalizedDifference !== 0
+        || populationDifference.terminalGap !== 0 || populationDifference.residualDeficitFraction !== 0
+        || populationDifference.exceedsFivePercent))) {
+    refuse("population difference observations disagree");
   }
-  boolean(hysteresis.path_dependence_detected, "path-dependence flag");
 
   let divergence = null;
   if (value.first_divergence !== null) {
@@ -257,11 +281,19 @@ function readArm(value, status, rootSeed) {
       meanDifference: finite(effect.mean_diff, "mean trajectory difference"),
       standardDeviation: finite(effect.sd_diff, "trajectory difference standard deviation", 0) });
   }
+  const populationEffect = effects.find((effect) => effect.metric === "population");
+  if (populationEffect && !observationsAgree(populationDifference.integratedDeficit,
+      -populationEffect.meanDifference * populationEffect.observations)) {
+    refuse("accumulated population deficit disagrees with its recorded trajectory mean");
+  }
   if (value.bundle_path !== null) string(value.bundle_path, "bundle path", 8192);
   if (value.bundle_verified !== true) refuse("managed branch bundle verification is absent");
   return { id: value.branch_id, label: isControl ? "Control" : "Treatment", interventionTick: applied,
     terminal, minimumPopulation: minimum, firstZeroTick: firstZero, baselineTick, baselinePopulation,
-    troughTick, recoveryRatio: baselinePopulation === 0 ? null : ratio, divergence, effects };
+    troughTick, recoveryRatio: baselinePopulation === 0 ? null : ratio,
+    recovery: { thresholdPopulation, recoveredAtEnd: recovered, ticksFromTrough: recoveryTicks,
+      thresholdTick: recoveryTicks === null ? null : troughTick + recoveryTicks },
+    populationDifference: isControl ? null : populationDifference, divergence, effects };
 }
 
 /** Parse only a verified download associated with the currently selected completed receipt.
@@ -326,8 +358,13 @@ export async function parseSavedStudyReport(blob, context) {
       || (treatment?.interventionTick === status.source_tick && treatment.baselinePopulation !== checkpoint.agent_count))) {
     refuse("study population baseline differs from the selected checkpoint");
   }
+  if (treatment && !observationsAgree(treatment.populationDifference.terminalGap,
+      (control.terminal.population - treatment.terminal.population) / Math.max(1, control.terminal.population))) {
+    refuse("terminal population gap disagrees with the paired endpoint observations");
+  }
   if (treatment && !treatment.divergence && (treatment.terminal.digest !== control.terminal.digest
       || METRICS.some(([key]) => treatment.terminal[key] !== control.terminal[key])
+      || treatment.populationDifference.integratedDeficit !== 0 || treatment.populationDifference.normalizedDifference !== 0
       || treatment.effects.some((effect) => effect.meanDifference !== 0 || effect.standardDeviation !== 0))) {
     refuse("changed outcomes lack a reported first divergence");
   }
@@ -405,6 +442,26 @@ export function renderStudyReport(container, model) {
         displayNumber(row.standardDeviation), displayNumber(row.observations, true)])));
     nodes.push(element("p", "Paired timepoints include the saved boundary and every observed tick. These correlated observations represent one starting seed."));
   }
+  if (model.hasTreatment) {
+    const control = model.arms[0], treatment = model.arms[1], difference = treatment.populationDifference;
+    const relativeGap = control.terminal.population === 0
+      ? "Unavailable: the control population is zero."
+      : displayNumber(100 * difference.terminalGap, false, true) + "%";
+    const terminalMarker = control.terminal.population === 0
+      ? "Unavailable: the control population is zero."
+      : difference.exceedsFivePercent ? "Yes" : "No";
+    nodes.push(table("Persistent population differences across the recorded interval", ["Measure", "Observed value"], [
+      ["Accumulated control − treatment", displayNumber(difference.integratedDeficit, false, true) + " agent-ticks"],
+      ["Normalized absolute trajectory difference", displayNumber(difference.normalizedDifference)],
+      ["Terminal control − treatment", displayNumber(control.terminal.population - treatment.terminal.population, true, true) + " agents"],
+      ["Terminal gap relative to control", relativeGap],
+      ["Terminal deficit / largest observed deficit", displayNumber(difference.residualDeficitFraction)],
+      ["Absolute terminal gap above 5%", terminalMarker],
+    ]));
+    nodes.push(element("p", "Accumulated and normalized differences use the whole recorded interval, including the shared boundary and any ticks before the intervention. Positive accumulated control − treatment means fewer treatment agents across those observations."));
+    nodes.push(element("p", "The normalized difference is the sum of absolute population differences divided by the control population sum, with a denominator of at least one. The residual fraction is the final positive deficit divided by the largest observed positive deficit, or zero when no positive deficit remains."));
+    nodes.push(element("p", "The 5% marker describes only the terminal gap. These observations do not establish causality, irreversible change or statistical significance."));
+  }
   for (const arm of model.arms) {
     nodes.push(element("h4", arm.label + " trajectory"));
     nodes.push(element("p", arm.firstZeroTick === null
@@ -414,6 +471,21 @@ export function renderStudyReport(container, model) {
       + "; trough " + arm.minimumPopulation + " at tick " + arm.troughTick + ". "
       + (arm.recoveryRatio === null ? "A recovery percentage is undefined for a zero-population baseline."
         : "Final population is " + displayNumber(100 * arm.recoveryRatio) + "% of that baseline.")));
+    if (arm.baselinePopulation === 0) {
+      nodes.push(element("p", "A baseline-relative recovery threshold and recovery duration are unavailable for this empty baseline."));
+    } else {
+      nodes.push(element("p", "Recovery threshold: " + arm.recovery.thresholdPopulation
+        + " living agents (at least 80% of the baseline, rounded up). The final population "
+        + (arm.recovery.recoveredAtEnd ? "meets" : "is below") + " that threshold."));
+      if (arm.recovery.ticksFromTrough !== null) {
+        nodes.push(element("p", "First qualifying observation after the earliest trough: tick " + arm.recovery.thresholdTick
+          + ", " + arm.recovery.ticksFromTrough + " tick(s) after the trough at tick " + arm.troughTick + "."));
+      } else if (arm.recovery.recoveredAtEnd) {
+        nodes.push(element("p", "The earliest trough is the terminal observation; no later observation exists to measure a recovery duration."));
+      } else {
+        nodes.push(element("p", "No recovery duration is reported because the final population is below the threshold."));
+      }
+    }
     if (arm.id === "treatment") {
       nodes.push(element("p", "Intervention boundary: tick " + arm.interventionTick + ". "
         + (arm.divergence ? "First observed digest difference: tick " + arm.divergence.tick + ", lane " + arm.divergence.stage + "."

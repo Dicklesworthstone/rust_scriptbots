@@ -908,7 +908,9 @@ fn bounded_text(mut text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lab_workflows::{LabBranchDivergence, LabBranchOutcome};
+    use crate::lab_workflows::{
+        LabBranchDivergence, LabBranchOutcome, LabBranchPopulationDifference, LabBranchRecovery,
+    };
     use crate::{
         AdmissionSequence, ApplicationFailure, CommandEnvelope, HostCommand, HostCore,
         HostCoreOptions, HostPort, JournalFailure, ManualHostDriver, ManualInstant,
@@ -1101,6 +1103,13 @@ mod tests {
             baseline_tick: cut.tick,
             baseline_population: cut.agent_count,
             recovery_ratio: Some(1.0),
+            recovery: LabBranchRecovery {
+                trough_tick: cut.tick,
+                threshold_population: LabBranchRecovery::population_target(cut.agent_count),
+                recovered_at_end: true,
+                ticks_from_trough: Some(1),
+            },
+            population_difference: None,
             first_divergence: None,
         };
         let treatment = LabBranchOutcome {
@@ -1108,6 +1117,14 @@ mod tests {
             total_energy: 5.5,
             final_digest: "3333333333333333".to_owned(),
             command_applied_tick: Some(cut.tick),
+            recovery: control.recovery.clone(),
+            population_difference: Some(LabBranchPopulationDifference {
+                integrated_deficit: 0.0,
+                normalized_difference: 0.0,
+                terminal_gap: 0.0,
+                residual_deficit_fraction: 0.0,
+                exceeds_five_percent: false,
+            }),
             first_divergence: Some(LabBranchDivergence {
                 tick: cut.tick + 1,
                 stage: "food".to_owned(),

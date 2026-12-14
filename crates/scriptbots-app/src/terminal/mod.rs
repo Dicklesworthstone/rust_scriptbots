@@ -23920,8 +23920,12 @@ for case in ('panic', 'subscription', 'renderer'):
         branch: &scriptbots_runtime::lab_workflows::LabCheckpointBranch,
     ) -> scriptbots_runtime::lab_workflows::LabBranchReport {
         use scriptbots_runtime::lab_workflows::{
-            LabBranchDivergence, LabBranchOutcome, LabBranchReport,
+            LabBranchDivergence, LabBranchOutcome, LabBranchPopulationDifference,
+            LabBranchRecovery, LabBranchReport,
         };
+        // The treatment matches the two-agent control until its terminal extinction.
+        let population_samples =
+            u32::try_from(branch.target_tick - branch.source_tick + 1).unwrap();
         let control = LabBranchOutcome {
             tick: branch.target_tick,
             population: 2,
@@ -23935,6 +23939,13 @@ for case in ('panic', 'subscription', 'renderer'):
             baseline_tick: branch.source_tick,
             baseline_population: 2,
             recovery_ratio: Some(1.0),
+            recovery: LabBranchRecovery {
+                trough_tick: branch.source_tick,
+                threshold_population: 2,
+                recovered_at_end: true,
+                ticks_from_trough: Some(1),
+            },
+            population_difference: None,
             first_divergence: None,
         };
         let treatment = LabBranchOutcome {
@@ -23947,6 +23958,19 @@ for case in ('panic', 'subscription', 'renderer'):
             minimum_population: 0,
             extinction_tick: Some(branch.target_tick),
             recovery_ratio: Some(0.0),
+            recovery: LabBranchRecovery {
+                trough_tick: branch.target_tick,
+                threshold_population: 2,
+                recovered_at_end: false,
+                ticks_from_trough: None,
+            },
+            population_difference: Some(LabBranchPopulationDifference {
+                integrated_deficit: 2.0,
+                normalized_difference: 2.0 / (2.0 * f64::from(population_samples)),
+                terminal_gap: 1.0,
+                residual_deficit_fraction: 1.0,
+                exceeds_five_percent: true,
+            }),
             first_divergence: Some(LabBranchDivergence {
                 tick: branch.source_tick + 1,
                 stage: "food".into(),
@@ -24147,6 +24171,24 @@ for case in ('panic', 'subscription', 'renderer'):
         assert!(text.contains("Control: 2 living agents; food 4.000"));
         assert!(text.contains("Treatment: 0 living agents; food 8.000"));
         assert!(text.contains("Treatment mean health: unavailable (no living agents)"));
+        assert!(text.contains("Control recovery threshold: 2 living agents"));
+        assert!(text.contains("Treatment recovery threshold: 2 living agents"));
+        assert!(text.contains("final population is below threshold"));
+        assert!(text.contains(
+            "Whole-trajectory population difference (control minus treatment): +2.000 agent-ticks",
+        ));
+        assert!(text.contains("normalized absolute difference 0.333333"));
+        assert!(text.contains("Terminal population gap relative to control: +100.00%"));
+        assert!(text.contains("absolute gap above 5%: yes"));
+        let retained = terminal_replay_fixture_branch(total - 1);
+        assert!(text.contains(&format!(
+            "Treatment earliest population trough: 0 agents at tick {}",
+            retained.target_tick
+        )));
+        assert!(text.contains(&format!(
+            "Control first qualifying observation after the trough: tick {}",
+            retained.source_tick + 1
+        )));
         assert!(text.contains("food +4.000 food energy units"));
         assert!(text.contains(&u64::MAX.to_string()));
         terminal_lab_key(simulator.model_mut(), K::PageDown);

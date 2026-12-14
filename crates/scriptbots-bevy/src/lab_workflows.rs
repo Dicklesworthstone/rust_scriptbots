@@ -2807,9 +2807,10 @@ mod tests {
     use crate::terrain_tests::{motion_test_source, sample_world_snapshot};
     use scriptbots_runtime::lab_workflows::{
         LAB_MAX_EXPERIMENT_FAMILIES, LAB_MAX_VARIANTS, LabBranchCapabilities, LabBranchCreation,
-        LabBranchDivergence, LabBranchDraft, LabBranchOutcome, LabBranchReport, LabCheckpoint,
-        LabCheckpointBranch, LabCheckpointBranchPage, LabCheckpointPage, LabCheckpointSave,
-        LabComparison, LabExperiment, LabExperimentCreation, LabExperimentDraft, LabExperimentPage,
+        LabBranchDivergence, LabBranchDraft, LabBranchOutcome, LabBranchPopulationDifference,
+        LabBranchRecovery, LabBranchReport, LabCheckpoint, LabCheckpointBranch,
+        LabCheckpointBranchPage, LabCheckpointPage, LabCheckpointSave, LabComparison,
+        LabExperiment, LabExperimentCreation, LabExperimentDraft, LabExperimentPage,
         LabExperimentParameter, LabExperimentParameterCapability, LabExperimentSummary,
         LabVariantProgress, LabWorkflowRequest, LabWorkflowResponse,
     };
@@ -5330,6 +5331,9 @@ mod tests {
             artifact_id: Some("retained-report-1".into()),
             error_reason: None,
         };
+        // Both populations stay at three until the treatment loses one agent at the target.
+        let population_samples =
+            u32::try_from(branch.target_tick - branch.source_tick + 1).unwrap();
         let report = LabBranchReport {
             branch_id: branch.branch_id.clone(),
             artifact_id: branch.artifact_id.clone().unwrap(),
@@ -5355,6 +5359,13 @@ mod tests {
                 baseline_tick: branch.source_tick,
                 baseline_population: 3,
                 recovery_ratio: Some(1.0),
+                recovery: LabBranchRecovery {
+                    trough_tick: branch.source_tick,
+                    threshold_population: 3,
+                    recovered_at_end: true,
+                    ticks_from_trough: Some(1),
+                },
+                population_difference: None,
                 first_divergence: None,
             },
             treatment: Some(LabBranchOutcome {
@@ -5370,6 +5381,19 @@ mod tests {
                 baseline_tick: branch.intervention_tick.unwrap(),
                 baseline_population: 3,
                 recovery_ratio: Some(2.0 / 3.0),
+                recovery: LabBranchRecovery {
+                    trough_tick: branch.target_tick,
+                    threshold_population: 3,
+                    recovered_at_end: false,
+                    ticks_from_trough: None,
+                },
+                population_difference: Some(LabBranchPopulationDifference {
+                    integrated_deficit: 1.0,
+                    normalized_difference: 1.0 / (3.0 * f64::from(population_samples)),
+                    terminal_gap: 1.0 / 3.0,
+                    residual_deficit_fraction: 1.0,
+                    exceeds_five_percent: true,
+                }),
                 first_divergence: Some(LabBranchDivergence {
                     tick: branch.intervention_tick.unwrap() + 1,
                     stage: "food".into(),
@@ -5651,6 +5675,34 @@ mod tests {
         );
         let rows = panel_rows(model, app.world().resource::<LabPresentation>());
         assert!(rows.len() <= MAX_PANEL_ROWS);
+        assert!(rows.iter().any(|row| {
+            row.text
+                .contains("Control recovery threshold: 3 living agents")
+                && row.text.contains("final population meets threshold")
+        }));
+        assert!(rows.iter().any(|row| {
+            row.text
+                .contains("Treatment recovery threshold: 3 living agents")
+                && row.text.contains("final population is below threshold")
+        }));
+        assert!(rows.iter().any(|row| {
+            row.text
+                .contains("Treatment earliest population trough: 2 agents at tick 18")
+        }));
+        assert!(rows.iter().any(|row| {
+            row.text
+                .contains("Control first qualifying observation after the trough: tick 8")
+        }));
+        assert!(rows.iter().any(|row| {
+            row.text.contains(
+                "Whole-trajectory population difference (control minus treatment): +1.000 agent-ticks",
+            ) && row.text.contains("normalized absolute difference 0.027778")
+        }));
+        assert!(rows.iter().any(|row| {
+            row.text
+                .contains("Terminal population gap relative to control: +33.33%")
+                && row.text.contains("absolute gap above 5%: yes")
+        }));
         for line in branch_report_lines(report) {
             assert!(rows.iter().any(|row| row.text == line));
         }

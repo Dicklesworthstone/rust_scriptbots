@@ -2,6 +2,40 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Complete seeded study futures and retained recovery observations (2026-12-13):**
+[Source implemented — Codex; extends the paired study functionality of
+`bd-2z0.11.4`; executable qualification remains separate]
+
+Seeded warmup now captures a complete host envelope before reconstructing each
+independent scientific future. Novelty/curiosity history, behavioral archives,
+consumed communication scrambling state and the other auxiliary scientific state
+survive this cut. Seeded and independently replicated studies can therefore use
+those configurations and immediate or delayed archive resurrection. Every seed
+still creates its own founders and warmup; seeded provenance and repeatable plans
+remain intact. Detached futures do not adopt source owner authority. Incomplete
+raw checkpoints retain their explicit refusals, and archive resurrection without
+an enabled seeded archive is rejected before output creation. Regression source
+compares restored futures with uninterrupted worlds and repeated seeded outputs.
+
+Native and browser study reports now retain and expose the earliest population
+trough, the integer 80% baseline threshold, the terminal threshold observation and
+the first qualifying observation after the trough. They also expose signed
+accumulated control-minus-treatment population, normalized absolute trajectory
+differences, terminal relative gaps and residual positive deficit fractions.
+These use the complete recorded interval, including observations before a delayed
+intervention. Empty population baselines/control endpoints remain explicitly
+unavailable for relative percentages. No observation is presented as proof of
+causality, irreversibility or independent-seed statistical significance.
+
+Shared native validation and the browser parser bind those observations to the
+actual baseline, trough, endpoint and retained trajectory mean. Contradictory
+thresholds, timing, signs, non-finite reductions and untraced differences are
+refused. Regression source covers populated and empty worlds, terminal-only
+troughs, large exact identities, signed population changes, source preservation
+and all three native renderers. Native compilation and scientific execution
+remain unqualified: dependency acquisition stopped before compilation, followed
+by executor loss. No broader acceptance or bead closure is claimed here.
+
 **Completed replay anchors and native investigation controls (2026-12-13):**
 [Source implemented and independently reviewed — Codex; contributions to
 `bd-16g.5` and `bd-bvc6`; DSR and native qualification remain open]
