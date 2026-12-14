@@ -6,6 +6,7 @@ import { MAX_STUDY_REPORT_BYTES, parseSavedStudyReport } from "./study-report.js
 import { MAX_STUDY_TRAJECTORY_BYTES, parseSavedStudyTrajectories, studyTrajectorySources } from "./study-trajectories.js";
 
 export const CHECKPOINT_LAB_PAGE_SIZE = 12;
+export const CHECKPOINT_ARCHIVE_PAGE_SIZE = 6;
 export const MAX_LAB_ARTIFACT_BYTES = 64 * 1024 * 1024;
 // Independent browser scan budget; discovery never follows an unbounded catalog.
 export const MAX_LAB_TRAJECTORY_CATALOG_ARTIFACTS = 256;
@@ -170,6 +171,105 @@ export function validateLabCheckpointPage(page, cursor = null) {
   return page;
 }
 
+/** Saved-archive cursors count occupied cells, with one fixed bounded page. */
+export function parseArchiveCursor(cursor = null) {
+  if (cursor === null) return 0;
+  const offset = BigInt(exactIdentity(cursor));
+  if (offset === 0n || offset > BigInt(Number.MAX_SAFE_INTEGER)
+      || offset % BigInt(CHECKPOINT_ARCHIVE_PAGE_SIZE) !== 0n) {
+    throw new Error("Choose a canonical saved-archive page cursor");
+  }
+  return Number(offset);
+}
+
+/** Read-only evidence for the exact saved source, never the later live archive. */
+export function validateCheckpointArchivePage(value, { sessionId, checkpoint, cursor = null }) {
+  exactIdentity(sessionId, 128);
+  validateLabCheckpoint(checkpoint);
+  validateLabCheckpoint(value?.checkpoint);
+  const offset = parseArchiveCursor(cursor);
+  if (!keys(value, ["schema", "session_id", "checkpoint", "source_checksum", "archive",
+    "availability", "population_headroom", "items", "offset", "next_cursor"])
+      || value.schema !== "scriptbots.checkpoint-archive.v1" || value.session_id !== sessionId
+      || !sameCheckpoint(value.checkpoint, checkpoint) || !checksum(value.source_checksum)
+      || value.source_checksum !== checkpoint.checksum_blake3
+      || !integer(value.population_headroom) || !integer(value.population_headroom + checkpoint.agent_count)
+      || value.offset !== offset || !Array.isArray(value.items)
+      || value.items.length > CHECKPOINT_ARCHIVE_PAGE_SIZE) {
+    throw new Error("The saved archive does not match its selected source, owner or page bounds");
+  }
+  const archive = value.archive;
+  let total = 0, cells = 0n;
+  if (archive !== null) {
+    if (!keys(archive, ["space_version", "quality_metric", "total_cells", "occupied_cells"])
+        || !integer(archive.space_version, 0, 65535)
+        || !["lifetime_intake", "age_at_evaluation", "offspring_count"].includes(archive.quality_metric)
+        || !integer(archive.occupied_cells)) {
+      throw new Error("The saved archive has invalid behavioral-space metadata");
+    }
+    cells = BigInt(exactIdentity(archive.total_cells));
+    total = archive.occupied_cells;
+    if (cells === 0n || BigInt(total) > cells) throw new Error("The saved archive exceeds its behavioral grid");
+  }
+  const available = checkpoint.schema === WORLD_CHECKPOINT_SCHEMA ? "raw_checkpoint"
+    : archive === null ? "disabled" : total === 0 ? "empty"
+      : value.population_headroom === 0 ? "population_limit" : "available";
+  if (value.availability !== available || (available === "raw_checkpoint" && archive !== null)
+      || offset > total || (offset > 0 && offset === total)
+      || value.items.length !== Math.min(CHECKPOINT_ARCHIVE_PAGE_SIZE, total - offset)
+      || value.next_cursor !== (offset + value.items.length < total ? String(offset + value.items.length) : null)) {
+    throw new Error("The saved archive availability or continuation disagrees with its occupied cells");
+  }
+  let previous = -1n;
+  for (const elite of value.items) {
+    if (!keys(elite, ["cell_id", "agent_uid", "inserted_tick", "generation", "quality", "brain_family", "genome_hash"])
+        || !integer(elite.generation, 0, 0xffff_ffff) || !scalar(elite.quality)
+        || !text(elite.brain_family, 128) || !elite.brain_family.trim()
+        || encoder.encode(elite.brain_family).length > 128 || /[\u0000-\u001f\u007f]/.test(elite.brain_family)
+        || !checksum(elite.genome_hash)) {
+      throw new Error("The saved archive contains an invalid elite observation");
+    }
+    const cell = BigInt(exactIdentity(elite.cell_id));
+    exactIdentity(elite.agent_uid);
+    const inserted = BigInt(exactIdentity(elite.inserted_tick));
+    if (cell <= previous || cell >= cells || inserted > BigInt(checkpoint.tick)) {
+      throw new Error("The saved archive repeats, reorders or misattributes an elite");
+    }
+    previous = cell;
+  }
+  return value;
+}
+
+/** The retained evidence is revalidated by the host before creating a study. */
+export function validateArchiveSelection(value, checkpoint) {
+  validateLabCheckpoint(checkpoint);
+  if (!keys(value, ["cell_id", "agent_uid", "genome_hash", "source_checksum", "placement_seed"])
+      || checkpoint.schema !== HOST_CHECKPOINT_SCHEMA || !checksum(value.genome_hash)
+      || !checksum(value.source_checksum) || value.source_checksum !== checkpoint.checksum_blake3) {
+    throw new Error("The selected archived brain must retain its complete saved source and genome identity");
+  }
+  for (const field of ["cell_id", "agent_uid", "placement_seed"]) exactIdentity(value[field]);
+  return value;
+}
+
+/** A distinct admission shape preserves ordinary study requests and exact retries. */
+export function validateArchiveBranchRequest(request) {
+  if (!keys(request, ["sessionId", "checkpoint_id", "checkpoint", "branch_name", "ticks", "archive_selection", "idempotency_key"])
+      || !keys(request.checkpoint, ["checkpoint_id", "tick", "agent_count", "byte_size",
+        "world_digest_v1", "checksum_blake3", "checksum_sha256", "schema", "created_at_utc"], ["description"])
+      || request.checkpoint_id !== request.checkpoint.checkpoint_id
+      || typeof request.branch_name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(request.branch_name)
+      || !integer(request.ticks, 1, MAX_BRANCH_TICKS)
+      || !integer(request.checkpoint.tick + request.ticks)
+      || !text(request.idempotency_key, 1024) || !request.idempotency_key.trim()
+      || encoder.encode(request.idempotency_key).length > 1024) {
+    throw new Error("Invalid inspected-archive study request");
+  }
+  exactIdentity(request.sessionId, 128);
+  validateArchiveSelection(request.archive_selection, request.checkpoint);
+  return request;
+}
+
 /** Build the bounded archive treatment offered by the saved-world form. */
 export function archiveStudyTreatment(count, seed) {
   return validateLabIntervention({ type: "Core", params: {
@@ -319,10 +419,12 @@ function validateAdmission(kind, value, sessionId) {
     throw new Error("Invalid saved request envelope");
   }
   const request = value.request;
+  const archive = kind === "study" && object(request) && Object.hasOwn(request, "archive_selection");
   const common = ["sessionId", "idempotency_key"];
-  if (!keys(request, kind === "save" ? [...common, "description"]
-    : [...common, "checkpoint_id", "branch_name", "ticks", "intervention"],
-  kind === "save" ? [] : ["intervention_delay_ticks"])
+  if (!(archive ? keys(request, [...common, "checkpoint_id", "checkpoint", "branch_name", "ticks", "archive_selection"])
+    : keys(request, kind === "save" ? [...common, "description"]
+      : [...common, "checkpoint_id", "branch_name", "ticks", "intervention"],
+    kind === "save" ? [] : ["intervention_delay_ticks"]))
       || request.sessionId !== sessionId || !text(request.idempotency_key, 1024)
       || !request.idempotency_key.trim() || encoder.encode(request.idempotency_key).length > 1024) {
     throw new Error("Invalid original request identity or fields");
@@ -341,14 +443,21 @@ function validateAdmission(kind, value, sessionId) {
         || !integer(request.ticks, 1, MAX_BRANCH_TICKS) || !integer(value.checkpoint.tick + request.ticks)) {
       throw new Error("Invalid original study source or horizon");
     }
-    validateLabIntervention(request.intervention);
-    validateLabTreatmentDelay(request.intervention_delay_ticks ?? 0, request.ticks, request.intervention);
-    if (Object.hasOwn(request, "intervention_delay_ticks") && request.intervention_delay_ticks === null) {
-      throw new Error("Invalid original treatment delay");
-    }
-    if (request.intervention?.type === "Core" && request.intervention.params.kind === "spawn_from_archive"
-        && value.checkpoint.schema !== HOST_CHECKPOINT_SCHEMA) {
-      throw new Error("Archive studies require a complete owner checkpoint");
+    if (archive) {
+      validateArchiveBranchRequest(request);
+      if (!sameCheckpoint(request.checkpoint, value.checkpoint)) {
+        throw new Error("The original archive selection changed its saved source");
+      }
+    } else {
+      validateLabIntervention(request.intervention);
+      validateLabTreatmentDelay(request.intervention_delay_ticks ?? 0, request.ticks, request.intervention);
+      if (Object.hasOwn(request, "intervention_delay_ticks") && request.intervention_delay_ticks === null) {
+        throw new Error("Invalid original treatment delay");
+      }
+      if (request.intervention?.type === "Core" && request.intervention.params.kind === "spawn_from_archive"
+          && value.checkpoint.schema !== HOST_CHECKPOINT_SCHEMA) {
+        throw new Error("Archive studies require a complete owner checkpoint");
+      }
     }
   }
   return value;
@@ -584,10 +693,10 @@ class CheckpointAdmissions {
 
 /** One bounded request slot, with explicit retries for potentially admitted mutations. */
 export class CheckpointLabController {
-  constructor({ list, listStudies, save, review, replay, eventReplay, packageReplay, launch, status, cancel, artifacts, download, onChange = () => {},
+  constructor({ list, listStudies, save, archive, review, replay, eventReplay, packageReplay, launch, status, cancel, artifacts, download, onChange = () => {},
     id = interventionRequestId, now = () => performance.now(), parseReport = parseSavedStudyReport,
     parseTrajectories = parseSavedStudyTrajectories, tabStorage }) {
-    this.services = { list, listStudies, save, review, replay, eventReplay, packageReplay, launch, status, cancel, artifacts, download };
+    this.services = { list, listStudies, save, archive, review, replay, eventReplay, packageReplay, launch, status, cancel, artifacts, download };
     this.onChange = onChange;
     this.id = id;
     this.now = now;
@@ -607,6 +716,7 @@ export class CheckpointLabController {
     this.page = null;
     this.cursor = null;
     this.selected = null;
+    this.clearArchive();
     this.canvasPreview = null;
     this.replayTickText = "";
     this.saveRequest = null;
@@ -645,6 +755,12 @@ export class CheckpointLabController {
     return [this.saveAdmissions, this.studyAdmissions].map((store) => store.capacityReached
       ? `The ${store.kind === "save" ? "checkpoint" : "study"} recovery store has reached its bounded capacity. Resolve or explicitly forget an older reference below before creating another.`
       : store.warning).filter(Boolean).join(" ");
+  }
+  get canInspectArchive() { return this.canOperate && this.selected !== null && typeof this.services.archive === "function"; }
+  get canLaunchArchive() {
+    if (!this.canLaunch) return false;
+    try { this.selectedArchiveSelection(); return true; }
+    catch (_) { return false; }
   }
   get canReview() { return this.canOperate && this.selected !== null && typeof this.services.review === "function"; }
   get canImportLocally() { return this.canOperate && !this.canvasPreview?.recording && this.selected?.schema === WORLD_CHECKPOINT_SCHEMA; }
@@ -871,11 +987,82 @@ export class CheckpointLabController {
       ?? (this.saveReceipt?.checkpoint_id === checkpointId ? this.saveReceipt : null);
     if (!selected) return;
     if (!this.selected || !sameCheckpoint(this.selected, selected)) {
+      this.clearArchive();
       this.canvasPreview = null;
       this.replayTickText = String(selected.tick);
     }
     this.selected = copy(selected);
     this.emit();
+  }
+
+  clearArchive() {
+    this.archivePage = null;
+    this.archiveCursor = null;
+    this.archiveElite = null;
+    this.archiveSeedText = "42";
+  }
+
+  inspectArchive(cursor = null) {
+    if (!this.canInspectArchive) return Promise.resolve(null);
+    try { parseArchiveCursor(cursor); }
+    catch (error) { this.notice = errorText(error); this.emit(); return Promise.resolve(null); }
+    const request = { sessionId: this.source.sessionId, checkpoint: this.selected, cursor };
+    this.archivePage = null;
+    this.archiveElite = null;
+    this.archiveCursor = cursor;
+    return this.run("Saved archive unavailable", (signal) => this.services.archive(request, signal), (page) => {
+      validateCheckpointArchivePage(page, request);
+      if (!this.selected || !sameCheckpoint(this.selected, request.checkpoint)) {
+        throw new Error("The selected saved archive changed before its response arrived");
+      }
+      this.archivePage = copy(page);
+      this.notice = page.availability === "available"
+        ? "Choose an inspected archived brain for an immediate one-agent treatment beside an unchanged control."
+        : "The saved archive was inspected. Its availability and population headroom are shown below.";
+    });
+  }
+
+  nextArchivePage() {
+    if (!this.canInspectArchive || !this.archivePage?.next_cursor) return Promise.resolve(null);
+    return this.inspectArchive(this.archivePage.next_cursor);
+  }
+
+  selectArchiveElite(cellId) {
+    if (!this.canLaunch || this.archivePage?.availability !== "available") return false;
+    const elite = this.archivePage.items.find((row) => row.cell_id === cellId);
+    this.archiveElite = elite ? copy(elite) : null;
+    this.emit();
+    return Boolean(elite);
+  }
+
+  editArchiveSeed(value) {
+    if (!this.canOperate || typeof value !== "string") return;
+    // Keep an oversized paste invalid rather than truncating it to an admissible u64.
+    this.archiveSeedText = value.slice(0, 64);
+    this.emit();
+  }
+
+  selectedArchiveSelection() {
+    if (!this.archivePage || !this.archiveElite || !this.selected || !this.source) {
+      throw new Error("Inspect the selected saved archive and choose one of its observed brains");
+    }
+    validateCheckpointArchivePage(this.archivePage, {
+      sessionId: this.source.sessionId, checkpoint: this.selected, cursor: this.archiveCursor,
+    });
+    const elite = this.archivePage.items.find((row) => row.cell_id === this.archiveElite.cell_id);
+    if (this.archivePage.availability !== "available" || !elite
+        || elite.agent_uid !== this.archiveElite.agent_uid || elite.genome_hash !== this.archiveElite.genome_hash) {
+      throw new Error("The chosen archived brain is no longer available in the inspected source page");
+    }
+    try { exactIdentity(this.archiveSeedText); }
+    catch (_) { throw new Error("Enter a placement seed from 0 through 18446744073709551615 using decimal digits without leading zeroes"); }
+    return validateArchiveSelection({ cell_id: elite.cell_id, agent_uid: elite.agent_uid,
+      genome_hash: elite.genome_hash, source_checksum: this.archivePage.source_checksum,
+      placement_seed: this.archiveSeedText }, this.selected);
+  }
+
+  launchArchive({ branchName, ticks }) {
+    return this.launch({ branchName, ticks, inspectedArchive: true });
   }
 
   /** An edit supersedes pending viewing intent without releasing its occupied worker. */
@@ -950,6 +1137,7 @@ export class CheckpointLabController {
     this.notice = `Finding a checkpoint for event #${sequence} at tick ${targetTick}…`;
     return this.run("Historical replay unavailable", (signal) => this.services.eventReplay({ sessionId, targetTick }, signal), (value) => {
       validateCheckpointReplay(value, { sessionId, targetTick, checkpoint: value.checkpoint });
+      this.clearArchive();
       this.selected = copy(value.checkpoint);
       this.replayTickText = targetTick;
       this.canvasPreview = freeze(value);
@@ -1092,6 +1280,7 @@ export class CheckpointLabController {
       validateLabCheckpoint(value);
       this.saveReceipt = copy(value);
       this.selected = this.saveReceipt;
+      this.clearArchive();
       this.replayTickText = String(value.tick);
       this.saveState = "saved";
       this.saveAdmissions.release({ request });
@@ -1108,13 +1297,17 @@ export class CheckpointLabController {
     });
   }
 
-  launch({ branchName, ticks, intervention = null, interventionDelayTicks = 0 }) {
+  launch({ branchName, ticks, intervention = null, interventionDelayTicks = 0, inspectedArchive = false }) {
     if (!this.canLaunch) return Promise.resolve(null);
     try {
       if (typeof branchName !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(branchName)) throw new Error("Study name needs 1–64 letters, digits, underscores or hyphens");
       if (!integer(ticks, 1, MAX_BRANCH_TICKS) || !integer(this.selected.tick + ticks)) throw new Error("Choose 1–10,000 future ticks within the exact browser integer range");
       validateLabIntervention(intervention);
       validateLabTreatmentDelay(interventionDelayTicks, ticks, intervention);
+      if (inspectedArchive && (intervention !== null || interventionDelayTicks !== 0)) {
+        throw new Error("An inspected archived brain requires immediate injection without a second treatment");
+      }
+      const selection = inspectedArchive ? this.selectedArchiveSelection() : null;
       if (intervention?.type === "Core" && intervention.params.kind === "spawn_from_archive"
           && this.selected.schema !== HOST_CHECKPOINT_SCHEMA) {
         throw new Error("Archive resurrection requires a complete checkpoint with a retained behavioral archive");
@@ -1122,9 +1315,11 @@ export class CheckpointLabController {
       const key = this.id();
       if (!text(key, 1024) || !key.trim()) throw new Error("A stable study retry identity is unavailable");
       const request = copy({ sessionId: this.source.sessionId, checkpoint_id: this.selected.checkpoint_id,
-        branch_name: branchName, ticks, intervention,
-        ...(interventionDelayTicks > 0 ? { intervention_delay_ticks: interventionDelayTicks } : {}),
+        branch_name: branchName, ticks,
+        ...(selection ? { checkpoint: this.selected, archive_selection: selection } : { intervention,
+          ...(interventionDelayTicks > 0 ? { intervention_delay_ticks: interventionDelayTicks } : {}) }),
         idempotency_key: key });
+      if (selection) validateArchiveBranchRequest(request);
       if (!this.studyAdmissions.retain({ request, checkpoint: this.selected })) {
         this.restoreRecovery();
         this.notice = "A retained study reference must be resolved or explicitly forgotten before another study is submitted.";
@@ -1460,6 +1655,45 @@ export function renderCheckpointLab(panel, controller) {
   disable("lab-checkpoint-next", !ready || !controller.page?.next_cursor);
   disable("lab-checkpoint-download", !ready || !selected);
   disable("lab-checkpoint-review", !controller.canReview);
+  const archive = controller.archivePage, elite = controller.archiveElite;
+  updateSelect(find("lab-archive-select"), archive?.items ?? [], elite?.cell_id, "cell_id",
+    (row) => "Cell " + row.cell_id + " · UID " + row.agent_uid + " · quality " + row.quality
+      + " · generation " + row.generation + " · " + row.brain_family);
+  const unavailable = {
+    raw_checkpoint: "This standalone checkpoint does not retain a behavioral archive. Choose a complete owner checkpoint.",
+    disabled: "The behavioral archive was disabled at this saved cut.",
+    empty: "The saved behavioral archive has no occupied cells.",
+    population_limit: "The saved population leaves no headroom for one injected agent under the study limit.",
+  };
+  write("lab-archive-detail", archive
+    ? "Saved source " + archive.checkpoint.checkpoint_id + " at tick " + archive.checkpoint.tick
+      + "; artifact BLAKE3 " + archive.source_checksum + ". "
+      + (archive.archive ? "Quality metric " + archive.archive.quality_metric + "; behavior-space version "
+        + archive.archive.space_version + "; " + archive.archive.occupied_cells + " occupied of "
+        + archive.archive.total_cells + " cells. " : "")
+      + "Population headroom: " + archive.population_headroom + ". "
+      + (unavailable[archive.availability] ?? "Showing occupied cells " + (archive.offset + 1) + "–"
+        + (archive.offset + archive.items.length) + ". Choose one explicitly.")
+    : "Inspect the selected saved archive to see its occupied cells. This reads the checkpoint without advancing either world.");
+  write("lab-archive-selection", elite && archive
+    ? "Selected cell " + elite.cell_id + "; archived UID " + elite.agent_uid + "; generation " + elite.generation
+      + "; inserted at tick " + elite.inserted_tick + "; brain family " + elite.brain_family
+      + "; genome " + elite.genome_hash + ". The new agent receives that genome with fresh evaluator state, a new body"
+      + " and diet tendency 0.5 at the seeded whole-world position. Historical age, body and energy are not restored."
+    : "Choose an observed cell before running an inspected-archive study.");
+  let seedError = "";
+  if (elite) {
+    try { exactIdentity(controller.archiveSeedText); }
+    catch (_) { seedError = "Enter a whole placement seed from 0 through 18446744073709551615, without leading zeroes."; }
+  }
+  write("lab-archive-seed-error", seedError);
+  const seedInput = find("lab-archive-placement-seed");
+  if (seedInput && seedInput.value !== controller.archiveSeedText) seedInput.value = controller.archiveSeedText;
+  disable("lab-archive-inspect", !controller.canInspectArchive);
+  disable("lab-archive-first", !controller.canInspectArchive || controller.archiveCursor === null);
+  disable("lab-archive-next", !controller.canInspectArchive || !archive?.next_cursor);
+  disable("lab-archive-select", !controller.canLaunch || archive?.availability !== "available");
+  disable("lab-archive-placement-seed", !controller.canLaunch || !elite);
   const targetInput = find("lab-replay-tick");
   if (targetInput && targetInput.value !== controller.replayTickText) targetInput.value = controller.replayTickText;
   disable("lab-replay-tick", !controller.canEditReplay);
@@ -1471,7 +1705,8 @@ export function renderCheckpointLab(panel, controller) {
       || target > BigInt(Number.MAX_SAFE_INTEGER));
   }
   disable("lab-checkpoint-local", !controller.canImportLocally);
-  disable("lab-branch-launch", !controller.canLaunch);
+  disable("lab-branch-launch", find("lab-branch-kind")?.value === "archive_elite"
+    ? !controller.canLaunchArchive : !controller.canLaunch);
   disable("lab-branch-retry", !controller.canRetryLaunch);
   disable("lab-branch-forget", !controller.canForgetLaunch);
   const branch = controller.branch, status = branch?.status;
@@ -1493,7 +1728,14 @@ export function renderCheckpointLab(panel, controller) {
   disable("lab-report-preview", !ready || status?.status !== "completed");
   disable("lab-trajectories-preview", !ready || status?.status !== "completed" || !controller.reportModel);
   const studyDesign = branch?.request
-    ? branch.request.intervention
+    ? branch.request.archive_selection
+      ? "Requested comparison: inject one inspected archived brain immediately beside an unchanged control. Original selection: cell "
+        + branch.request.archive_selection.cell_id + "; archived UID " + branch.request.archive_selection.agent_uid
+        + "; genome " + branch.request.archive_selection.genome_hash + "; source BLAKE3 "
+        + branch.request.archive_selection.source_checksum + "; whole-world placement seed "
+        + branch.request.archive_selection.placement_seed
+        + ". The requested agent has fresh evaluator state, a new body and diet tendency 0.5; historical body, age and energy are not restored. The receipt alone does not independently identify the selected genome."
+      : branch.request.intervention
       ? `Treatment and unchanged control start from the identical saved state. Treatment requested at tick ${branch.checkpoint.tick + (branch.request.intervention_delay_ticks ?? 0)}, after ${branch.request.intervention_delay_ticks ?? 0} future ticks.`
       : "One unchanged scientific future."
     : "Selected from retained history. The original treatment is unknown from this receipt; inspect the verified plan or report for its design.";

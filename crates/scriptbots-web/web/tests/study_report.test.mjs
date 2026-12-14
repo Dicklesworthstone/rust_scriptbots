@@ -177,6 +177,75 @@ test("submitted request binds treatment presence and the exact application bound
   await assert.rejects(parse(reportFixture(), { request: submittedRequest({ intervention: null }) }), /treatment and application boundary/);
 });
 
+function submittedArchiveRequest() {
+  return { sessionId: "18446744073709551615", checkpoint_id: status.checkpoint_id,
+    checkpoint: { ...checkpoint, checksum_sha256: hash("c"), schema: "scriptbots.host-checkpoint.v1",
+      created_at_utc: "2025-01-01T00:00:00Z" },
+    branch_name: status.branch_name, ticks: 2, idempotency_key: "inspected-archive-original",
+    archive_selection: { cell_id: "9007199254740993", agent_uid: "18446744073709551615",
+      genome_hash: hash("d"), source_checksum: checkpoint.checksum_blake3,
+      placement_seed: "18446744073709551615" } };
+}
+
+test("inspected archive report binds its original source and immediate treatment without inventing genome observations", async () => {
+  const request = submittedArchiveRequest();
+  const model = await parse(reportFixture(), { request });
+  assert.equal(model.arms[1].interventionTick, 10);
+  assert.equal(model.source.checksumBlake3, request.archive_selection.source_checksum);
+  assert.equal(model.source.byteSize, request.checkpoint.byte_size);
+  assert.equal(Object.hasOwn(model, "archiveSelection"), false,
+    "Schema 4 reports prove source and observed timing, not an independently reported genome selection");
+  assert.equal(request.archive_selection.agent_uid, "18446744073709551615");
+  await assert.rejects(parse(delayedReportFixture(), { request }), /treatment and application boundary/);
+  const controlOnly = reportFixture();
+  controlOnly.branch_reports.length = 1;
+  await assert.rejects(parse(controlOnly, { request }), /treatment and application boundary/);
+  const differentSource = reportFixture();
+  differentSource.source.checksum_blake3 = hash("f");
+  await assert.rejects(parse(differentSource, { request, checkpoint: null }), /original archive selection/);
+  const differentSize = reportFixture();
+  differentSize.source.byte_size++;
+  await assert.rejects(parse(differentSize, { request, checkpoint: null }), /original archive selection/);
+});
+
+test("inspected archive report refuses malformed original identity and undeclared delay or intervention fields", async () => {
+  const changes = [
+    (r) => { r.archive_selection.cell_id = 9007199254740992; },
+    (r) => { r.archive_selection.agent_uid = "01"; },
+    (r) => { r.archive_selection.placement_seed = "18446744073709551616"; },
+    (r) => { r.archive_selection.genome_hash = "d".repeat(63); },
+    (r) => { r.archive_selection.source_checksum = hash("f"); },
+    (r) => { r.archive_selection.extra = true; },
+    (r) => { r.checkpoint.schema = "scriptbots.world-checkpoint.v1.3"; },
+    (r) => { r.checkpoint.tick = 9; },
+    (r) => { r.checkpoint.world_digest_v1 = worldDigest("f"); },
+    (r) => { r.intervention_delay_ticks = 0; },
+    (r) => { r.intervention = null; },
+  ];
+  for (const change of changes) {
+    const request = submittedArchiveRequest();
+    change(request);
+    await assert.rejects(parse(reportFixture(), { request }), /submitted archive/);
+  }
+});
+
+test("inspected archive report captures source and timing before asynchronous file reading", async () => {
+  const request = submittedArchiveRequest();
+  const { blob, context } = input(reportFixture(), { request, checkpoint: null });
+  const read = blob.arrayBuffer.bind(blob);
+  let finish;
+  blob.arrayBuffer = () => new Promise((resolve) => { finish = async () => resolve(await read()); });
+  const pending = parseSavedStudyReport(blob, context);
+  request.checkpoint.byte_size++;
+  request.checkpoint.checksum_blake3 = hash("f");
+  request.archive_selection.source_checksum = hash("f");
+  request.intervention_delay_ticks = 1;
+  await finish();
+  const model = await pending;
+  assert.equal(model.source.checksumBlake3, checkpoint.checksum_blake3);
+  assert.equal(model.arms[1].interventionTick, 10);
+});
+
 test("submitted request source, horizon and delay cannot be substituted", async (t) => {
   const cases = [
     ["different checkpoint", { checkpoint_id: "ckpt-another" }],

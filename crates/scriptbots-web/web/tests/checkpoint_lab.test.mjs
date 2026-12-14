@@ -5,7 +5,8 @@ import {
   CHECKPOINT_LAB_PAGE_SIZE, MAX_LAB_ARTIFACT_BYTES, MAX_LAB_TRAJECTORY_CATALOG_ARTIFACTS, CheckpointLabController,
   renderCheckpointLab, validateLabArtifact, validateLabArtifactPage, validateLabBranchObservation, validateLabBranchPage, validateLabBranchStatus,
   validateLabCheckpoint, validateLabCheckpointPage, validateLabIntervention, validateCheckpointCanvas,
-  parseReplayTarget, validateCheckpointReplay, archiveStudyTreatment,
+  parseReplayTarget, validateCheckpointReplay, archiveStudyTreatment, CHECKPOINT_ARCHIVE_PAGE_SIZE,
+  parseArchiveCursor, validateCheckpointArchivePage, validateArchiveBranchRequest,
 } from "../checkpoint-lab.js";
 import { RemoteOwnerHttpError, RemoteStreamClient } from "../remote.js";
 import { MAX_STUDY_REPORT_BYTES } from "../study-report.js";
@@ -60,6 +61,30 @@ function page(items = [checkpoint()], changes = {}) {
       file_bytes: items.reduce((sum, row) => sum + row.byte_size, 0) }, ...changes };
 }
 
+function savedArchive({ source = checkpoint({ schema: "scriptbots.host-checkpoint.v1" }), offset = 0, total = 1 } = {}) {
+  return { schema: "scriptbots.checkpoint-archive.v1", session_id: SESSION,
+    checkpoint: source, source_checksum: source.checksum_blake3,
+    archive: { space_version: 1, quality_metric: "lifetime_intake",
+      total_cells: "18446744073709551615", occupied_cells: total },
+    availability: total === 0 ? "empty" : "available", population_headroom: 1000 - source.agent_count,
+    items: Array.from({ length: Math.min(CHECKPOINT_ARCHIVE_PAGE_SIZE, total - offset) }, (_, index) => ({
+      cell_id: String(9007199254740993n + BigInt(offset + index)),
+      agent_uid: String(18446744073709551615n - BigInt(offset + index)),
+      inserted_tick: "50", generation: 3, quality: 2.5 + index,
+      brain_family: "test.archive-family", genome_hash: (index % 2 ? "e" : "d").repeat(64),
+    })),
+    offset, next_cursor: offset + CHECKPOINT_ARCHIVE_PAGE_SIZE < total ? String(offset + CHECKPOINT_ARCHIVE_PAGE_SIZE) : null };
+}
+
+async function inspectSavedArchive(h, observed = savedArchive()) {
+  h.controller.page = page([observed.checkpoint]);
+  h.controller.select(observed.checkpoint.checkpoint_id);
+  const pending = h.controller.inspectArchive(observed.offset ? String(observed.offset) : null);
+  h.queues.archive.at(-1).resolve(observed);
+  await pending;
+  return observed;
+}
+
 function status(request, source = checkpoint(), changes = {}) {
   return { branch_id: "branch-one", checkpoint_id: request.checkpoint_id, branch_name: request.branch_name,
     status: "running", source_tick: source.tick, target_tick: source.tick + request.ticks,
@@ -99,7 +124,7 @@ function artifactPage(items = [artifact()], changes = {}) {
 async function harness({ listStudies, parseReport, parseTrajectories, sessionId = SESSION,
   sourceToken = SOURCE, tabStorage } = {}) {
   let time = 0, nextId = 0;
-  const queues = Object.fromEntries(["save", "review", "replay", "eventReplay", "packageReplay", "launch", "status", "cancel", "artifacts", "download"].map((kind) => [kind, []]));
+  const queues = Object.fromEntries(["save", "archive", "review", "replay", "eventReplay", "packageReplay", "launch", "status", "cancel", "artifacts", "download"].map((kind) => [kind, []]));
   const services = Object.fromEntries(Object.keys(queues).map((kind) => [kind, (request, signal) => new Promise((resolve, reject) => {
     queues[kind].push({ request, signal, resolve, reject });
   })]));
@@ -153,6 +178,215 @@ async function launch(h, intervention = null) {
   await promise;
   return h.controller.branch;
 }
+
+test("saved archive pages preserve exact identities and reject mismatched source, order and continuation", () => {
+  const first = savedArchive({ total: 8 });
+  const expected = { sessionId: SESSION, checkpoint: first.checkpoint };
+  assert.equal(validateCheckpointArchivePage(first, expected), first);
+  assert.equal(first.items[0].cell_id, "9007199254740993");
+  assert.equal(first.items[0].agent_uid, "18446744073709551615");
+  const next = savedArchive({ offset: 6, total: 8 });
+  assert.equal(validateCheckpointArchivePage(next, { ...expected, cursor: "6" }).next_cursor, null);
+  for (const change of [
+    (value) => { value.session_id = "8"; },
+    (value) => { value.source_checksum = "a".repeat(64); },
+    (value) => { value.checkpoint.world_digest_v1 = "e".repeat(16); },
+    (value) => { value.items.pop(); },
+    (value) => { value.items.push(value.items[0]); },
+    (value) => { value.items[1].cell_id = value.items[0].cell_id; },
+    (value) => { value.items.reverse(); },
+    (value) => { value.items[0].cell_id = Number(value.items[0].cell_id); },
+    (value) => { value.items[0].agent_uid = "18446744073709551616"; },
+    (value) => { value.items[0].inserted_tick = "101"; },
+    (value) => { value.items[0].generation = 0x1_0000_0000; },
+    (value) => { value.items[0].quality = 1e40; },
+    (value) => { value.items[0].genome_hash = "d".repeat(63); },
+    (value) => { value.items[0].brain_family = "family\nother"; },
+    (value) => { value.archive.occupied_cells = 5; },
+    (value) => { value.archive.total_cells = value.items[0].cell_id; },
+    (value) => { value.archive.quality_metric = "invented"; },
+    (value) => { value.next_cursor = "12"; },
+    (value) => { value.availability = "disabled"; },
+    (value) => { value.population_headroom = -1; },
+    (value) => { value.extra = "unversioned"; },
+  ]) {
+    const value = structuredClone(first);
+    change(value);
+    assert.throws(() => validateCheckpointArchivePage(value, expected));
+  }
+  for (const cursor of ["0", "06", "+6", "6.0", "7", "9007199254740996", 6]) {
+    assert.throws(() => parseArchiveCursor(cursor));
+  }
+  assert.equal(parseArchiveCursor(null), 0);
+  assert.equal(parseArchiveCursor("6"), 6);
+  assert.throws(() => validateCheckpointArchivePage(next, expected));
+});
+
+test("archive selection, paging and immediate study admission preserve the observed brain and full-width seed", async () => {
+  const h = await harness(), observed = await inspectSavedArchive(h, savedArchive({ total: 8 }));
+  assert.equal(h.controller.canLaunchArchive, false);
+  assert.equal(h.controller.selectArchiveElite(observed.items[0].cell_id), true);
+  h.controller.editArchiveSeed("18446744073709551615");
+  assert.equal(h.controller.canLaunchArchive, true);
+  const nextRead = h.controller.nextArchivePage();
+  assert.equal(h.controller.archiveElite, null, "Paging requires an explicit choice from the newly observed page");
+  assert.equal(h.queues.archive.at(-1).request.cursor, "6");
+  const next = savedArchive({ offset: 6, total: 8 });
+  h.queues.archive.at(-1).resolve(next);
+  await nextRead;
+  assert.equal(h.controller.selectArchiveElite(observed.items[0].cell_id), false);
+  assert.equal(h.controller.canLaunchArchive, false);
+  h.controller.selectArchiveElite(next.items[1].cell_id);
+  const pending = h.controller.launchArchive({ branchName: "chosen-brain", ticks: 100 });
+  const submitted = h.queues.launch[0].request;
+  assert.equal(validateArchiveBranchRequest(submitted), submitted);
+  assert.deepEqual(submitted.archive_selection, {
+    cell_id: next.items[1].cell_id, agent_uid: next.items[1].agent_uid, genome_hash: next.items[1].genome_hash,
+    source_checksum: observed.source_checksum, placement_seed: "18446744073709551615",
+  });
+  assert.deepEqual(submitted.checkpoint, observed.checkpoint);
+  assert.equal(Object.hasOwn(submitted, "intervention"), false);
+  assert.equal(Object.hasOwn(submitted, "intervention_delay_ticks"), false);
+  h.controller.editArchiveSeed("7");
+  assert.equal(submitted.archive_selection.placement_seed, "18446744073709551615");
+  assert.ok(Object.isFrozen(submitted.archive_selection));
+  assert.equal(h.identities(), 1);
+  h.queues.launch[0].resolve(status(submitted, observed.checkpoint));
+  await pending;
+  assert.equal(h.controller.branchState, "observed");
+  for (const kind of ["save", "review", "replay", "cancel"]) assert.equal(h.queues[kind].length, 0);
+});
+
+test("unavailable archives and invalid placement seeds cannot admit an inspected study", async () => {
+  for (const availability of ["raw_checkpoint", "disabled", "empty", "population_limit"]) {
+    const h = await harness();
+    const observed = savedArchive({ total: availability === "empty" ? 0 : 1 });
+    observed.availability = availability;
+    if (["raw_checkpoint", "disabled"].includes(availability)) {
+      observed.archive = null;
+      observed.items = [];
+    }
+    if (availability === "raw_checkpoint") observed.checkpoint.schema = "scriptbots.world-checkpoint.v1.3";
+    if (availability === "population_limit") observed.population_headroom = 0;
+    await inspectSavedArchive(h, observed);
+    assert.equal(h.controller.archivePage.availability, availability);
+    assert.equal(h.controller.selectArchiveElite("9007199254740993"), false);
+    await h.controller.launchArchive({ branchName: "unavailable", ticks: 10 });
+    assert.equal(h.queues.launch.length, 0);
+    assert.equal(h.identities(), 0);
+  }
+  const h = await harness(), observed = await inspectSavedArchive(h);
+  h.controller.selectArchiveElite(observed.items[0].cell_id);
+  for (const seed of ["", "01", "-1", "1.0", "1e3", "18446744073709551616", "9".repeat(100)]) {
+    h.controller.editArchiveSeed(seed);
+    assert.equal(h.controller.canLaunchArchive, false);
+    await h.controller.launchArchive({ branchName: "invalid-seed", ticks: 10 });
+    assert.equal(h.queues.launch.length, 0);
+  }
+  h.controller.editArchiveSeed("0");
+  assert.equal(h.controller.canLaunchArchive, true);
+  await h.controller.launch({ branchName: "delayed-elite", ticks: 10, inspectedArchive: true,
+    intervention: { type: "ClosedWorld", params: { closed: true } }, interventionDelayTicks: 1 });
+  assert.equal(h.queues.launch.length, 0, "Inspected selection cannot be combined with another or delayed treatment");
+});
+
+test("unconfirmed inspected studies recover their exact original evidence without rereading an evicted checkpoint", async () => {
+  const storage = recoveryStorage();
+  const first = await harness({ tabStorage: () => storage });
+  const observed = await inspectSavedArchive(first);
+  first.controller.selectArchiveElite(observed.items[0].cell_id);
+  first.controller.editArchiveSeed("9007199254740993");
+  const admission = first.controller.launchArchive({ branchName: "retained-elite", ticks: 12 });
+  const original = structuredClone(first.queues.launch[0].request);
+  first.queues.launch[0].reject(new Error("receipt lost"));
+  await admission;
+  assert.equal(first.controller.branchState, "unconfirmed");
+  const second = await harness({ tabStorage: () => storage });
+  assert.equal(second.controller.branchState, "unconfirmed");
+  assert.equal(second.queues.launch.length, 0, "Reload never automatically retries a mutation");
+  assert.equal(second.controller.archivePage, null);
+  second.controller.page = page([]);
+  second.controller.selected = null;
+  assert.equal(second.controller.canRetryLaunch, true, "The original saved evidence survives catalog eviction");
+  const retried = second.controller.retryLaunch();
+  assert.deepEqual(second.queues.launch[0].request, original);
+  assert.equal(second.queues.archive.length, 0, "Retry does not depend on archive discovery or the current form");
+  second.queues.launch[0].resolve(status(original, observed.checkpoint));
+  await retried;
+  assert.equal(second.controller.branchState, "observed");
+  assert.equal(storage.values.size, 0);
+});
+
+test("archive recovery rejects changed source evidence, extra timing fields and rounded identities", async () => {
+  const h = await harness(), observed = await inspectSavedArchive(h);
+  h.controller.selectArchiveElite(observed.items[0].cell_id);
+  const pending = h.controller.launchArchive({ branchName: "original", ticks: 10 });
+  const original = structuredClone(h.queues.launch[0].request);
+  h.queues.launch[0].reject(new Error("lost"));
+  await pending;
+  for (const mutate of [
+    (request) => { request.archive_selection.cell_id = Number(request.archive_selection.cell_id); },
+    (request) => { request.archive_selection.source_checksum = "a".repeat(64); },
+    (request) => { request.checkpoint.checksum_sha256 = "a".repeat(64); },
+    (request) => { request.intervention_delay_ticks = 0; },
+    (request) => { request.intervention = null; },
+    (request) => { request.archive_selection.placement_seed = "18446744073709551616"; },
+  ]) {
+    const request = structuredClone(original);
+    mutate(request);
+    const storage = recoveryStorage();
+    storage.values.set(recoverySlot("study"), recoveryRecord("study", request, SOURCE, observed.checkpoint));
+    const restored = await harness({ tabStorage: () => storage });
+    assert.equal(restored.controller.canRetryLaunch, false);
+    assert.equal(restored.controller.canLaunch, false, "Malformed retained bytes must not authorize a replacement");
+    assert.equal(restored.queues.launch.length, 0);
+    assert.equal(restored.controller.studyAdmissions.blocked, true);
+  }
+});
+
+test("late archive responses cannot install cells after owner replacement or hidden-panel cancellation", async () => {
+  for (const replace of [false, true]) {
+    const h = await harness(), observed = savedArchive();
+    h.controller.page = page([observed.checkpoint]);
+    h.controller.select(observed.checkpoint.checkpoint_id);
+    const reading = h.controller.inspectArchive();
+    const request = h.queues.archive[0];
+    if (replace) h.controller.observe(frame("88"), SOURCE);
+    else h.controller.setEnabled(false);
+    assert.equal(request.signal.aborted, true);
+    assert.equal(h.controller.busy, true, "The actual request occupies its one worker slot until settlement");
+    request.resolve(observed);
+    await reading;
+    assert.equal(h.controller.archivePage, null);
+    assert.equal(h.controller.archiveElite, null);
+    assert.equal(h.queues.launch.length, 0);
+  }
+});
+
+test("saved archive presentation exposes exact identities through inert text and distinguishes requested evidence", async () => {
+  const h = await harness(), observed = savedArchive();
+  observed.items[0].brain_family = "<img src=x onerror=throw>";
+  await inspectSavedArchive(h, observed);
+  h.controller.selectArchiveElite(observed.items[0].cell_id);
+  h.controller.editArchiveSeed("18446744073709551615");
+  const { panel, nodes } = labPanel();
+  panel.querySelector("#lab-branch-kind").value = "archive_elite";
+  renderCheckpointLab(panel, h.controller);
+  assert.equal(nodes.get("#lab-branch-launch").disabled, false);
+  for (const fragment of ["lifetime_intake", observed.source_checksum, "Population headroom: 988"]) {
+    assert.ok(nodes.get("#lab-archive-detail").textContent.includes(fragment));
+  }
+  for (const fragment of [observed.items[0].cell_id, observed.items[0].agent_uid,
+    observed.items[0].genome_hash, observed.items[0].brain_family, "diet tendency 0.5"]) {
+    assert.ok(nodes.get("#lab-archive-selection").textContent.includes(fragment));
+  }
+  assert.ok(nodes.get("#lab-archive-select").options.some((option) => option.textContent.includes("<img")));
+  assert.equal(nodes.get("#lab-archive-placement-seed").value, "18446744073709551615");
+  h.controller.editArchiveSeed("18446744073709551616");
+  renderCheckpointLab(panel, h.controller);
+  assert.equal(nodes.get("#lab-branch-launch").disabled, true);
+  assert.match(nodes.get("#lab-archive-seed-error").textContent, /18446744073709551615/);
+});
 
 test("saved canvas binds the exact host, metadata and reconstructed scientific cut", () => {
   const request = { sessionId: SESSION, checkpoint: checkpoint() };
@@ -2460,6 +2694,82 @@ test("Lab transport preserves reverse-proxy prefixes and exact server-checked se
     }
     await assert.rejects(value.launchCheckpointBranch({ ...branch, intervention: null }), /Choose a treatment/);
     assert.equal(requests.length, count, "invalid timing must be refused before any HTTP request");
+  } finally { globalThis.fetch = previous; }
+});
+
+test("inspected archive transport pins source and session, pages six cells and preserves exact admission evidence", async () => {
+  const previous = globalThis.fetch, requests = [];
+  const source = checkpoint({ schema: "scriptbots.host-checkpoint.v1" });
+  globalThis.fetch = async (url, options) => {
+    const request = { url: new URL(url), ...options };
+    requests.push(request);
+    return new Response(JSON.stringify(options.method === "POST" ? {}
+      : savedArchive({ source, total: 8, offset: Number(request.url.searchParams.get("cursor") ?? 0) })));
+  };
+  try {
+    const value = client();
+    const first = await value.checkpointArchive(source.checkpoint_id, { sessionId: SESSION, expected: source });
+    const second = await value.checkpointArchive(source.checkpoint_id,
+      { sessionId: SESSION, expected: source, cursor: first.next_cursor });
+    assert.equal(first.items.length, 6);
+    assert.equal(second.items.length, 2);
+    assert.equal(second.items[0].cell_id, "9007199254740999");
+    assert.equal(second.items[0].agent_uid, "18446744073709551609");
+    assert.equal(requests[0].url.pathname, "/nested/api/v1/checkpoints/" + source.checkpoint_id + "/archive");
+    assert.equal(requests[0].url.searchParams.get("session_id"), SESSION);
+    assert.equal(requests[0].url.searchParams.has("cursor"), false);
+    assert.equal(requests[1].url.searchParams.get("cursor"), "6");
+    const elite = second.items[0];
+    const request = { sessionId: SESSION, checkpoint_id: source.checkpoint_id, checkpoint: source,
+      branch_name: "inspected-elite", ticks: 12, archive_selection: {
+        cell_id: elite.cell_id, agent_uid: elite.agent_uid, genome_hash: elite.genome_hash,
+        source_checksum: source.checksum_blake3, placement_seed: "18446744073709551615",
+      }, idempotency_key: "archive-original" };
+    await value.launchCheckpointBranch(request);
+    await value.launchCheckpointBranch(request);
+    assert.equal(requests[2].url.pathname, "/nested/api/v1/checkpoints/branches/archive");
+    assert.equal(requests[2].body, requests[3].body);
+    assert.deepEqual(JSON.parse(requests[2].body), {
+      session_id: SESSION, checkpoint: source, branch_name: "inspected-elite", ticks: 12,
+      archive_selection: request.archive_selection, idempotency_key: "archive-original",
+    });
+    for (const sent of requests) {
+      assert.equal(sent.headers["X-ScriptBots-Session"], SESSION);
+      assert.equal(sent.credentials, "omit");
+      assert.equal(sent.cache, "no-store");
+    }
+    for (const cursor of ["0", "06", "7", 6]) await assert.rejects(value.checkpointArchive(source.checkpoint_id,
+      { sessionId: SESSION, expected: source, cursor }));
+    await assert.rejects(value.checkpointArchive(source.checkpoint_id, { sessionId: "7", expected: source }));
+    await assert.rejects(value.checkpointArchive("other", { sessionId: SESSION, expected: source }));
+    for (const changes of [
+      { intervention: null }, { intervention_delay_ticks: 0 },
+      { archive_selection: { ...request.archive_selection, placement_seed: "18446744073709551616" } },
+      { archive_selection: { ...request.archive_selection, cell_id: Number(elite.cell_id) } },
+      { checkpoint: { ...source, checksum_blake3: "f".repeat(64) } },
+    ]) await assert.rejects(value.launchCheckpointBranch({ ...request, ...changes }));
+    assert.equal(requests.length, 4, "Invalid evidence must be refused before any HTTP request");
+  } finally { globalThis.fetch = previous; }
+});
+
+test("inspected archive transport rejects stale source responses and enforces a bounded response body", async () => {
+  const previous = globalThis.fetch;
+  const source = checkpoint({ schema: "scriptbots.host-checkpoint.v1" });
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify(savedArchive({
+      source: { ...source, checksum_blake3: "f".repeat(64) },
+    })));
+    await assert.rejects(client().checkpointArchive(source.checkpoint_id, { sessionId: SESSION, expected: source }),
+      /does not match its selected source/);
+    globalThis.fetch = async () => new Response(" ".repeat(32 * 1024 + 1));
+    await assert.rejects(client().checkpointArchive(source.checkpoint_id, { sessionId: SESSION, expected: source }), /bound/);
+    let respond;
+    globalThis.fetch = () => new Promise((resolve) => { respond = resolve; });
+    const value = client();
+    const pending = value.checkpointArchive(source.checkpoint_id, { sessionId: SESSION, expected: source });
+    value.generation++;
+    respond(new Response(JSON.stringify(savedArchive({ source }))));
+    await assert.rejects(pending, /connection changed/);
   } finally { globalThis.fetch = previous; }
 });
 

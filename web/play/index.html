@@ -956,7 +956,8 @@
                     <option value="temperature">Temperature stress versus control</option>
                     <option value="cooperation">Cooperation versus control</option>
                     <option value="closed_world">Population injection policy versus control</option>
-                    <option value="archive">Archived genomes versus control</option>
+                    <option value="archive">Highest-quality archived genomes versus control</option>
+                    <option value="archive_elite">One inspected archived brain versus control</option>
                   </select>
                 </label>
                 <fieldset data-lab-kinds="drought resource_shock temperature cooperation closed_world archive" hidden disabled>
@@ -1030,6 +1031,25 @@
                     <input id="lab-archive-seed" type="number" min="0" max="4294967295" step="1" value="42" required>
                   </label>
                   <p class="subtle">The host checks the saved archive and population limits before accepting the study.</p>
+                </fieldset>
+                <fieldset data-lab-kinds="archive_elite" hidden disabled>
+                  <legend>Inspect one saved archived brain</legend>
+                  <p class="subtle">Read occupied cells from the selected checkpoint, choose one brain genome, then compare its immediate one-agent injection with an unchanged control. These reads do not advance the live world.</p>
+                  <div class="inline-actions">
+                    <button id="lab-archive-inspect" type="button" disabled>Inspect saved archive</button>
+                    <button id="lab-archive-first" type="button" disabled>First archive page</button>
+                    <button id="lab-archive-next" type="button" disabled>Next archive page</button>
+                  </div>
+                  <p id="lab-archive-detail" class="subtle" role="status" aria-live="polite"></p>
+                  <label for="lab-archive-select">Observed archived brain
+                    <select id="lab-archive-select" aria-describedby="lab-archive-selection" disabled></select>
+                  </label>
+                  <p id="lab-archive-selection" class="subtle"></p>
+                  <label for="lab-archive-placement-seed">Whole-world placement seed
+                    <input id="lab-archive-placement-seed" type="text" inputmode="numeric" pattern="0|[1-9][0-9]{0,19}" maxlength="20" value="42" aria-describedby="lab-archive-seed-error" required disabled>
+                  </label>
+                  <p id="lab-archive-seed-error" class="subtle" role="status" aria-live="polite"></p>
+                  <p class="subtle">Injection occurs at the saved tick. The new agent receives fresh evaluator state, a new body and diet tendency 0.5; historical body, age and energy are not restored. Delaying could select a different archive occupant, so this inspected choice is immediate.</p>
                 </fieldset>
                 <button id="lab-branch-launch" class="secondary-action" type="submit" disabled>Run study from selected checkpoint</button>
                 <p id="lab-form-error" class="subtle" role="status" aria-live="polite"></p>

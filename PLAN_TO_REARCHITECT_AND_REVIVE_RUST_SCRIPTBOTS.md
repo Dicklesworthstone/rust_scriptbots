@@ -3,10 +3,10 @@
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
 **Inspected archive studies across terminal, REST, MCP and browser (2026-12-14):**
-[Currently In Progress — Codex; contributions to `bd-2z0.12.2`,
+[Source implemented — Codex; contributions to `bd-2z0.12.2`,
 `bd-2z0.12.3.3` and `bd-16g.6.3`; native qualification remains open]
 
-The native service now exposes six-cell saved-archive pages through REST and MCP,
+The native service exposes six-cell saved-archive pages through REST and MCP,
 with exact source checksums, cell/organism/genome identities, the saved quality
 metric and remaining population headroom. Discovery uses the existing bounded
 checkpoint reader before constructing an independent world. The selected-cell
@@ -17,13 +17,36 @@ The managed admission retains the complete remote source descriptor alongside
 the selected material, so exact retries survive original-source eviction and cold
 reopening; changed metadata or selected material cannot reuse the old key.
 Ordinary requests and prior native admission records keep their serialized shape.
-New regression source covers strict nested decoding, real REST/MCP discovery and
-admission, source loss, altered cold retries and unchanged live-owner science.
+New Rust regression source covers strict nested decoding, real REST/MCP discovery
+and admission, source loss, altered cold retries and unchanged live-owner science.
 
-Terminal and browser consumers are being integrated into this same path. Execution
-host resets and GitHub API throttling interrupted validation/publication; no native
-compilation, formatter result or executed new native test is claimed by this entry.
-Original parent-bead acceptance remains open.
+The terminal Replay composer now inspects the selected saved checkpoint's archive,
+pages actual occupied cells, discloses quality/provenance/headroom and stages the
+chosen elite with a canonical full-width placement seed. Its existing presented-
+receipt gate still precedes managed admission. One real read worker remains owned
+through cancellation; source, session, page and generation fence completions.
+Four terminal regressions include a real managed paired study, an independent
+restored-world oracle, source-byte preservation and unchanged live publication.
+
+The public native-host Lab exposes the same inspected-brain workflow, with bounded
+transport, source-fenced discovery, unavailable-state explanations and retained
+original admission across lost replies, reload and source eviction. Retry reuses
+the original source, elite and seed without another archive read. Report previews
+bind source bytes/checksum and immediate timing; displayed genome selection is
+explicitly retained request evidence, not independent schema-4 report proof.
+Injection creates a new body with fresh evaluator state, seeded whole-world
+placement and diet tendency 0.5; historical age, energy and body are not restored.
+
+Validation used genuine DSR. The 16-file browser command recorded 654 passing
+tests and no assertion failures before its deadline interrupted the remaining
+public playground cases; all four changed-module syntax checks and the diff check
+passed. After correcting two new test fixtures/assertions, a focused DSR-launched
+command passed the existing recovery-abort case and both new public native-Lab
+archive integrations (three passes). Its raw command log was retained, but the
+focused aggregate receipt stalled during final source binding; the full 16-file
+suite is not claimed as passed. Native compilation, formatting and the authored
+Rust regressions remain unexecuted in this environment. Original parent-bead
+acceptance remains open.
 
 **Scheduled recorded islands and portable continuation (2026-12-14):**
 [Source implemented — Codex; contributions to `bd-16g.5` and `bd-2z0.11.9`;

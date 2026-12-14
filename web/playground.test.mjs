@@ -7462,6 +7462,157 @@ function nativeDraft(h, kind, fields = {}) {
   for (const [id, value] of Object.entries(fields)) h.element(id).value = String(value);
 }
 
+function nativeArchivePage(h, cursor = null) {
+  const offset = cursor === null ? 0 : Number(cursor);
+  return { schema: "scriptbots.checkpoint-archive.v1", session_id: NATIVE_SESSION,
+    checkpoint: h.fixture.checkpoint, source_checksum: h.fixture.checkpoint.checksum_blake3,
+    archive: { space_version: 1, quality_metric: "lifetime_intake",
+      total_cells: "18446744073709551615", occupied_cells: 8 },
+    availability: "available", population_headroom: 997,
+    items: Array.from({ length: Math.min(6, 8 - offset) }, (_, index) => ({
+      cell_id: String(9007199254740993n + BigInt(offset + index)),
+      agent_uid: String(18446744073709551615n - BigInt(offset + index)),
+      inserted_tick: "8", generation: 2, quality: 1.5 + index,
+      brain_family: offset === 6 && index === 0 ? '<img src=x onerror="bad()">' : "test.archived-brain",
+      genome_hash: (index % 2 ? "e" : "d").repeat(64),
+    })), offset, next_cursor: offset === 0 ? "6" : null };
+}
+
+test("native inspected archive form pages exact saved evidence and retries its original admission after source eviction", async () => {
+  const storage = nativeTabStorage();
+  const first = await createNativeLabHarness({ tabStorage: storage });
+  first.fixture.checkpoint.schema = "scriptbots.host-checkpoint.v1";
+  first.route((request) => {
+    if (request.options.method === "GET" && request.url.pathname.endsWith("/archive")) {
+      return first.json(nativeArchivePage(first, request.url.searchParams.get("cursor")));
+    }
+    if (request.options.method === "POST" && request.url.pathname.endsWith("/branches/archive")) {
+      return first.json({ message: "Original admission response unavailable" }, 503);
+    }
+  });
+  await first.connect();
+  first.select("lab-checkpoint-select", first.fixture.checkpoint.checkpoint_id);
+  nativeDraft(first, "archive_elite", { "lab-branch-name": "inspected_original",
+    "lab-branch-ticks": 8, "lab-treatment-delay": 7 });
+  assert.equal(first.requests.filter(({ url }) => url.pathname.endsWith("/archive")).length, 0,
+    "Opening the treatment does not read an archive or admit a study implicitly");
+  assert.equal(first.element("lab-branch-launch").disabled, true);
+  assert.equal(first.element("lab-archive-inspect").disabled, false);
+  first.element("lab-archive-inspect").emit("click");
+  await waitFor(() => !first.element("lab-archive-select").disabled,
+    "Only a verified occupied saved page enables explicit selection");
+  assert.match(first.element("lab-archive-detail").textContent, /8 occupied of 18446744073709551615/);
+  assert.ok(first.element("lab-archive-detail").textContent.includes(first.fixture.checkpoint.checksum_blake3));
+  first.select("lab-archive-select", "9007199254740993");
+  assert.equal(first.element("lab-branch-launch").disabled, false);
+  first.element("lab-archive-next").emit("click");
+  await waitFor(() => !first.element("lab-archive-select").disabled
+    && first.element("lab-archive-select").children.some((node) => node.value === "9007199254740999"),
+    "The next page must contain the observed continuation's cells");
+  assert.equal(first.element("lab-archive-select").value, "", "Paging clears the previously inspected selection");
+  assert.equal(first.element("lab-branch-launch").disabled, true);
+  const read = first.requests.filter(({ url }) => url.pathname.endsWith("/archive"));
+  assert.equal(read.length, 2);
+  assert.equal(read[1].url.searchParams.get("cursor"), "6");
+  assert.equal(read[1].url.searchParams.get("session_id"), NATIVE_SESSION);
+  first.select("lab-archive-select", "9007199254740999");
+  const observedText = first.element("lab-archive-selection").textContent;
+  assert.match(observedText, /UID 18446744073709551609/);
+  assert.ok(observedText.includes('<img src=x onerror="bad()">'));
+  assert.ok(observedText.includes("d".repeat(64)));
+  assert.match(observedText, /fresh evaluator state/);
+  assert.equal(first.element("lab-archive-selection").children.length, 0, "Untrusted labels stay inert text");
+  const seed = first.element("lab-archive-placement-seed");
+  seed.value = "18446744073709551616"; seed.emit("input");
+  assert.equal(first.element("lab-branch-launch").disabled, true);
+  assert.match(first.element("lab-archive-seed-error").textContent, /18446744073709551615/);
+  seed.value = "18446744073709551615"; seed.emit("input");
+  assert.equal(first.element("lab-branch-launch").disabled, false);
+  first.element("lab-branch-form").emit("submit");
+  await waitFor(() => !first.element("lab-branch-retry").disabled,
+    "An unknown admission retains the complete original selection before another request");
+  const original = nativePosts(first, "/branches/archive")[0];
+  const body = JSON.parse(original.options.body);
+  assert.deepEqual(body.checkpoint, first.fixture.checkpoint);
+  assert.deepEqual(body.archive_selection, {
+    cell_id: "9007199254740999", agent_uid: "18446744073709551609",
+    genome_hash: "d".repeat(64), source_checksum: first.fixture.checkpoint.checksum_blake3,
+    placement_seed: "18446744073709551615",
+  });
+  assert.equal(body.session_id, NATIVE_SESSION);
+  assert.equal(body.branch_name, "inspected_original");
+  assert.equal(body.ticks, 8);
+  assert.equal(Object.hasOwn(body, "intervention"), false);
+  assert.equal(Object.hasOwn(body, "intervention_delay_ticks"), false, "The inspected selection is always immediate");
+  assert.match(first.element("lab-branch-detail").textContent, /Requested comparison/);
+  first.api.disconnect();
+
+  const reloaded = await createNativeLabHarness({ tabStorage: storage });
+  reloaded.route((request) => {
+    if (request.options.method === "GET" && request.url.pathname.endsWith("/checkpoints")) {
+      return reloaded.json({ ...reloaded.page([]), retention: {
+        max_count: 128, max_bytes: 64 * 1024 * 1024, file_count: 0, file_bytes: 0 } });
+    }
+    if (request.options.method === "POST" && request.url.pathname.endsWith("/branches/archive")) {
+      const retried = JSON.parse(request.options.body);
+      return reloaded.json({ branch_id: "branch-archive-original", checkpoint_id: retried.checkpoint.checkpoint_id,
+        branch_name: retried.branch_name, status: "running", source_tick: retried.checkpoint.tick,
+        target_tick: retried.checkpoint.tick + retried.ticks, world_digest_v1: retried.checkpoint.world_digest_v1 });
+    }
+  });
+  await reloaded.connect();
+  await waitFor(() => !reloaded.element("lab-branch-retry").disabled,
+    "Same-owner reload preserves exact retry even when the saved source left the catalog");
+  assert.equal(reloaded.element("lab-checkpoint-select").value, "");
+  assert.equal(nativePosts(reloaded).length, 0, "Recovery requires an explicit retry");
+  nativeDraft(reloaded, "drought", { "lab-branch-name": "edited", "lab-branch-ticks": "" });
+  reloaded.element("lab-branch-retry").emit("click");
+  await waitFor(() => !reloaded.element("lab-branch-cancel").disabled, "The retained admission receives its observed status");
+  assert.equal(nativePosts(reloaded)[0].options.body, original.options.body);
+  assert.equal(reloaded.requests.filter(({ url, options }) => options.method === "GET"
+    && /checkpoints\/[^/]+\/archive$/.test(url.pathname)).length, 0,
+    "Retry uses original evidence and does not depend on re-reading an evicted source");
+  assert.equal(storage.length, 0);
+  assert.ok(reloaded.element("lab-branch-detail").textContent.includes("18446744073709551615"));
+  first.assertLocalUnchanged();
+  reloaded.assertLocalUnchanged();
+  reloaded.api.disconnect();
+});
+
+test("native inspected archive exposes unavailable source evidence without allowing an injection", async () => {
+  const h = await createNativeLabHarness();
+  let observed = { ...nativeArchivePage(h), archive: null, availability: "raw_checkpoint", items: [], next_cursor: null };
+  h.route((request) => request.options.method === "GET" && request.url.pathname.endsWith("/archive")
+    ? h.json(observed) : undefined);
+  await h.connect();
+  h.select("lab-checkpoint-select", h.fixture.checkpoint.checkpoint_id);
+  nativeDraft(h, "archive_elite");
+  h.element("lab-archive-inspect").emit("click");
+  await waitFor(() => /standalone checkpoint/.test(h.element("lab-archive-detail").textContent),
+    "Raw scientific checkpoints explain the absent archive capability");
+  assert.equal(h.element("lab-archive-select").disabled, true);
+  assert.equal(h.element("lab-branch-launch").disabled, true);
+  h.fixture.checkpoint = { ...h.fixture.checkpoint, schema: "scriptbots.host-checkpoint.v1",
+    checkpoint_id: "ckpt-full-population", agent_count: 1000, byte_size: 4096 };
+  h.element("lab-checkpoint-refresh").emit("click");
+  await waitFor(() => h.element("lab-checkpoint-select").children.some((node) => node.value === "ckpt-full-population"),
+    "The replacement saved source must come from an explicit catalog refresh");
+  h.select("lab-checkpoint-select", "ckpt-full-population");
+  observed = { ...nativeArchivePage(h), availability: "population_limit", population_headroom: 0 };
+  h.element("lab-archive-inspect").emit("click");
+  await waitFor(() => /no headroom/.test(h.element("lab-archive-detail").textContent),
+    "A complete source still requires actual one-agent population headroom");
+  assert.ok(h.element("lab-archive-select").children.some((node) => node.value === "9007199254740993"),
+    "Full saved populations can still expose read-only occupied cells");
+  assert.equal(h.element("lab-archive-select").disabled, true);
+  assert.equal(h.element("lab-branch-launch").disabled, true);
+  h.element("lab-branch-form").emit("submit");
+  assert.equal(nativePosts(h).length, 0);
+  assert.equal(h.tabStorage.length, 0);
+  h.assertLocalUnchanged();
+  h.api.disconnect();
+});
+
 test("native checkpoint capture waits for owner health and recovers the exact uncertain save after reconnect", async () => {
   const h = await createNativeLabHarness();
   let healthRead, finishHealth, saves = 0;

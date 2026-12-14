@@ -296,6 +296,32 @@ function readArm(value, status, rootSeed) {
     populationDifference: isControl ? null : populationDifference, divergence, effects };
 }
 
+// Reports retain source and observed timing, but not the archive-selection payload.
+// Validate the original request without claiming the report independently proves that payload.
+function archiveRequestSource(request, status) {
+  shape(request, ["sessionId", "checkpoint_id", "checkpoint", "branch_name", "ticks",
+    "archive_selection", "idempotency_key"], [], "submitted archive request");
+  const selection = request.archive_selection, source = request.checkpoint;
+  shape(selection, ["cell_id", "agent_uid", "genome_hash", "source_checksum", "placement_seed"],
+    [], "submitted archive selection");
+  for (const field of ["cell_id", "agent_uid", "placement_seed"]) {
+    const value = selection[field];
+    if (typeof value !== "string" || !/^(0|[1-9][0-9]*)$/.test(value)
+        || value.length > 20 || BigInt(value) > (1n << 64n) - 1n) {
+      refuse("submitted archive " + field + " is not an exact u64");
+    }
+  }
+  checksum(selection.genome_hash, "submitted archive genome");
+  const sourceChecksum = checksum(selection.source_checksum, "submitted archive source");
+  if (!object(source) || source.schema !== "scriptbots.host-checkpoint.v1"
+      || source.checkpoint_id !== status.checkpoint_id || source.tick !== status.source_tick
+      || source.world_digest_v1 !== status.world_digest_v1
+      || source.checksum_blake3 !== sourceChecksum || !safeInteger(source.byte_size) || source.byte_size < 1) {
+    refuse("submitted archive source differs from the retained study");
+  }
+  return { byteSize: source.byte_size, checksumBlake3: sourceChecksum };
+}
+
 /** Parse only a verified download associated with the currently selected completed receipt.
  * The caller must retain its source-generation guard across this asynchronous operation.
  */
@@ -303,21 +329,24 @@ export async function parseSavedStudyReport(blob, context) {
   const status = contextIdentity(context);
   // History entries do not retain the original browser request. When available,
   // capture its expected arm and application boundary before reading any bytes.
-  let expectedTreatmentTick;
+  let expectedTreatmentTick, expectedArchiveSource;
   if (context.request != null) {
     const request = context.request;
     if (!object(request)) refuse("submitted request differs from the retained study");
+    const archive = Object.hasOwn(request, "archive_selection");
     const delay = request.intervention_delay_ticks === undefined ? 0 : request.intervention_delay_ticks;
     if (request.checkpoint_id !== status.checkpoint_id
         || typeof request.branch_name !== "string" || request.branch_name !== status.branch_name
         || request.ticks !== status.target_tick - status.source_tick
-        || !Object.hasOwn(request, "intervention")
-        || (request.intervention !== null && !object(request.intervention))
+        || (!archive && (!Object.hasOwn(request, "intervention")
+          || (request.intervention !== null && !object(request.intervention))))
         || !safeInteger(delay) || delay >= request.ticks
         || (request.intervention === null && delay !== 0)) {
       refuse("submitted request differs from the retained study");
     }
-    expectedTreatmentTick = request.intervention === null ? null : status.source_tick + delay;
+    if (archive) expectedArchiveSource = archiveRequestSource(request, status);
+    expectedTreatmentTick = archive ? status.source_tick
+      : request.intervention === null ? null : status.source_tick + delay;
   }
   if (!(blob instanceof Blob) || blob.size < 1 || blob.size > MAX_STUDY_REPORT_BYTES) refuse("JSON exceeds the 1 MiB report preview bound");
   const buffer = await blob.arrayBuffer();
@@ -342,6 +371,10 @@ export async function parseSavedStudyReport(blob, context) {
     refuse("report is not a retained saved-checkpoint study");
   }
   const sourceChecksum = checksum(report.source.checksum_blake3, "saved source checksum");
+  if (expectedArchiveSource && (expectedArchiveSource.byteSize !== sourceBytes
+      || expectedArchiveSource.checksumBlake3 !== sourceChecksum)) {
+    refuse("report source differs from the original archive selection");
+  }
   const checkpoint = context.checkpoint;
   if (checkpoint != null && (!object(checkpoint) || checkpoint.checkpoint_id !== status.checkpoint_id
       || checkpoint.tick !== status.source_tick || checkpoint.world_digest_v1 !== status.world_digest_v1

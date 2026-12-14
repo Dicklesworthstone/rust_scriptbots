@@ -85,6 +85,8 @@ export function nativeLab({ loadWasm = loadDecoder, createReplayWorker, onReview
     list: (request, signal) => sourceClient(request).listCheckpoints({ ...request, signal }),
     listStudies: (request, signal) => sourceClient(request).listCheckpointBranches({ ...request, signal }),
     save: (request, signal) => sourceClient(request).saveCheckpoint(request, { signal }),
+    archive: (request, signal) => sourceClient(request).checkpointArchive(request.checkpoint.checkpoint_id,
+      { sessionId: request.sessionId, expected: request.checkpoint, cursor: request.cursor, signal }),
     review: (request, signal) => sourceClient(request).checkpointCanvas(request.checkpoint.checkpoint_id,
       { sessionId: request.sessionId, expected: request.checkpoint, signal, includeObservationFile: true }),
     replay: (request, signal) => sourceClient(request).checkpointReplay(request.checkpoint.checkpoint_id,
@@ -899,6 +901,7 @@ export function nativeLab({ loadWasm = loadDecoder, createReplayWorker, onReview
       fields.disabled = !active;
     }
     formError.textContent = "";
+    renderCheckpointLab(panel, controller);
   }
 
   form.addEventListener("submit", async (event) => {
@@ -907,15 +910,22 @@ export function nativeLab({ loadWasm = loadDecoder, createReplayWorker, onReview
     const source = client, revision = controller.generation;
     try {
       formError.textContent = "";
-      const intervention = treatment();
-      await controller.launch({ branchName: byId("lab-branch-name").value,
-        ticks: number("lab-branch-ticks", "Future tick horizon"), intervention,
-        interventionDelayTicks: intervention === null ? 0 : number("lab-treatment-delay", "Treatment delay") });
+      const branchName = byId("lab-branch-name").value;
+      const ticks = number("lab-branch-ticks", "Future tick horizon");
+      if (byId("lab-branch-kind").value === "archive_elite") {
+        await controller.launchArchive({ branchName, ticks });
+      } else {
+        const intervention = treatment();
+        await controller.launch({ branchName, ticks, intervention,
+          interventionDelayTicks: intervention === null ? 0 : number("lab-treatment-delay", "Treatment delay") });
+      }
     } catch (error) {
       if (client === source && controller.generation === revision && controller.enabled) formError.textContent = errorText(error);
     }
   });
   byId("lab-branch-kind").addEventListener("change", updateTreatmentFields);
+  byId("lab-archive-select").addEventListener("change", (event) => controller.selectArchiveElite(event.target.value));
+  byId("lab-archive-placement-seed").addEventListener("input", (event) => controller.editArchiveSeed(event.target.value));
 
   for (const [id, operation] of [
     ["lab-checkpoint-save", () => controller.save()],
@@ -924,6 +934,9 @@ export function nativeLab({ loadWasm = loadDecoder, createReplayWorker, onReview
     ["lab-checkpoint-first", () => controller.firstPage()],
     ["lab-checkpoint-next", () => controller.nextPage()],
     ["lab-checkpoint-review", () => controller.reviewSelected()],
+    ["lab-archive-inspect", () => controller.inspectArchive()],
+    ["lab-archive-first", () => controller.inspectArchive()],
+    ["lab-archive-next", () => controller.nextArchivePage()],
     ["lab-replay-seek", () => controller.seekReplay()],
     ["lab-history-refresh", () => controller.refreshHistory(true)],
     ["lab-history-first", () => controller.firstHistoryPage()],

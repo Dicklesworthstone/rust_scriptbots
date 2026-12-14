@@ -1,8 +1,9 @@
 // Remote presentation never owns or drives a local SimHandle. Binary decoding is
 // supplied by the shared Rust/WASM protocol; this module owns connection and
 // consumer cursors, with no queue of historical canvas frames.
-import { MAX_LAB_ARTIFACT_BYTES, parseReplayTarget, sameCheckpoint, validateCheckpointCanvas, validateCheckpointReplay,
-  validateLabArtifact, validateLabCheckpoint, validateLabIntervention, validateLabTreatmentDelay } from "./checkpoint-lab.js";
+import { MAX_LAB_ARTIFACT_BYTES, parseArchiveCursor, parseReplayTarget, sameCheckpoint, validateCheckpointCanvas, validateCheckpointReplay,
+  validateArchiveBranchRequest, validateCheckpointArchivePage, validateLabArtifact, validateLabCheckpoint,
+  validateLabIntervention, validateLabTreatmentDelay } from "./checkpoint-lab.js";
 import { EXPERIMENT_LIMITS, EXPERIMENT_ENDPOINT_METRICS, parseExperimentJson,
   prepareExperimentRequest, prepareExperimentComparisonFamilyRequest } from "./experiment-protocol.js";
 
@@ -1806,6 +1807,18 @@ export class RemoteStreamClient {
       { signal, query: labPageQuery(cursor, limit) });
   }
 
+  /** Inspect a bounded saved archive without reading or advancing the live owner. */
+  async checkpointArchive(checkpointId, { sessionId, expected, cursor = null, signal } = {}) {
+    labIdentifier(checkpointId);
+    validateLabCheckpoint(expected);
+    parseArchiveCursor(cursor);
+    if (expected.checkpoint_id !== checkpointId) throw new Error("Archive request differs from its selected checkpoint");
+    const query = { session_id: sessionId, ...(cursor === null ? {} : { cursor }) };
+    const result = await this.labJson("/api/v1/checkpoints/" + checkpointId + "/archive", sessionId, 32 * 1024,
+      { signal, query, timeoutMs: 35000 });
+    return validateCheckpointArchivePage(result, { sessionId, checkpoint: expected, cursor });
+  }
+
   /** Find the acknowledged cut for this owner's event, then verify that exact cut. */
   async eventReplay(targetTick, { sessionId, signal } = {}) {
     const target = parseReplayTarget(targetTick);
@@ -1926,6 +1939,15 @@ export class RemoteStreamClient {
   }
 
   async launchCheckpointBranch(request, { signal } = {}) {
+    if (Object.hasOwn(request, "archive_selection")) {
+      validateArchiveBranchRequest(request);
+      const body = JSON.stringify({ session_id: request.sessionId, checkpoint: request.checkpoint,
+        branch_name: request.branch_name, ticks: request.ticks,
+        archive_selection: request.archive_selection, idempotency_key: request.idempotency_key });
+      if (encoder.encode(body).length > 16 * 1024) throw new Error("Checkpoint study request exceeds 16 KiB");
+      return this.labJson("/api/v1/checkpoints/branches/archive", request.sessionId, 16 * 1024,
+        { signal, method: "POST", body });
+    }
     const { sessionId, ...payload } = request;
     labIdentifier(payload.checkpoint_id);
     if (typeof payload.branch_name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(payload.branch_name)
