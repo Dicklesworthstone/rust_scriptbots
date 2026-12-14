@@ -806,9 +806,8 @@ mod tests {
                 // Place the fixture immediately before the real epoch rollover.
                 // The production step still performs every finalization operation.
                 world.tick = Tick(start_tick);
-                world.persistence_boundary = crate::PersistenceBoundaryStatus::Open {
-                    tick: world.tick,
-                };
+                world.persistence_boundary =
+                    crate::PersistenceBoundaryStatus::Open { tick: world.tick };
                 seed_agents(&mut world, 1);
                 for intervention in [
                     crate::Intervention::Drought {

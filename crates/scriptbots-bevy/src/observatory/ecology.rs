@@ -2,6 +2,7 @@
 
 use bevy::prelude::*;
 use scriptbots_runtime::{HostSessionId, observatory as telemetry};
+use serde::{Deserialize, Serialize};
 
 use super::{
     AMBER, AnalysisColumns, BLUE, MINT, MUTED, PanelAction, PanelMode, PanelState, TEXT, TRACK,
@@ -57,13 +58,139 @@ impl Metric {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Layer {
+/// Measured habitat quantity shown by the native Observatory atlas.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layer {
+    /// Living creatures in each region.
     #[default]
     Crowding,
+    /// Mean food across sampled cells.
     Forage,
+    /// Share of creatures low in both health and reserve.
     Stress,
+    /// Mean realized speed.
     Movement,
+}
+
+/// Absolute selection in the current habitat atlas.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RegionSelection {
+    /// Follow the currently most populated region, with stable tie ordering.
+    Automatic,
+    /// Select one row-major region.
+    Region {
+        /// Zero-based region index.
+        index: usize,
+    },
+}
+
+/// Absolute selection in the retained timeline; it never seeks the live owner.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TimelineSelection {
+    /// Follow the latest retained bucket.
+    Latest,
+    /// Pin a retained bucket containing this tick.
+    Tick {
+        /// Exact canonical decimal tick, without floating-point conversion.
+        tick: String,
+    },
+}
+
+/// Source-bound native Observatory investigation controls.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EcologySelection {
+    /// Exact owner session read from the native view.
+    pub session_id: String,
+    /// Habitat quantity to display.
+    pub layer: Option<Layer>,
+    /// Absolute atlas selection.
+    pub region: Option<RegionSelection>,
+    /// Absolute timeline cursor.
+    pub timeline: Option<TimelineSelection>,
+    /// Move the camera to the selected region and return to the World page.
+    #[serde(default)]
+    pub visit: bool,
+}
+
+/// One observed timeline bucket, which can contain missing interior ticks.
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineRange {
+    /// First observed tick in the bucket.
+    pub first_tick: String,
+    /// Last observed tick in the bucket.
+    pub last_tick: String,
+    /// Number of actual observations, not the width of the tick span.
+    pub samples: usize,
+}
+
+/// Renderer-owned habitat and timeline selection, separate from simulation state.
+#[derive(Debug, Clone, Serialize)]
+pub struct EcologySelectionState {
+    /// Whether this model belongs to the current sampled owner.
+    pub current: bool,
+    /// Source session, absent before the first Observatory sample.
+    pub session_id: Option<String>,
+    /// History window used to derive the displayed buckets.
+    pub history_window: usize,
+    /// Current habitat quantity.
+    pub layer: Layer,
+    /// Number of regions in the actual retained atlas.
+    pub region_count: usize,
+    /// Effective selected region, including automatic selection.
+    pub region: Option<usize>,
+    /// Whether the region follows the most populated cell.
+    pub automatic_region: bool,
+    /// Requested pinned tick, or absent when following the latest bucket.
+    pub pinned_tick: Option<String>,
+    /// Actual bucket selected by the pin or latest policy.
+    pub selected_range: Option<TimelineRange>,
+    /// Absolute tick selecting the preceding retained bucket.
+    pub previous_tick: Option<String>,
+    /// Absolute tick selecting the next retained bucket.
+    pub next_tick: Option<String>,
+}
+
+pub(crate) struct PreparedEcologySelection {
+    layer: Option<Layer>,
+    region: Option<Option<usize>>,
+    tick: Option<Option<u64>>,
+    pub(crate) visit_region: Option<usize>,
+}
+
+fn decimal_identity(value: &str) -> Option<u64> {
+    if value.is_empty()
+        || value.len() > 20
+        || (value.len() > 1 && value.starts_with('0'))
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    value.parse().ok()
+}
+
+impl EcologySelection {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if decimal_identity(&self.session_id).is_none() {
+            return Err("observatory session_id must be an exact decimal u64");
+        }
+        if self.layer.is_none() && self.region.is_none() && self.timeline.is_none() && !self.visit {
+            return Err("provide an Observatory layer, region, timeline or visit change");
+        }
+        if matches!(self.region, Some(RegionSelection::Region { index }) if index >= COLUMNS * ROWS)
+        {
+            return Err("Observatory region is outside the habitat atlas");
+        }
+        if let Some(TimelineSelection::Tick { tick }) = &self.timeline
+            && decimal_identity(tick).is_none()
+        {
+            return Err("Observatory timeline tick must be an exact decimal u64");
+        }
+        Ok(())
+    }
 }
 
 impl Layer {
@@ -117,6 +244,106 @@ pub(super) struct Dashboard {
 }
 
 impl Dashboard {
+    pub(super) fn selection_state(&self, current: bool) -> EcologySelectionState {
+        let index = self
+            .pinned_index()
+            .or_else(|| (!self.timeline.is_empty()).then_some(BINS - 1));
+        let selected = index.and_then(|index| self.bucket(index));
+        EcologySelectionState {
+            current,
+            session_id: self.session.map(|session| session.get().to_string()),
+            history_window: self.window,
+            layer: self.layer,
+            region_count: self.atlas.as_ref().map_or(0, |atlas| atlas.regions.len()),
+            region: self.region_index(),
+            automatic_region: self.region.is_none(),
+            pinned_tick: self.pinned.map(|tick| tick.to_string()),
+            selected_range: selected.map(|bucket| TimelineRange {
+                first_tick: bucket.first_tick.to_string(),
+                last_tick: bucket.last_tick.to_string(),
+                samples: bucket.samples,
+            }),
+            previous_tick: index
+                .and_then(|index| index.checked_sub(1))
+                .and_then(|index| self.bucket(index))
+                .map(|bucket| bucket.last_tick.to_string()),
+            next_tick: index
+                .and_then(|index| index.checked_add(1))
+                .and_then(|index| self.bucket(index))
+                .map(|bucket| bucket.last_tick.to_string()),
+        }
+    }
+
+    pub(super) fn prepare_selection(
+        &self,
+        selection: &EcologySelection,
+        session: HostSessionId,
+    ) -> Result<PreparedEcologySelection, &'static str> {
+        selection.validate()?;
+        if self.session != Some(session)
+            || decimal_identity(&selection.session_id) != Some(session.get())
+        {
+            return Err("Observatory selection belongs to a different or unavailable owner");
+        }
+        let region = match selection.region {
+            None => None,
+            Some(RegionSelection::Automatic) => Some(None),
+            Some(RegionSelection::Region { index }) => {
+                if self
+                    .atlas
+                    .as_ref()
+                    .is_none_or(|atlas| index >= atlas.regions.len())
+                {
+                    return Err("the selected Observatory region is unavailable");
+                }
+                Some(Some(index))
+            }
+        };
+        let tick = match &selection.timeline {
+            None => None,
+            Some(TimelineSelection::Latest) => Some(None),
+            Some(TimelineSelection::Tick { tick }) => {
+                let tick = decimal_identity(tick).ok_or("invalid Observatory timeline tick")?;
+                if !self
+                    .timeline
+                    .iter()
+                    .any(|bucket| (bucket.first_tick..=bucket.last_tick).contains(&tick))
+                {
+                    return Err("the selected tick is outside retained Observatory buckets");
+                }
+                Some(Some(tick))
+            }
+        };
+        let visit_region = if selection.visit {
+            let selected = match region {
+                Some(Some(index)) => Some(index),
+                Some(None) => self.automatic_region_index(),
+                None => self.region_index(),
+            };
+            Some(selected.ok_or("no Observatory region is available to visit")?)
+        } else {
+            None
+        };
+        Ok(PreparedEcologySelection {
+            layer: selection.layer,
+            region,
+            tick,
+            visit_region,
+        })
+    }
+
+    pub(super) fn apply_selection(&mut self, selection: PreparedEcologySelection) {
+        if let Some(layer) = selection.layer {
+            self.select_layer(layer);
+        }
+        if let Some(region) = selection.region {
+            self.region = region;
+        }
+        if let Some(tick) = selection.tick {
+            self.pinned = tick;
+        }
+    }
+
     pub(super) fn publish(&mut self, view: &telemetry::Observatory, window: usize) {
         if self.session != Some(view.source.session_id) || self.window != window {
             self.pinned = None;
@@ -175,15 +402,17 @@ impl Dashboard {
     }
 
     fn region_index(&self) -> Option<usize> {
-        self.region.or_else(|| {
-            self.atlas
-                .as_ref()?
-                .regions
-                .iter()
-                .enumerate()
-                .max_by_key(|(index, cell)| (cell.population, std::cmp::Reverse(*index)))
-                .map(|(index, _)| index)
-        })
+        self.region.or_else(|| self.automatic_region_index())
+    }
+
+    fn automatic_region_index(&self) -> Option<usize> {
+        self.atlas
+            .as_ref()?
+            .regions
+            .iter()
+            .enumerate()
+            .max_by_key(|(index, cell)| (cell.population, std::cmp::Reverse(*index)))
+            .map(|(index, _)| index)
     }
 
     pub(super) fn visit(&self, session: HostSessionId) -> Option<usize> {
@@ -741,4 +970,143 @@ fn heat(layer: Layer, value: Option<f64>, peak: f64) -> Color {
         0.16 + (g - 0.16) * amount,
         0.18 + (b - 0.18) * amount,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observed_dashboard() -> Dashboard {
+        let mut regions = vec![telemetry::AtlasRegion::default(); COLUMNS * ROWS];
+        regions[3].population = 8;
+        regions[7].population = 8;
+        Dashboard {
+            atlas: Some(telemetry::EcosystemAtlas {
+                columns: COLUMNS,
+                rows: ROWS,
+                regions,
+                occupied: 2,
+                positioned: 16,
+                effective_regions: Some(2.0),
+                food_cells: 100,
+            }),
+            timeline: [(10, 12, 2), (14, 14, 1), (17, 19, 3)]
+                .into_iter()
+                .map(|(first_tick, last_tick, samples)| telemetry::TrendBucket {
+                    first_tick,
+                    last_tick,
+                    samples,
+                    population: 16,
+                    peak_population: 16,
+                    births: 0,
+                    deaths: 0,
+                    spike_hits: 0,
+                    other_population_change: None,
+                    mean_health: Some(1.0),
+                    mean_energy: Some(0.5),
+                })
+                .collect(),
+            window: 480,
+            session: Some(HostSessionId::new(u64::MAX)),
+            ..default()
+        }
+    }
+
+    fn selection(value: serde_json::Value) -> EcologySelection {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn native_selection_pins_real_buckets_and_keeps_exact_source_and_gap_counts() {
+        let mut dashboard = observed_dashboard();
+        let request = selection(serde_json::json!({
+            "session_id": u64::MAX.to_string(), "layer": "stress",
+            "region": {"mode": "region", "index": 7},
+            "timeline": {"mode": "tick", "tick": "11"}, "visit": true
+        }));
+        let prepared = dashboard
+            .prepare_selection(&request, HostSessionId::new(u64::MAX))
+            .unwrap();
+        assert_eq!(prepared.visit_region, Some(7));
+        dashboard.apply_selection(prepared);
+        let state = dashboard.selection_state(true);
+        assert_eq!(state.session_id.as_deref(), Some("18446744073709551615"));
+        assert_eq!(state.layer, Layer::Stress);
+        assert_eq!(state.region, Some(7));
+        assert!(!state.automatic_region);
+        assert_eq!(state.pinned_tick.as_deref(), Some("11"));
+        let range = state.selected_range.unwrap();
+        assert_eq!(
+            (
+                range.first_tick.as_str(),
+                range.last_tick.as_str(),
+                range.samples
+            ),
+            ("10", "12", 2)
+        );
+        assert_eq!(state.previous_tick, None);
+        assert_eq!(state.next_tick.as_deref(), Some("14"));
+
+        let latest = selection(serde_json::json!({"session_id": u64::MAX.to_string(),
+            "region": {"mode": "automatic"}, "timeline": {"mode": "latest"}, "visit": true}));
+        let prepared = dashboard
+            .prepare_selection(&latest, HostSessionId::new(u64::MAX))
+            .unwrap();
+        assert_eq!(
+            prepared.visit_region,
+            Some(3),
+            "automatic ties select the lowest real cell"
+        );
+        dashboard.apply_selection(prepared);
+        let state = dashboard.selection_state(true);
+        assert_eq!(state.pinned_tick, None);
+        assert_eq!(state.region, Some(3));
+        assert!(state.automatic_region);
+        assert_eq!(state.selected_range.unwrap().last_tick, "19");
+        assert_eq!(state.previous_tick.as_deref(), Some("14"));
+        assert_eq!(state.next_tick, None);
+    }
+
+    #[test]
+    fn stale_unretained_and_malformed_native_selection_never_mutates_the_dashboard() {
+        let dashboard = observed_dashboard();
+        let before = serde_json::to_vec(&dashboard.selection_state(true)).unwrap();
+        for fields in [
+            serde_json::json!({"session_id": "7", "layer": "forage"}),
+            serde_json::json!({"session_id": u64::MAX.to_string(), "layer": "forage", "timeline": {"mode": "tick", "tick": "13"}}),
+            serde_json::json!({"session_id": u64::MAX.to_string(), "timeline": {"mode": "tick", "tick": "20"}}),
+            serde_json::json!({"session_id": u64::MAX.to_string(), "timeline": {"mode": "tick", "tick": "01"}}),
+            serde_json::json!({"session_id": u64::MAX.to_string(), "region": {"mode": "region", "index": COLUMNS * ROWS}}),
+            serde_json::json!({"session_id": "18446744073709551616", "layer": "forage"}),
+            serde_json::json!({"session_id": u64::MAX.to_string()}),
+        ] {
+            assert!(
+                dashboard
+                    .prepare_selection(&selection(fields), HostSessionId::new(u64::MAX))
+                    .is_err()
+            );
+            assert_eq!(
+                serde_json::to_vec(&dashboard.selection_state(true)).unwrap(),
+                before
+            );
+        }
+        let request =
+            selection(serde_json::json!({"session_id": u64::MAX.to_string(), "layer": "forage"}));
+        assert!(
+            dashboard
+                .prepare_selection(&request, HostSessionId::new(7))
+                .is_err()
+        );
+        assert!(
+            Dashboard::default()
+                .prepare_selection(&request, HostSessionId::new(u64::MAX))
+                .is_err()
+        );
+        for region in [
+            serde_json::json!({"mode":"automatic", "index":0}),
+            serde_json::json!({"mode":"region"}),
+        ] {
+            assert!(serde_json::from_value::<RegionSelection>(region).is_err());
+        }
+    }
 }

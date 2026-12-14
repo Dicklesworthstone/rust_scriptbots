@@ -17,6 +17,11 @@ mod condition;
 mod ecology;
 mod lineages;
 pub use cohorts::CohortSelection;
+pub(crate) use ecology::PreparedEcologySelection;
+pub use ecology::{
+    EcologySelection, EcologySelectionState, Layer as EcologyLayer, RegionSelection,
+    TimelineSelection,
+};
 pub use lineages::WatchSignal;
 
 const BACKDROP: Color = Color::srgb(0.035, 0.057, 0.070);
@@ -91,6 +96,43 @@ impl PanelState {
 
     pub(super) fn select_cohort(&mut self, selection: CohortSelection) {
         self.cohorts.select(selection);
+    }
+
+    pub(super) fn ecology_selection(&self) -> EcologySelectionState {
+        let current =
+            self.sampled.is_some() && self.ecology.visit(self.hub.latest().session_id).is_some();
+        self.ecology.selection_state(current)
+    }
+
+    pub(super) fn prepare_ecology_selection(
+        &self,
+        selection: &EcologySelection,
+    ) -> Result<PreparedEcologySelection, &'static str> {
+        if self.sampled.is_none() {
+            return Err("open the Observatory and wait for its current sample before selecting");
+        }
+        self.ecology
+            .prepare_selection(selection, self.hub.latest().session_id)
+    }
+
+    pub(super) fn apply_ecology_selection(
+        &mut self,
+        selection: PreparedEcologySelection,
+        rig: &mut super::CameraRig,
+    ) {
+        if let Some(index) = selection.visit_region {
+            let snapshot = self.hub.latest();
+            let world = &snapshot.world.world;
+            let columns = telemetry::ATLAS_COLUMNS;
+            let rows = telemetry::ATLAS_ROWS;
+            rig.focus_at(Vec2::new(
+                ((index % columns) as f32 + 0.5) * world.width as f32 / columns as f32,
+                ((index / columns) as f32 + 0.5) * world.height as f32 / rows as f32,
+            ));
+            rig.distance = rig.distance.min(900.0);
+            self.requested_open = Some(false);
+        }
+        self.ecology.apply_selection(selection);
     }
 
     pub(super) fn request(&mut self, open: Option<bool>, window: Option<usize>) {

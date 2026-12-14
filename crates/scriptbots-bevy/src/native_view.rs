@@ -9,9 +9,13 @@ use scriptbots_runtime::lab_workflows::{LabPanel, LabReplayReview};
 use serde::{Deserialize, Serialize};
 
 pub use super::observatory::{
-    CohortSelection, PanelMode as ObservatoryMode, WatchSignal as ObservatorySignal,
+    CohortSelection, EcologyLayer as ObservatoryLayer, EcologySelection as ObservatorySelection,
+    EcologySelectionState as ObservatorySelectionState, PanelMode as ObservatoryMode,
+    RegionSelection as ObservatoryRegionSelection,
+    TimelineSelection as ObservatoryTimelineSelection, WatchSignal as ObservatorySignal,
 };
 
+pub use super::InspectorSection as NativeInspectorSection;
 use super::{CameraRig, CameraView, FitCommand, FollowMode};
 
 /// Navigable pages in the native application.
@@ -78,6 +82,10 @@ pub struct NativeViewUpdate {
     pub observatory_signal: Option<ObservatorySignal>,
     /// Absolute group, trait and optional bin on the Population tab.
     pub cohort_selection: Option<CohortSelection>,
+    /// Source-bound habitat region and retained timeline selection.
+    pub observatory_selection: Option<ObservatorySelection>,
+    /// Absolute page or genome node slice for the currently selected creature.
+    pub inspector: Option<NativeInspectorUpdate>,
     /// Named camera pitch.
     pub preset: Option<ViewPreset>,
     /// Camera yaw in radians.
@@ -102,6 +110,187 @@ pub struct NativeViewUpdate {
     pub sound: Option<NativeSoundUpdate>,
     /// Adjust the live display settings.
     pub display: Option<NativeDisplayUpdate>,
+}
+
+/// Source-bound navigation through one selected creature's observed detail.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeInspectorUpdate {
+    /// Exact owner session from the observed native inspector.
+    pub session_id: String,
+    /// Exact selected creature UID from the observed native inspector.
+    pub agent_uid: String,
+    /// Scientific section to open.
+    pub section: NativeInspectorSection,
+    /// One-based page within the selected section, defaulting to its first page.
+    pub page: Option<usize>,
+    /// Zero-based node offset for a bounded genome slice. Requires the Genome section.
+    pub genome_offset: Option<usize>,
+}
+
+/// Actual inspector selection and asynchronous node-slice observation.
+#[derive(Clone, Debug, Serialize)]
+pub struct NativeInspectorState {
+    /// Exact selected owner's session identity.
+    pub session_id: String,
+    /// Exact selected creature UID.
+    pub agent_uid: String,
+    /// Whether a bounded owner-detail sample matches this selected publication.
+    pub owner_detail_available: bool,
+    /// Whether the selected-creature detail section is expanded in the native card.
+    pub expanded: bool,
+    /// Current scientific section, absent until a matching sample is available.
+    pub section: Option<NativeInspectorSection>,
+    /// One-based current page within the section.
+    pub page: Option<usize>,
+    /// Number of observed pages in this section.
+    pub pages_in_section: Option<usize>,
+    /// Scientific tick of the bounded owner-detail sample, separate from brain activity.
+    pub owner_sample_tick: Option<String>,
+    /// Publication identity of the bounded owner-detail sample.
+    pub owner_sample_publication: Option<String>,
+    /// Readiness of the separate activation projection displayed in the Brain section.
+    pub brain_status: NativeInspectorBrainStatus,
+    /// Actual activation sample tick, absent until the Brain projection is ready.
+    pub brain_sample_tick: Option<String>,
+    /// Node offset requested from the owner.
+    pub requested_genome_offset: usize,
+    /// Node offset actually present in the visible detail sample.
+    pub displayed_genome_offset: Option<usize>,
+    /// Total nodes reported by the actual genome inspection.
+    pub genome_total_nodes: Option<usize>,
+    /// Node count used by the shared bounded genome reader.
+    pub genome_page_size: usize,
+    /// Whether an owner-detail read or not-yet-presented sample remains pending.
+    pub owner_loading: bool,
+    /// Current native detail-read diagnostic; not a scientific result.
+    pub owner_status: String,
+}
+
+/// Observed state of the independent native brain-activation projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeInspectorBrainStatus {
+    /// No activation request has been issued.
+    NotRequested,
+    /// The matching activation response has not arrived.
+    Pending,
+    /// The owner has not answered before the projection deadline.
+    TimedOut,
+    /// A matching activation sample is displayed.
+    Ready,
+    /// The selected activation projection is unavailable.
+    Unavailable,
+}
+
+pub(super) struct PreparedInspectorUpdate {
+    pub(super) page: usize,
+    pub(super) genome_offset: Option<usize>,
+}
+
+fn exact_u64(value: &str) -> Option<u64> {
+    if value.len() > 20 {
+        return None;
+    }
+    let parsed = value.parse::<u64>().ok()?;
+    (parsed.to_string() == value).then_some(parsed)
+}
+
+pub(super) fn prepare_inspector_update(
+    update: &NativeInspectorUpdate,
+    frame: &super::WorldSnapshot,
+    inspector: &super::OwnerInspector,
+) -> Result<PreparedInspectorUpdate, &'static str> {
+    let current = super::InspectorTarget::from_frame(frame)
+        .ok_or("select a living creature before navigating its inspector")?;
+    if exact_u64(&update.session_id) != Some(current.source.session_id.get())
+        || exact_u64(&update.agent_uid) != Some(current.uid.get())
+    {
+        return Err("native inspector selection changed before this request was applied");
+    }
+    let sample = inspector
+        .sample
+        .as_ref()
+        .filter(|sample| sample.target.visible_at(current))
+        .ok_or("wait for owner detail matching the selected creature before navigating")?;
+    let start = sample.section_start(update.section);
+    let (_, _, count) = sample.section_position(frame, start);
+    let page = update.page.unwrap_or(1);
+    if page == 0 || page > count || sample.section_at(start) != update.section {
+        return Err("native inspector page is outside the selected section");
+    }
+    if let Some(offset) = update.genome_offset {
+        let paging = sample
+            .genome_paging
+            .ok_or("genome topology is unavailable for the selected creature")?;
+        if update.section != NativeInspectorSection::Genome
+            || page != 1
+            || offset % scriptbots_runtime::channel::INSPECTOR_GENOME_PAGE_SIZE != 0
+            || (offset != 0 && offset >= paging.total_nodes)
+        {
+            return Err("choose the first Genome page and an available aligned node offset");
+        }
+    }
+    Ok(PreparedInspectorUpdate {
+        page: start + page - 1,
+        genome_offset: update.genome_offset,
+    })
+}
+
+pub(super) fn observed_inspector(
+    frame: Option<&super::WorldSnapshot>,
+    page: Option<&super::InspectorPage>,
+    inspector: Option<&super::OwnerInspector>,
+    expanded: bool,
+) -> Option<NativeInspectorState> {
+    let frame = frame?;
+    let current = super::InspectorTarget::from_frame(frame)?;
+    let inspector = inspector?;
+    let sample = inspector
+        .sample
+        .as_ref()
+        .filter(|sample| sample.target.visible_at(current));
+    let section = sample
+        .zip(page)
+        .map(|(sample, page)| sample.section_position(frame, page.0 % sample.page_count(frame)));
+    let paging = sample.and_then(|sample| sample.genome_paging);
+    let brain_status = match frame.brain.status {
+        super::BrainOverlayStatus::NotRequested => NativeInspectorBrainStatus::NotRequested,
+        super::BrainOverlayStatus::Pending => NativeInspectorBrainStatus::Pending,
+        super::BrainOverlayStatus::TimedOut => NativeInspectorBrainStatus::TimedOut,
+        super::BrainOverlayStatus::Ready => NativeInspectorBrainStatus::Ready,
+        super::BrainOverlayStatus::Unavailable => NativeInspectorBrainStatus::Unavailable,
+        #[cfg(test)]
+        super::BrainOverlayStatus::NoStableIdentity => NativeInspectorBrainStatus::Unavailable,
+    };
+    Some(NativeInspectorState {
+        session_id: current.source.session_id.get().to_string(),
+        agent_uid: current.uid.get().to_string(),
+        owner_detail_available: sample.is_some(),
+        expanded,
+        section: section.map(|(section, _, _)| section),
+        page: section.map(|(_, page, _)| page),
+        pages_in_section: section.map(|(_, _, count)| count),
+        owner_sample_tick: sample.map(|sample| sample.target.source.inspected_tick.0.to_string()),
+        owner_sample_publication: sample
+            .map(|sample| sample.target.source.published_snapshot.get().to_string()),
+        brain_status,
+        brain_sample_tick: (brain_status == NativeInspectorBrainStatus::Ready)
+            .then(|| frame.brain.source_tick.to_string()),
+        requested_genome_offset: inspector.genome_offset,
+        displayed_genome_offset: paging.map(|paging| paging.page_offset),
+        genome_total_nodes: paging.map(|paging| paging.total_nodes),
+        genome_page_size: scriptbots_runtime::channel::INSPECTOR_GENOME_PAGE_SIZE,
+        owner_loading: inspector.job.is_some()
+            || inspector.pending_sample.is_some()
+            || paging.is_some_and(|paging| paging.page_offset != inspector.genome_offset)
+                && inspector.last_failure.is_none(),
+        owner_status: inspector
+            .last_failure
+            .as_ref()
+            .unwrap_or(&inspector.status)
+            .clone(),
+    })
 }
 
 /// Absolute values for the display settings drawer and World dashboard.
@@ -235,6 +424,10 @@ pub struct NativeViewState {
     pub observatory_signal: ObservatorySignal,
     /// Current group, trait and optional bin on the Population tab.
     pub cohort_selection: Option<CohortSelection>,
+    /// Observed habitat atlas and retained timeline cursor.
+    pub observatory_selection: ObservatorySelectionState,
+    /// Selected-creature detail and requested versus displayed genome slice.
+    pub inspector: Option<NativeInspectorState>,
     /// Current camera yaw in radians.
     pub yaw: f32,
     /// Current camera pitch in radians.
@@ -406,6 +599,44 @@ fn validate(update: &NativeViewUpdate) -> Result<(), &'static str> {
     {
         return Err("cohort_selection group or bin is outside its partition or trait");
     }
+    if let Some(selection) = &update.observatory_selection {
+        selection.validate()?;
+        if update.history_window.is_some() {
+            return Err(
+                "change history_window and read its sample before selecting Observatory data",
+            );
+        }
+        if selection.visit
+            && (update.frame.is_some()
+                || update.focus.is_some()
+                || update.distance.is_some()
+                || update.follow.is_some()
+                || update.page.is_some_and(|page| {
+                    !matches!(page, NativePage::World | NativePage::Observatory)
+                }))
+        {
+            return Err(
+                "an Observatory visit cannot be combined with other framing or a modal page",
+            );
+        }
+    }
+    if let Some(inspector) = &update.inspector {
+        if exact_u64(&inspector.session_id).is_none()
+            || exact_u64(&inspector.agent_uid).is_none()
+            || inspector.page == Some(0)
+        {
+            return Err(
+                "inspector identities must be exact decimal strings and pages start at one",
+            );
+        }
+        if let Some(offset) = inspector.genome_offset
+            && (inspector.section != NativeInspectorSection::Genome
+                || inspector.page.is_some_and(|page| page != 1)
+                || offset % scriptbots_runtime::channel::INSPECTOR_GENOME_PAGE_SIZE != 0)
+        {
+            return Err("genome_offset requires the first Genome page and an aligned node offset");
+        }
+    }
     if (update.preset.is_some() && update.pitch.is_some())
         || (update.frame.is_some() && (update.focus.is_some() || update.distance.is_some()))
         || (update.focus.is_some()
@@ -423,6 +654,8 @@ fn validate(update: &NativeViewUpdate) -> Result<(), &'static str> {
         && update.observatory_mode.is_none()
         && update.observatory_signal.is_none()
         && update.cohort_selection.is_none()
+        && update.observatory_selection.is_none()
+        && update.inspector.is_none()
         && update.preset.is_none()
         && update.yaw.is_none()
         && update.pitch.is_none()
@@ -446,10 +679,12 @@ pub(super) fn install(app: &mut App, control: NativeViewControl) {
         .after(super::handle_fast_forward)
         .before(super::sync_world)
         .before(super::observatory::interact)
+        .before(super::poll_owner_inspector)
         .before(super::handle_display_settings)
         .before(super::handle_hud_diagnostics);
     let publish = publish
         .after(super::observatory::interact)
+        .after(super::handle_inspector_page)
         .after(super::sync_camera_tonemapping);
     #[cfg(feature = "audio")]
     let (apply, publish) = (
@@ -471,8 +706,17 @@ fn apply(
     mut motion: ResMut<super::AgentMotionSettings>,
     mut lab: ResMut<super::lab_workflows::LabPresentation>,
     mut dashboard: ResMut<super::observatory::PanelState>,
-    mut diagnostics: ResMut<super::HudDiagnostics>,
-    mut settings: ResMut<super::HudDisplaySettings>,
+    overlays: (
+        ResMut<super::HudDiagnostics>,
+        ResMut<super::HudDisplaySettings>,
+    ),
+    inspector_view: (
+        Option<ResMut<super::InspectorPage>>,
+        Option<NonSendMut<super::OwnerInspector>>,
+        Query<&mut Node, With<super::CreatureDetailsSection>>,
+        Query<&mut Text, With<super::CreatureDetailsButtonLabel>>,
+        Query<&mut ScrollPosition, With<super::HudSceneScroll>>,
+    ),
     mut fast_forward: super::FastForwardControls,
     mut effective: ResMut<super::EffectiveRenderSettings>,
     mut adaptive: ResMut<super::AdaptiveQualityGovernor>,
@@ -515,6 +759,65 @@ fn apply(
             complete(&control, id, result);
             return;
         }
+    };
+    let (
+        mut inspector_page,
+        mut inspector,
+        mut detail_sections,
+        mut detail_labels,
+        mut detail_scroll,
+    ) = inspector_view;
+    let inspector_selection = match &update.inspector {
+        Some(selection) => {
+            if lab.reviewing() {
+                complete(
+                    &control,
+                    id,
+                    Err("return to the live world before navigating its inspector"),
+                );
+                return;
+            }
+            let (Some(page), Some(inspector), Some(frame)) = (
+                inspector_page.as_deref_mut(),
+                inspector.as_deref_mut(),
+                world.latest.as_ref(),
+            ) else {
+                complete(
+                    &control,
+                    id,
+                    Err("the selected creature inspector is unavailable in this view"),
+                );
+                return;
+            };
+            match prepare_inspector_update(selection, frame, inspector) {
+                Ok(prepared) => Some((page, inspector, prepared)),
+                Err(reason) => {
+                    complete(&control, id, Err(reason));
+                    return;
+                }
+            }
+        }
+        None => None,
+    };
+    let ecology_selection = match &update.observatory_selection {
+        Some(selection) => {
+            if lab.reviewing() {
+                complete(
+                    &control,
+                    id,
+                    Err("return to the live world before selecting Observatory data"),
+                );
+                return;
+            }
+            match dashboard.prepare_ecology_selection(selection) {
+                Ok(selection) => Some(selection),
+                Err(reason) => {
+                    complete(&control, id, Err(reason));
+                    return;
+                }
+            }
+        }
+        None => None,
     };
     if let Some(display) = &update.display
         && display.quality.is_some_and(|tier| tier != effective.tier)
@@ -608,6 +911,30 @@ fn apply(
     if let Some(selection) = update.cohort_selection {
         dashboard.select_cohort(selection);
     }
+    if let Some(selection) = ecology_selection {
+        if selection.visit_region.is_some() {
+            lab.change_panel(LabPanel::Inactive);
+            lab.release_keyboard_capture();
+        }
+        dashboard.apply_ecology_selection(selection, &mut rig);
+    }
+    if let Some((page, inspector, selection)) = inspector_selection {
+        page.0 = selection.page;
+        if let Some(offset) = selection.genome_offset
+            && (offset != inspector.genome_offset || inspector.last_failure.is_some())
+        {
+            inspector.queue_genome_slice(offset);
+        }
+        for mut node in &mut detail_sections {
+            node.display = Display::Flex;
+        }
+        for mut label in &mut detail_labels {
+            super::set_hud_text_if_changed(&mut label, "Hide detailed readings".to_owned());
+        }
+        for mut scroll in &mut detail_scroll {
+            scroll.0.y = super::HUD_SCROLL_END;
+        }
+    }
     let follow = update.follow.map(|follow| match follow {
         ViewFollow::Off => FollowMode::Off,
         ViewFollow::Selected => FollowMode::Selected,
@@ -645,6 +972,7 @@ fn apply(
             ViewFit::Selection => FitCommand::Selection,
         });
     }
+    let (mut diagnostics, mut settings) = overlays;
     if let Some(enabled) = update.diagnostics {
         diagnostics.0 = enabled;
     }
@@ -732,6 +1060,11 @@ fn publish(
     accessibility: Res<super::AccessibilityState>,
     tonemapping: Res<super::TonemappingState>,
     hud: Query<&Visibility, With<super::HudScenePanel>>,
+    inspector_view: (
+        Option<Res<super::InspectorPage>>,
+        Option<NonSend<super::OwnerInspector>>,
+    ),
+    detail_sections: Query<&Node, With<super::CreatureDetailsSection>>,
     #[cfg(feature = "audio")] sound: Res<super::SoundscapePreferences>,
     #[cfg(feature = "audio")] soundscape: NonSend<super::BevySoundscape>,
 ) {
@@ -761,6 +1094,15 @@ fn publish(
         observatory_mode: dashboard.mode(),
         observatory_signal: dashboard.signal(),
         cohort_selection: dashboard.cohort_selection(),
+        observatory_selection: dashboard.ecology_selection(),
+        inspector: observed_inspector(
+            world.latest.as_ref(),
+            inspector_view.0.as_deref(),
+            inspector_view.1.as_deref(),
+            detail_sections
+                .iter()
+                .any(|node| node.display != Display::None),
+        ),
         yaw: rig.yaw,
         pitch: rig.pitch,
         distance: rig.distance_smoothed,
@@ -816,6 +1158,61 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_navigation_requires_exact_identity_and_bounded_slice_coordinates() {
+        let request = serde_json::json!({
+            "session_id":"18446744073709551615", "agent_uid":"9007199254740993",
+            "section":"genome", "page":1,
+            "genome_offset":scriptbots_runtime::channel::INSPECTOR_GENOME_PAGE_SIZE
+        });
+        let update = serde_json::from_value(serde_json::json!({"inspector":request})).unwrap();
+        assert!(validate(&update).is_ok());
+        for (field, value) in [
+            ("session_id", serde_json::json!("18446744073709551616")),
+            ("agent_uid", serde_json::json!("01")),
+            ("agent_uid", serde_json::json!("+1")),
+            ("page", serde_json::json!(0)),
+            ("page", serde_json::json!(2)),
+            ("section", serde_json::json!("body")),
+            ("genome_offset", serde_json::json!(1)),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = value;
+            let update = serde_json::from_value(serde_json::json!({"inspector":invalid})).unwrap();
+            assert!(validate(&update).is_err(), "accepted invalid {field}");
+        }
+        let mut numeric = request;
+        numeric["agent_uid"] = serde_json::json!(9007199254740993_u64);
+        assert!(
+            serde_json::from_value::<NativeViewUpdate>(serde_json::json!({"inspector":numeric}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn observatory_navigation_rejects_ambiguous_framing_and_retention_changes() {
+        let request = serde_json::json!({"session_id":"7", "region":{"mode":"region","index":0}, "visit":true});
+        for extra in [
+            serde_json::json!({"history_window":20}),
+            serde_json::json!({"focus":[1.0,2.0]}),
+            serde_json::json!({"follow":"selected"}),
+            serde_json::json!({"page":"checkpoints"}),
+        ] {
+            let mut value = extra;
+            value["observatory_selection"] = request.clone();
+            assert!(validate(&serde_json::from_value(value).unwrap()).is_err());
+        }
+        let update = serde_json::from_value(serde_json::json!({
+            "page":"observatory", "observatory_mode":"analysis", "observatory_selection":request
+        }))
+        .unwrap();
+        assert!(validate(&update).is_ok());
+        let unknown = serde_json::json!({"observatory_selection":{
+            "session_id":"7", "timeline":{"mode":"tick", "tick":5}
+        }});
+        assert!(serde_json::from_value::<NativeViewUpdate>(unknown).is_err());
+    }
 
     #[test]
     fn view_rejects_empty_display_and_unsupported_quality_or_exposure() {

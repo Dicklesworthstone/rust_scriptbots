@@ -2,6 +2,38 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Completed replay anchors and native investigation controls (2026-12-13):**
+[Source implemented and independently reviewed — Codex; contributions to
+`bd-16g.5` and `bd-bvc6`; DSR and native qualification remain open]
+
+Requested replay digests now bind the completed scientific state after actuator
+reset, effect expiry and epoch rollover. The private persistence projection is
+sealed before downstream admission, preserving its exact replay events through
+retries and partial flushes. Completed faults consume pending requests even on
+deferred cadence, preventing a later flush from certifying the failed cut. Five
+new regressions cover these boundaries, including real reproduction-counter
+exhaustion. Disjoint persistence timing segments preserve the existing profile
+schema and scientific stage ordering.
+
+`set_native_view` now exposes source-bound Observatory layers, automatic or
+explicit atlas regions, retained-bucket pin/latest navigation and camera visits.
+The selected-creature inspector exposes Life, Senses, Actions, Body, Genome and
+Brain sections, one-based pages and bounded genome-node slices through the
+existing owner reader. Requests validate identities, retained data, bounds and
+cross-field conflicts before applying view changes. Published state distinguishes
+requested from displayed genome slices and reports owner-detail and asynchronous
+brain-activation provenance independently. MCP discovery/schema and five new
+native regressions plus existing owner-reader/tool-roster coverage were updated.
+
+The implementation uses existing scientific observation and view-control paths.
+The official DSR pinned-nightly formatter check passes for all seven changed Rust
+files with unchanged source/config hashes. A locked offline Cargo check stops
+before compilation because the pinned `frankentorch` revision
+`e4c6bdd5ec629ae70b40da9314da345ade012ca7` for `ft-api` is absent from the cache.
+Earlier dependency acquisition and DSR evidence writing were interrupted by
+ENOSPC and executor disconnects. Compilation, runtime regressions and full native
+journeys remain required; no runtime-test pass or parent-bead completion is claimed.
+
 **World-bound public playground controls (2026-12-03):**
 [Source-reviewed repair and regression cases — Codex; contribution to
 `bd-2z0.12.3`; DSR and packaged-browser qualification remain open]

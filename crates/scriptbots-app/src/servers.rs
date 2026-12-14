@@ -5602,7 +5602,9 @@ async fn post_v1_replay_package(
     axum::extract::Query(query): axum::extract::Query<PortableReplayQuery>,
     request: Request,
 ) -> Result<Response, AppError> {
-    let tick = query.target_tick.as_deref()
+    let tick = query
+        .target_tick
+        .as_deref()
         .map(|value| checkpoint_query_decimal(value, "portable replay target_tick"))
         .transpose()?;
     // Reserve capacity before buffering the upload. Slow senders and cancelled
@@ -5610,9 +5612,16 @@ async fn post_v1_replay_package(
     let permit = checkpoint_reconstruction_slot()?;
     let bytes = tokio::time::timeout(
         CHECKPOINT_CANVAS_TIMEOUT,
-        axum::body::to_bytes(request.into_body(), crate::control::MAX_PORTABLE_REPLAY_BYTES),
-    ).await.map_err(|_| AppError::service_unavailable("portable replay upload timed out"))?
-        .map_err(|_| AppError::payload_too_large("could not read portable replay within the 32 MiB bound"))?;
+        axum::body::to_bytes(
+            request.into_body(),
+            crate::control::MAX_PORTABLE_REPLAY_BYTES,
+        ),
+    )
+    .await
+    .map_err(|_| AppError::service_unavailable("portable replay upload timed out"))?
+    .map_err(|_| {
+        AppError::payload_too_large("could not read portable replay within the 32 MiB bound")
+    })?;
     reconstruct_with_slot(permit, move || {
         let review = crate::control::PortableReplayReview::from_package(&bytes, tick)?;
         checkpoint_json_bytes(&DetachedReplayResponse {
@@ -5622,7 +5631,8 @@ async fn post_v1_replay_package(
             captured_current_digest: review.captured_current_digest.clone(),
             observation: portable_observation(review, tick)?,
         })
-    }).await
+    })
+    .await
 }
 
 #[utoipa::path(
@@ -6363,13 +6373,13 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
         ),
         (
             "get_native_view",
-            "Read the observed Bevy page, camera, Observatory range, display, fast-forward, audio, replay and latest applied or rejected request. Returns available=false in server-only mode or before a native view starts.",
+            "Read the observed Bevy page, camera, Observatory range and source-bound atlas/time selection, creature inspector, display, fast-forward, audio, replay and latest applied or rejected request. Timeline previous_tick and next_tick select retained buckets without advancing science. Inspector state separates the requested genome offset from the displayed sample and reports owner detail and brain activation provenance/readiness independently. Returns available=false in server-only mode or before a native view starts.",
             json!({"type":"object","additionalProperties":false}),
             ControlToolKind::GetNativeView,
         ),
         (
             "set_native_view",
-            "Navigate the Bevy window or set its camera, overlays, display, fast-forward or audio. Set fast_forward=true to use the live dock's Fast-forward action, or false for Show field. Poll get_native_view for the returned request_id in applied_request or rejected_request. Choose page=world to leave a modal or saved view. Camera framing and smoothing can finish after application.",
+            "Navigate the Bevy window or set its camera, overlays, display, fast-forward or audio. Observatory selection uses the session_id from get_native_view and requires a current sampled Observatory; pin a retained time bucket, choose a habitat layer/region or visit it in World without changing science. Inspector navigation uses the observed session_id and agent_uid; choose a scientific section and one-based page, or request an aligned bounded genome node slice on the first Genome page. Poll get_native_view for the returned request_id in applied_request or rejected_request; genome reads and camera smoothing can finish after application. Set fast_forward=true for the live dock's Fast-forward action, false for Show field. Choose page=world to leave a modal or saved view.",
             json!({"type":"object","properties":{
                 "page":{"enum":["world","observatory","lab","checkpoints","timeline"]},
                 "history_window":{"type":"integer","minimum":1,"maximum":scriptbots_runtime::observatory::MAX_WINDOW},
@@ -6381,6 +6391,33 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
                         "group":{"type":"integer","minimum":0,"maximum":4},
                         "trait_key":{"enum":["health","reserve","speed","spike","plant_bias","age","joint_stress","boost"]},
                         "bin":{"type":"integer","minimum":0,"maximum":11}
+                    }},
+                "observatory_selection":{"type":"object","additionalProperties":false,
+                    "required":["session_id"],"properties":{
+                        "session_id":identity,
+                        "layer":{"enum":["crowding","forage","stress","movement"]},
+                        "region":{"oneOf":[
+                            {"type":"object","required":["mode"],"additionalProperties":false,
+                                "properties":{"mode":{"const":"automatic"}}},
+                            {"type":"object","required":["mode","index"],"additionalProperties":false,
+                                "properties":{"mode":{"const":"region"},"index":{"type":"integer","minimum":0,
+                                    "maximum":scriptbots_runtime::observatory::ATLAS_COLUMNS * scriptbots_runtime::observatory::ATLAS_ROWS - 1}}}
+                        ]},
+                        "timeline":{"oneOf":[
+                            {"type":"object","required":["mode"],"additionalProperties":false,
+                                "properties":{"mode":{"const":"latest"}}},
+                            {"type":"object","required":["mode","tick"],"additionalProperties":false,
+                                "properties":{"mode":{"const":"tick"},"tick":identity}}
+                        ]},
+                        "visit":{"type":"boolean","default":false}
+                    }},
+                "inspector":{"type":"object","additionalProperties":false,
+                    "required":["session_id","agent_uid","section"],"properties":{
+                        "session_id":identity,"agent_uid":identity,
+                        "section":{"enum":["life","senses","actions","body","genome","brain"]},
+                        "page":{"type":"integer","minimum":1},
+                        "genome_offset":{"type":"integer","minimum":0,
+                            "multipleOf":scriptbots_runtime::channel::INSPECTOR_GENOME_PAGE_SIZE}
                     }},
                 "preset":{"enum":["overhead","isometric","low"]},
                 "yaw":{"type":"number"},"pitch":{"type":"number","minimum":-1.55,"maximum":-0.05},
@@ -10193,16 +10230,26 @@ mod tests {
             )
             .await
             .unwrap();
-            let body = axum::body::to_bytes(result.into_body(), MAX_CHECKPOINT_CANVAS_RESPONSE_BYTES)
-                .await
-                .unwrap();
+            let body =
+                axum::body::to_bytes(result.into_body(), MAX_CHECKPOINT_CANVAS_RESPONSE_BYTES)
+                    .await
+                    .unwrap();
             let detached: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(detached["packageSha256"], crate::control::compute_sha256(&package));
+            assert_eq!(
+                detached["packageSha256"],
+                crate::control::compute_sha256(&package)
+            );
             assert_eq!(detached["capturedCurrentDigest"], live_digest.overall);
-            assert_eq!(detached["verifiedThroughTick"], live_digest.tick.0.to_string());
+            assert_eq!(
+                detached["verifiedThroughTick"],
+                live_digest.tick.0.to_string()
+            );
             let observation: CheckpointReplayResponse =
                 serde_json::from_value(detached["observation"].clone()).unwrap();
-            assert_eq!(observation.target_tick, requested.unwrap_or(saved.tick).to_string());
+            assert_eq!(
+                observation.target_tick,
+                requested.unwrap_or(saved.tick).to_string()
+            );
             assert_eq!(observation.checkpoint, saved);
             assert_eq!(observation.source_session_id, offline.source_session_id);
             if requested.is_some() {
@@ -10210,9 +10257,13 @@ mod tests {
             }
         }
         let invalid = post_v1_replay_package(
-            axum::extract::Query(PortableReplayQuery { target_tick: Some("01".into()) }),
+            axum::extract::Query(PortableReplayQuery {
+                target_tick: Some("01".into()),
+            }),
             Request::new(axum::body::Body::from(package.clone())),
-        ).await.unwrap_err();
+        )
+        .await
+        .unwrap_err();
         assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(offline.frame_base64)
@@ -15835,6 +15886,42 @@ mod tests {
                 .any(|name| name == "ExperimentComparisonDto")
         );
         let tools = server.tools();
+        let native_view_schema = &tools
+            .iter()
+            .find(|tool| tool.name == "set_native_view")
+            .unwrap()
+            .input_schema;
+        let selection_schema = &native_view_schema["properties"]["observatory_selection"];
+        assert_eq!(selection_schema["required"], json!(["session_id"]));
+        assert_eq!(selection_schema["additionalProperties"], false);
+        assert_eq!(
+            selection_schema["properties"]["session_id"]["type"],
+            "string"
+        );
+        assert_eq!(
+            selection_schema["properties"]["timeline"]["oneOf"][1]["properties"]["tick"]["type"],
+            "string"
+        );
+        assert_eq!(
+            selection_schema["properties"]["region"]["oneOf"][1]["properties"]["index"]["maximum"],
+            scriptbots_runtime::observatory::ATLAS_COLUMNS
+                * scriptbots_runtime::observatory::ATLAS_ROWS
+                - 1
+        );
+        let inspector_schema = &native_view_schema["properties"]["inspector"];
+        assert_eq!(
+            inspector_schema["required"],
+            json!(["session_id", "agent_uid", "section"])
+        );
+        assert_eq!(inspector_schema["additionalProperties"], false);
+        for field in ["session_id", "agent_uid"] {
+            assert_eq!(inspector_schema["properties"][field]["type"], "string");
+        }
+        assert_eq!(inspector_schema["properties"]["page"]["minimum"], 1);
+        assert_eq!(
+            inspector_schema["properties"]["genome_offset"]["multipleOf"],
+            scriptbots_runtime::channel::INSPECTOR_GENOME_PAGE_SIZE
+        );
         let inventory_schema = &tools
             .iter()
             .find(|tool| tool.name == "experiment_run_artifacts")

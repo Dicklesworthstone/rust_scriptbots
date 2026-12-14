@@ -18681,13 +18681,21 @@ const INSPECTOR_ROWS_PER_PAGE: usize = 8;
 #[derive(Resource, Default)]
 struct InspectorPage(usize);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InspectorSection {
+/// Scientific detail section in the native selected-creature inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InspectorSection {
+    /// Physiology, ancestry and lifetime observations.
     Life,
+    /// Observed sensor inputs.
     Senses,
+    /// Observed output channels.
     Actions,
+    /// Heritable body and sensory traits.
     Body,
+    /// Retained genome topology and typed parent differences.
     Genome,
+    /// Current brain activity and bounded value pages.
     Brain,
 }
 
@@ -18900,6 +18908,14 @@ impl OwnerInspector {
             status: "select a living agent".into(),
             last_failure: None,
         }
+    }
+
+    fn queue_genome_slice(&mut self, offset: usize) {
+        self.genome_offset = offset;
+        self.last_attempt = None;
+        self.last_request = None;
+        self.last_failure = None;
+        self.status = "genome slice queued".into();
     }
 
     fn poll(&mut self, target: Option<InspectorTarget>, now: Instant) {
@@ -19619,11 +19635,7 @@ fn handle_inspector_page(
                         _ => None,
                     };
                     if let Some(desired) = desired {
-                        inspector.genome_offset = desired;
-                        inspector.last_attempt = None;
-                        inspector.last_request = None;
-                        inspector.last_failure = None;
-                        inspector.status = "genome slice queued".into();
+                        inspector.queue_genome_slice(desired);
                         page.0 = section;
                     }
                 }
@@ -20327,6 +20339,23 @@ mod owner_inspector_tests {
         };
         let mut inspector = OwnerInspector::new(owner.port.clone());
         inspector.sample = Some(make_sample("original genome"));
+        let mut navigation = native_view::NativeInspectorUpdate {
+            session_id: target.source.session_id.get().to_string(),
+            agent_uid: target.uid.0.to_string(),
+            section: InspectorSection::Genome,
+            page: Some(1),
+            genome_offset: Some(20),
+        };
+        let prepared =
+            native_view::prepare_inspector_update(&navigation, &frame, &inspector).unwrap();
+        assert_eq!(prepared.page, 1);
+        assert_eq!(prepared.genome_offset, Some(20));
+        navigation.genome_offset = Some(60);
+        assert!(native_view::prepare_inspector_update(&navigation, &frame, &inspector).is_err());
+        navigation.genome_offset = Some(20);
+        navigation.session_id = "718".into();
+        assert!(native_view::prepare_inspector_update(&navigation, &frame, &inspector).is_err());
+        assert_eq!(inspector.genome_offset, 0, "validation cannot queue a read");
         let mut app = App::new();
         app.insert_resource(SnapshotState {
             latest: Some(frame.clone()),
@@ -20370,6 +20399,20 @@ mod owner_inspector_tests {
         {
             let inspector = app.world().non_send_resource::<OwnerInspector>();
             assert_eq!(inspector.genome_offset, 20);
+            let observed = native_view::observed_inspector(
+                Some(&frame),
+                Some(&InspectorPage(1)),
+                Some(inspector),
+                true,
+            )
+            .unwrap();
+            assert_eq!(observed.requested_genome_offset, 20);
+            assert_eq!(observed.displayed_genome_offset, Some(0));
+            assert!(
+                observed.owner_loading,
+                "queued nodes must not be reported as displayed"
+            );
+            assert!(observed.expanded);
             assert!(
                 inspector
                     .card_page(&frame, 1)
@@ -20472,6 +20515,118 @@ mod owner_inspector_tests {
         inspector.genome_offset = 20;
         inspector.poll(Some(target), now);
         assert!(inspector.job.is_some());
+    }
+
+    #[test]
+    fn native_inspector_navigation_uses_real_owner_sections_and_refuses_changed_subjects() {
+        let mut owner = TestOwner::new();
+        owner.serve();
+        let mut frame = owner.frame();
+        let target = InspectorTarget::from_frame(&frame).unwrap();
+        let mut inspector = OwnerInspector::new(owner.port.clone());
+        inspector.sample = capture_owner_inspector(&owner.port, target).unwrap();
+        let sample = inspector.sample.as_ref().expect("real owner detail");
+        for section in [
+            InspectorSection::Life,
+            InspectorSection::Senses,
+            InspectorSection::Actions,
+            InspectorSection::Body,
+            InspectorSection::Genome,
+            InspectorSection::Brain,
+        ] {
+            let mut request = native_view::NativeInspectorUpdate {
+                session_id: target.source.session_id.get().to_string(),
+                agent_uid: target.uid.0.to_string(),
+                section,
+                page: None,
+                genome_offset: None,
+            };
+            let selected =
+                native_view::prepare_inspector_update(&request, &frame, &inspector).unwrap();
+            let page = InspectorPage(selected.page);
+            let observed =
+                native_view::observed_inspector(Some(&frame), Some(&page), Some(&inspector), true)
+                    .unwrap();
+            assert!(observed.owner_detail_available);
+            assert_eq!(observed.section, Some(section));
+            assert_eq!(observed.page, Some(1));
+            assert_eq!(
+                observed.owner_sample_tick,
+                Some(target.source.inspected_tick.0.to_string())
+            );
+            assert_eq!(
+                observed.owner_sample_publication,
+                Some(sample.target.source.published_snapshot.get().to_string())
+            );
+            request.page = Some(observed.pages_in_section.unwrap() + 1);
+            assert!(native_view::prepare_inspector_update(&request, &frame, &inspector).is_err());
+        }
+        let brain_page = InspectorPage(sample.section_start(InspectorSection::Brain));
+        frame.brain.status = BrainOverlayStatus::Ready;
+        frame.brain.source_tick = 42;
+        let observed = native_view::observed_inspector(
+            Some(&frame),
+            Some(&brain_page),
+            Some(&inspector),
+            true,
+        )
+        .unwrap();
+        assert_eq!(observed.section, Some(InspectorSection::Brain));
+        assert_eq!(observed.owner_sample_tick, Some("0".into()));
+        assert_eq!(observed.brain_sample_tick, Some("42".into()));
+        assert_eq!(
+            observed.brain_status,
+            native_view::NativeInspectorBrainStatus::Ready
+        );
+        frame.brain.status = BrainOverlayStatus::Pending;
+        let pending = native_view::observed_inspector(
+            Some(&frame),
+            Some(&brain_page),
+            Some(&inspector),
+            true,
+        )
+        .unwrap();
+        assert_eq!(pending.owner_sample_tick, Some("0".into()));
+        assert_eq!(
+            pending.brain_status,
+            native_view::NativeInspectorBrainStatus::Pending
+        );
+        assert!(
+            pending.brain_sample_tick.is_none(),
+            "pending activation has no displayed sample tick"
+        );
+        let request = native_view::NativeInspectorUpdate {
+            session_id: target.source.session_id.get().to_string(),
+            agent_uid: target.uid.0.to_string(),
+            section: InspectorSection::Life,
+            page: Some(1),
+            genome_offset: None,
+        };
+        frame.owner_source.as_mut().unwrap().1 += 1;
+        assert!(native_view::prepare_inspector_update(&request, &frame, &inspector).is_err());
+        let observed = native_view::observed_inspector(
+            Some(&frame),
+            Some(&InspectorPage(0)),
+            Some(&inspector),
+            true,
+        )
+        .unwrap();
+        assert!(
+            !observed.owner_detail_available,
+            "old epoch cannot supply current selected detail"
+        );
+        assert!(observed.section.is_none());
+        assert!(observed.owner_sample_tick.is_none());
+        frame.agents.clear();
+        assert!(
+            native_view::observed_inspector(
+                Some(&frame),
+                Some(&InspectorPage(0)),
+                Some(&inspector),
+                true
+            )
+            .is_none()
+        );
     }
 
     struct TestOwner {
