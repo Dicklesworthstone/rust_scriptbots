@@ -32881,8 +32881,9 @@ mod tests {
     };
     use scriptbots_runtime::{
         CommandAuthorityLookupFailure, CommandEnvelope, CommandId, CommandStatus, HostAccessError,
-        HostCommand, HostCore, HostCoreOptions, HostLifecycle, HostSessionId, JournalState,
-        LocalHostPort, ManualInstant, NullFrontend, NullFrontendSubmissionError, PlaybackSnapshot,
+        HostCheckpointTailRecordV1, HostCommand, HostCore, HostCoreOptions, HostLifecycle,
+        HostSessionId, JournalState, LocalHostPort, ManualInstant, NullFrontend,
+        NullFrontendSubmissionError, PlaybackSnapshot, ScheduledConfigPatch,
     };
     use std::{
         cell::RefCell,
@@ -48597,14 +48598,45 @@ mod tests {
         head: scriptbots_runtime::HostCheckpointV1,
     }
 
+    #[derive(Clone, Copy)]
+    enum HostRecoverySuffix {
+        Empty,
+        Commands,
+        Scheduled,
+    }
+
+    fn resolve_host_recovery_patch(
+        config: &ScriptBotsConfig,
+        patch: &Value,
+    ) -> Result<ScriptBotsConfig, String> {
+        let mut value = serde_json::to_value(config).map_err(|error| error.to_string())?;
+        for (key, field) in patch.as_object().ok_or("object patch required")? {
+            value
+                .as_object_mut()
+                .ok_or("configuration object required")?
+                .insert(key.clone(), field.clone());
+        }
+        serde_json::from_value(value).map_err(|error| error.to_string())
+    }
+
     fn host_recovery_file_fixture(
         label: &str,
-        with_suffix: bool,
+        suffix: HostRecoverySuffix,
     ) -> Result<HostRecoveryFixture, Box<dyn std::error::Error>> {
         let path = temp_db_path(label).to_string_lossy().into_owned();
         let session = HostSessionId::new(0xc05f);
         let (mut pipeline, mut owner, mut frontend) =
             host_checkpoint_file_owner_with_interval(&path, session, 4246, 3);
+        if matches!(suffix, HostRecoverySuffix::Scheduled) {
+            owner.install_schedule(
+                vec![
+                    ScheduledConfigPatch::new(1, Tick(1), json!({"food_max": 0.61}))?,
+                    ScheduledConfigPatch::new(2, Tick(1), json!({"food_max": 0.72}))?,
+                    ScheduledConfigPatch::new(3, Tick(4), json!({"food_max": 0.83}))?,
+                ],
+                resolve_host_recovery_patch,
+            )?;
+        }
         let mut clock = 0;
         apply_host_checkpoint_command(
             &mut frontend,
@@ -48623,7 +48655,7 @@ mod tests {
             &checkpoint,
             &json!({"scope": "retained source"}),
         )?;
-        if with_suffix {
+        if !matches!(suffix, HostRecoverySuffix::Empty) {
             for (index, command) in [
                 HostCommand::SetSpeed(2.0),
                 HostCommand::Step,
@@ -48663,14 +48695,15 @@ mod tests {
         recovery: &HostCheckpointRecovery,
     ) -> Result<scriptbots_runtime::HostCheckpointV1, Box<dyn std::error::Error>> {
         let checkpoint = recovery.source_record().host_checkpoint()?;
-        let commands = recovery
+        let records = recovery
             .records
             .iter()
-            .map(|record| {
-                record
-                    .command_lifecycle
-                    .clone()
-                    .expect("fixture suffix contains only actual owner commands")
+            .map(|record| match (&record.command_lifecycle, &record.scheduled_patch) {
+                (Some(command), None) => HostCheckpointTailRecordV1::Command(command.clone()),
+                (None, Some(scheduled)) => {
+                    HostCheckpointTailRecordV1::ScheduledPatch(scheduled.clone())
+                }
+                _ => panic!("fixture suffix requires one actual command or scheduled action"),
             })
             .collect::<Vec<_>>();
         let world = checkpoint.restore_world(host_checkpoint_brain_registry())?;
@@ -48680,9 +48713,11 @@ mod tests {
             world,
             persistence,
             Box::new(recovery.journal()),
-            &commands,
+            &records,
             recovery.expected_cut(),
-            None,
+            checkpoint.has_schedule().then_some(
+                resolve_host_recovery_patch as scriptbots_runtime::PreparedConfigPatchResolver,
+            ),
         )?;
         recovery.ensure_verified()?;
         Ok(recovered)
@@ -48695,7 +48730,10 @@ mod tests {
     )]
     fn durable_host_recovery_verifies_partial_cadence_without_rewriting_history()
     -> Result<(), Box<dyn std::error::Error>> {
-        let fixture = host_recovery_file_fixture("host-recovery-verified-suffix", true)?;
+        let fixture = host_recovery_file_fixture(
+            "host-recovery-verified-suffix",
+            HostRecoverySuffix::Commands,
+        )?;
         let before = journal_database_snapshot(&fixture.path);
         let before_bytes = fs::read(&fixture.path)?;
         let reader = StorageReader::open_for_run(&fixture.path, fixture.source.run_id)?;
@@ -48865,7 +48903,8 @@ mod tests {
     #[test]
     fn durable_host_recovery_empty_suffix_reuses_the_exact_source_without_replay()
     -> Result<(), Box<dyn std::error::Error>> {
-        let fixture = host_recovery_file_fixture("host-recovery-empty-suffix", false)?;
+        let fixture =
+            host_recovery_file_fixture("host-recovery-empty-suffix", HostRecoverySuffix::Empty)?;
         let before = journal_database_snapshot(&fixture.path);
         let reader =
             StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
@@ -48897,6 +48936,148 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one real file binds scheduled barriers, partial persistence, retained future inputs, and recovered writable authority"
+    )]
+    fn durable_host_recovery_replays_scheduled_barriers_and_retains_future_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = host_recovery_file_fixture(
+            "host-recovery-scheduled-suffix",
+            HostRecoverySuffix::Scheduled,
+        )?;
+        let original = fixture.source.record.host_checkpoint()?;
+        assert_eq!(original.tick(), Tick(1));
+        assert_eq!(original.completed_schedule_sequence(), Some(0));
+        assert_eq!(original.remaining_schedule().unwrap().len(), 3);
+        assert!(original.scheduled_patch_history().is_empty());
+        assert_eq!(fixture.head.tick(), Tick(3));
+        assert_eq!(fixture.head.completed_schedule_sequence(), Some(2));
+        let future = ScheduledConfigPatch::new(3, Tick(4), json!({"food_max": 0.83}))?;
+        assert_eq!(fixture.head.remaining_schedule(), Some([future.clone()].as_slice()));
+        let before = journal_database_snapshot(&fixture.path);
+        let before_bytes = fs::read(&fixture.path)?;
+        let reader =
+            StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
+        let recovery = reader.host_checkpoint_recovery(
+            &fixture.source.record,
+            16,
+            MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+        )?;
+        assert_eq!(recovery.records.len(), 7);
+        let first = recovery.records[1].scheduled_patch.as_ref().unwrap();
+        let second = recovery.records[2].scheduled_patch.as_ref().unwrap();
+        assert_eq!(first.scheduled.sequence, 1);
+        assert_eq!(second.scheduled.sequence, 2);
+        assert_eq!(first.boundary.tick, Tick(1));
+        assert_eq!(second.boundary.tick, Tick(1));
+        assert_eq!(first.boundary.revisions.config.get(), 1);
+        assert_eq!(second.boundary.revisions.config.get(), 2);
+        let step = recovery.records[3].command_lifecycle.as_ref().unwrap();
+        assert!(matches!(&step.envelope().command, HostCommand::Step));
+        assert_eq!(step.transitions()[0].boundary(), recovery.records[0].applied);
+        assert!(
+            step.transitions()[0].boundary().revisions.control
+                < first.boundary.revisions.control,
+            "the original Step must retain its admission before either scheduled action"
+        );
+        assert_eq!(step.transitions().last().unwrap().boundary().tick, Tick(2));
+        assert!(recovery.records[4].command_lifecycle.as_ref().is_some_and(|evidence| {
+            matches!(&evidence.envelope().command, HostCommand::FlushPersistence)
+                && evidence.transitions().last().unwrap().boundary().tick == Tick(2)
+        }));
+        assert!(recovery.ensure_verified().is_err());
+        let rebuilt = replay_host_recovery_fixture(&recovery)?;
+        assert_eq!(rebuilt.world_checkpoint().encode()?, fixture.head.world_checkpoint().encode()?);
+        assert_eq!(rebuilt.journal_cut(), fixture.head.journal_cut());
+        assert_eq!(rebuilt.config_revision(), fixture.head.config_revision());
+        assert_eq!(rebuilt.scientific_revision(), fixture.head.scientific_revision());
+        assert_eq!(rebuilt.scheduled_patch_history(), fixture.head.scheduled_patch_history());
+        assert!(rebuilt.scheduled_patch_history().iter().all(|status| status.journal == JournalState::Durable));
+        assert_eq!(rebuilt.completed_schedule_sequence(), Some(2));
+        assert_eq!(rebuilt.remaining_schedule(), Some([future].as_slice()));
+        assert_eq!(rebuilt.step_traces(), fixture.head.step_traces());
+        assert_eq!(rebuilt.playback(), fixture.head.playback());
+        assert_eq!(rebuilt.persistence_last_admitted_tick(), Some(Tick(3)));
+        assert_eq!(reader.load_checkpoints()?, vec![fixture.source.record.clone()]);
+        assert_eq!(journal_database_snapshot(&fixture.path), before);
+        assert_eq!(
+            fs::read(&fixture.path)?,
+            before_bytes,
+            "scheduled replay must leave the complete source, journal, and scientific rows unchanged"
+        );
+        reader.close()?;
+
+        let mut pipeline = StoragePipeline::recover_verified_host(&fixture.path, &recovery)?;
+        let receipt = pipeline.checkpoint_writer().record_recovered_host(
+            &recovery,
+            "recovered-scheduled-head",
+            &rebuilt,
+            &json!({"scope": "verified scheduled suffix"}),
+        )?;
+        assert_eq!(receipt.record.host_checkpoint()?.encode()?, rebuilt.encode()?);
+        assert_eq!(receipt.journal_cut, rebuilt.journal_cut());
+        let journal = pipeline.continue_journal_port(&receipt.record, Default::default())?;
+        assert_eq!(journal.continuation_cut(), Some(rebuilt.journal_cut()));
+        drop(journal);
+        pipeline.shutdown()?;
+        assert_eq!(journal_database_snapshot(&fixture.path), before);
+        let reader =
+            StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
+        assert_eq!(reader.load_checkpoints()?, vec![fixture.source.record, receipt.record]);
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn durable_host_recovery_refuses_changed_or_incomplete_scheduled_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = host_recovery_file_fixture(
+            "host-recovery-scheduled-negatives",
+            HostRecoverySuffix::Scheduled,
+        )?;
+        let before = journal_database_snapshot(&fixture.path);
+        let before_bytes = fs::read(&fixture.path)?;
+        let reader =
+            StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
+        for mutation in ["changed", "missing", "reordered", "orphaned"] {
+            let mut recovery = reader.host_checkpoint_recovery(
+                &fixture.source.record,
+                16,
+                MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+            )?;
+            assert!(recovery.records[1].scheduled_patch.is_some());
+            assert!(recovery.records[2].scheduled_patch.is_some());
+            match mutation {
+                "changed" => {
+                    recovery.records[1].scheduled_patch.as_mut().unwrap().scheduled =
+                        ScheduledConfigPatch::new(1, Tick(1), json!({"food_max": 0.62}))?;
+                }
+                "missing" => {
+                    recovery.records.remove(1);
+                }
+                "reordered" => recovery.records.swap(1, 2),
+                "orphaned" => recovery.records.truncate(3),
+                _ => unreachable!(),
+            }
+            assert!(
+                replay_host_recovery_fixture(&recovery).is_err(),
+                "{mutation} scheduled evidence must not reconstruct a verified owner"
+            );
+            assert!(recovery.ensure_verified().is_err(), "{mutation}");
+            assert!(
+                StoragePipeline::recover_verified_host(&fixture.path, &recovery).is_err(),
+                "{mutation} replay cannot acquire writable recovery authority"
+            );
+            assert_eq!(reader.load_checkpoints()?, vec![fixture.source.record.clone()]);
+            assert_eq!(journal_database_snapshot(&fixture.path), before, "{mutation}");
+            assert_eq!(fs::read(&fixture.path)?, before_bytes, "{mutation}");
+        }
+        reader.close()?;
+        Ok(())
+    }
+
+    #[test]
     fn durable_host_recovery_rechecks_source_and_archive_bytes_before_writable_open()
     -> Result<(), Box<dyn std::error::Error>> {
         for change_archive in [false, true] {
@@ -48906,7 +49087,7 @@ mod tests {
                 } else {
                     "host-recovery-changed-source"
                 },
-                true,
+                HostRecoverySuffix::Commands,
             )?;
             let reader =
                 StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
@@ -48997,7 +49178,8 @@ mod tests {
     #[test]
     fn durable_host_recovery_refuses_a_new_same_tick_head_without_mutation()
     -> Result<(), Box<dyn std::error::Error>> {
-        let fixture = host_recovery_file_fixture("host-recovery-changed-head", true)?;
+        let fixture =
+            host_recovery_file_fixture("host-recovery-changed-head", HostRecoverySuffix::Commands)?;
         let reader =
             StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
         let recovery = reader.host_checkpoint_recovery(

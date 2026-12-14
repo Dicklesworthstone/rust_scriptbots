@@ -95,6 +95,19 @@ pub struct HostJournalCutV1 {
     pub commitment_requirement: ShutdownCommitRequirement,
 }
 
+/// One retained journal batch consumed by paused owner recovery, in original order.
+///
+/// Scheduled records precede the command that requested science even though that
+/// command was admitted before their application. The replay driver preserves that
+/// ordering by letting the owner's existing schedule barrier execute the statements.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostCheckpointTailRecordV1 {
+    /// Original command identity, admission boundary and terminal application.
+    Command(CommandLifecycleEvidence),
+    /// Original scheduled statement and observed application at its due boundary.
+    ScheduledPatch(ScheduledPatchEvidence),
+}
+
 /// Science checkpoint and the owner observations captured at that same boundary.
 /// This does not attest storage durability or contain a replay input history.
 #[derive(Debug, Clone)]
@@ -4845,8 +4858,9 @@ impl HostCore {
 
     /// Rebuild a paused owner through an independently verified durable journal suffix.
     ///
-    /// The caller must supply every suffix batch as exactly one applied command lifecycle,
-    /// in journal order. Automatic science, scheduled actions, concurrent admissions,
+    /// The caller must supply every suffix batch in journal order. Successful scheduled
+    /// actions must be followed by their triggering applied command, whose admission
+    /// retains the boundary before those actions. Automatic science, concurrent admissions,
     /// migration handoffs, rejected commands and shutdown are outside this recovery format.
     /// The supplied journal must compare each generated batch with the retained source,
     /// including its scientific and persistence payloads, before issuing a durable receipt.
@@ -4863,15 +4877,15 @@ impl HostCore {
         world: WorldState,
         persistence: PersistenceAdmissionSession,
         journal: Box<dyn JournalPort>,
-        commands: &[CommandLifecycleEvidence],
+        records: &[HostCheckpointTailRecordV1],
         expected_cut: HostJournalCutV1,
         resolver: Option<PreparedConfigPatchResolver>,
     ) -> Result<HostCheckpointV1, HostCheckpointError> {
         checkpoint.validate()?;
         let source_cut = checkpoint.journal_cut();
-        let count = u64::try_from(commands.len())
-            .map_err(|_| checkpoint_error("recovery.limit", "command count overflow"))?;
-        if commands.len() > MAX_HOST_CHECKPOINT_ENTRIES
+        let count = u64::try_from(records.len())
+            .map_err(|_| checkpoint_error("recovery.limit", "record count overflow"))?;
+        if records.len() > MAX_HOST_CHECKPOINT_ENTRIES
             || source_cut.session_id != expected_cut.session_id
             || source_cut.commitment_requirement != ShutdownCommitRequirement::Durable
             || expected_cut.commitment_requirement != ShutdownCommitRequirement::Durable
@@ -4882,7 +4896,7 @@ impl HostCore {
         {
             return Err(checkpoint_error(
                 "recovery.cut",
-                "suffix must be a bounded, complete durable command prefix in the same session",
+                "suffix must be a bounded, complete durable journal prefix in the same session",
             ));
         }
         if !checkpoint.playback().paused {
@@ -4912,8 +4926,51 @@ impl HostCore {
         // whose ordering cannot be reconstructed by this serial replay driver.
         let mut next_admission = checkpoint.state.next_admission;
         let mut boundary = checkpoint.state.visible_boundary;
-        let mut identities = HashSet::with_capacity(commands.len());
-        for evidence in commands {
+        let mut scheduled_boundary = boundary;
+        let remaining_schedule = checkpoint.remaining_schedule().unwrap_or_default();
+        let mut next_scheduled = 0;
+        let mut pending_schedule = false;
+        let mut identities = HashSet::with_capacity(records.len());
+        for record in records {
+            let evidence = match record {
+                HostCheckpointTailRecordV1::Command(evidence) => evidence,
+                HostCheckpointTailRecordV1::ScheduledPatch(evidence) => {
+                    evidence.validate().map_err(|error| {
+                        checkpoint_error("recovery.schedule", error)
+                    })?;
+                    let next_control = scheduled_boundary
+                        .revisions
+                        .control
+                        .checked_next()
+                        .ok_or_else(|| {
+                            checkpoint_error("recovery.schedule", "control revision exhausted")
+                        })?;
+                    let expected_boundary = AppliedCommand {
+                        tick: boundary.tick,
+                        revisions: HostRevisions {
+                            control: next_control,
+                            scientific: scheduled_boundary.revisions.scientific,
+                            config: ConfigRevision::new(
+                                scheduled_boundary.revisions.config.get().saturating_add(1),
+                            ),
+                        },
+                    };
+                    if remaining_schedule.get(next_scheduled) != Some(&evidence.scheduled)
+                        || evidence.scheduled.due_tick != boundary.tick
+                        || evidence.boundary != expected_boundary
+                        || !matches!(evidence.outcome, ScheduledPatchOutcome::Applied { .. })
+                    {
+                        return Err(checkpoint_error(
+                            "recovery.schedule",
+                            "scheduled suffix must apply the exact saved due statements in order",
+                        ));
+                    }
+                    scheduled_boundary = evidence.boundary;
+                    next_scheduled += 1;
+                    pending_schedule = true;
+                    continue;
+                }
+            };
             evidence
                 .validate()
                 .map_err(|error| checkpoint_error("recovery.lifecycle", error.to_string()))?;
@@ -4956,20 +5013,29 @@ impl HostCore {
                     "suffix contains an unsupported running, migration or lifecycle command",
                 ));
             }
-            if envelope.command.requests_step()
-                && checkpoint.remaining_schedule().is_some_and(|remaining| {
-                    remaining.iter().any(|patch| patch.due_tick <= boundary.tick)
-                })
+            if (pending_schedule && !envelope.command.requests_step())
+                || (envelope.command.requests_step()
+                    && remaining_schedule
+                        .get(next_scheduled)
+                        .is_some_and(|patch| patch.due_tick <= boundary.tick))
             {
                 return Err(checkpoint_error(
                     "recovery.schedule",
-                    "a scheduled action precedes suffix science; manual recovery cannot omit it",
+                    "suffix science requires every preceding due action and its original command",
                 ));
             }
             next_admission = next_admission.checked_next().ok_or_else(|| {
                 checkpoint_error("recovery.admission", "admission sequence exhausted")
             })?;
             boundary = terminal.boundary();
+            scheduled_boundary = boundary;
+            pending_schedule = false;
+        }
+        if pending_schedule {
+            return Err(checkpoint_error(
+                "recovery.schedule",
+                "scheduled suffix ends before its original triggering command completed",
+            ));
         }
 
         let now = ManualInstant::from_nanos(0);
@@ -4981,7 +5047,12 @@ impl HostCore {
             resolver,
             now,
         )?;
-        for evidence in commands {
+        let mut group_start = 0;
+        for (command_index, record) in records.iter().enumerate() {
+            let HostCheckpointTailRecordV1::Command(evidence) = record else {
+                continue;
+            };
+            let scheduled_records = &records[group_start..command_index];
             let envelope = evidence.envelope();
             let mut port = owner.local_port();
             let admitted = if envelope.command_id.client_namespace() == LIFECYCLE_COMMAND_NAMESPACE {
@@ -5002,9 +5073,11 @@ impl HostCore {
                 checkpoint_error("recovery.lifecycle", "missing terminal application")
             })?;
             let mut settled = false;
-            // The read-only verifier normally settles on the next drive. A fixed ceiling
-            // also bounds an incomplete or stalled adapter without introducing elapsed time.
-            for _ in 0..64 {
+            let mut observed_schedules = 0;
+            // Each saved action crosses the same durability barrier before its original
+            // command can run. Bound stalled adapters per retained record without time.
+            let poll_budget = 64 * (scheduled_records.len() + 1);
+            for _ in 0..poll_budget {
                 let receipt = owner.drive_with_automatic_step_limit(now, 0)?;
                 if receipt.automatic_steps_due != 0
                     || !owner.playback.paused
@@ -5015,6 +5088,28 @@ impl HostCore {
                         "recovery.drive",
                         "manual suffix left the paused, nonfaulted owner boundary",
                     ));
+                }
+                while let Some(HostCheckpointTailRecordV1::ScheduledPatch(expected)) =
+                    scheduled_records.get(observed_schedules)
+                {
+                    let sequence = source_cut.last_journal_sequence
+                        + u64::try_from(group_start + observed_schedules + 1)
+                            .map_err(|_| checkpoint_error("recovery.limit", "record count overflow"))?;
+                    let batch_id = JournalBatchId::new(source_cut.session_id, sequence);
+                    let Some(actual) = owner
+                        .scheduled_patches
+                        .iter()
+                        .find(|status| status.batch_id == batch_id)
+                    else {
+                        break;
+                    };
+                    if &actual.evidence != expected {
+                        return Err(checkpoint_error(
+                            "recovery.schedule",
+                            "replayed scheduled action differs from its original evidence",
+                        ));
+                    }
+                    observed_schedules += 1;
                 }
                 let status = port.command_status(envelope.command_id)?.ok_or_else(|| {
                     checkpoint_error("recovery.application", "replayed command lost its authority")
@@ -5033,6 +5128,12 @@ impl HostCore {
                 if status.journal() == &JournalState::Durable
                     && owner.ensure_host_checkpoint_quiescent().is_ok()
                 {
+                    if observed_schedules != scheduled_records.len() {
+                        return Err(checkpoint_error(
+                            "recovery.schedule",
+                            "replayed command did not reproduce all preceding scheduled records",
+                        ));
+                    }
                     settled = true;
                     break;
                 }
@@ -5043,6 +5144,7 @@ impl HostCore {
                     "replay verifier did not durably settle the original command batch",
                 ));
             }
+            group_start = command_index + 1;
         }
         if owner.journal.continuation_cut() != Some(expected_cut) {
             return Err(checkpoint_error(
@@ -8767,6 +8869,19 @@ mod tests {
         (owner, source, state)
     }
 
+    fn recovery_records(batches: &[Arc<JournalBatch>]) -> Vec<HostCheckpointTailRecordV1> {
+        batches
+            .iter()
+            .map(|batch| match (batch.command_lifecycle(), batch.scheduled_patch()) {
+                (Some(command), None) => HostCheckpointTailRecordV1::Command(command.clone()),
+                (None, Some(scheduled)) => {
+                    HostCheckpointTailRecordV1::ScheduledPatch(scheduled.clone())
+                }
+                _ => panic!("fixture must retain one command or scheduled action per batch"),
+            })
+            .collect()
+    }
+
     #[test]
     fn paused_host_tail_recovery_replays_real_commands_and_exact_persistence_once() {
         for (persistence_interval, schedule) in [
@@ -8774,6 +8889,24 @@ mod tests {
             (1, vec![scheduled(1, 2, serde_json::json!({"food_max": 0.9}))]),
             (5, Vec::new()),
             (5, vec![scheduled(1, 2, serde_json::json!({"food_max": 0.9}))]),
+            (
+                1,
+                vec![
+                    scheduled(1, 0, serde_json::json!({"food_max": 0.7})),
+                    scheduled(2, 0, serde_json::json!({"food_max": 0.8})),
+                    scheduled(3, 1, serde_json::json!({"food_max": 0.85})),
+                    scheduled(4, 2, serde_json::json!({"food_max": 0.9})),
+                ],
+            ),
+            (
+                5,
+                vec![
+                    scheduled(1, 0, serde_json::json!({"food_max": 0.7})),
+                    scheduled(2, 0, serde_json::json!({"food_max": 0.8})),
+                    scheduled(3, 1, serde_json::json!({"food_max": 0.85})),
+                    scheduled(4, 2, serde_json::json!({"food_max": 0.9})),
+                ],
+            ),
         ] {
             let (mut original, source, recorded) = recovery_source(schedule, persistence_interval);
             let mut config = original.world.config().clone();
@@ -8819,10 +8952,7 @@ mod tests {
             );
             let expected = original.capture_host_checkpoint_v1().unwrap();
             let suffix = recorded.borrow().batches[1..].to_vec();
-            let lifecycles = suffix
-                .iter()
-                .map(|batch| batch.command_lifecycle().unwrap().clone())
-                .collect::<Vec<_>>();
+            let records = recovery_records(&suffix);
             assert!(suffix.iter().any(|batch| batch.persistence().is_some()));
             if persistence_interval > 1 {
                 let tail = suffix
@@ -8847,7 +8977,7 @@ mod tests {
                 world,
                 persistence,
                 journal,
-                &lifecycles,
+                &records,
                 expected.journal_cut(),
                 Some(resolve_test_schedule),
             )
@@ -8876,6 +9006,11 @@ mod tests {
                 expected.state.persistence_last_admitted_tick
             );
             assert_eq!(recovered.remaining_schedule(), expected.remaining_schedule());
+            assert_eq!(
+                recovered.completed_schedule_sequence(),
+                expected.completed_schedule_sequence()
+            );
+            assert_eq!(recovered.scheduled_patch_history(), expected.scheduled_patch_history());
 
             let world = recovered
                 .restore_world(scriptbots_core::BrainRegistry::new())
@@ -8891,7 +9026,13 @@ mod tests {
                 ManualInstant::from_nanos(900),
             )
             .unwrap();
-            let previous = lifecycles[0].envelope().clone();
+            let previous = records
+                .iter()
+                .find_map(|record| match record {
+                    HostCheckpointTailRecordV1::Command(command) => Some(command.envelope().clone()),
+                    HostCheckpointTailRecordV1::ScheduledPatch(_) => None,
+                })
+                .unwrap();
             let retry = restored.local_port().submit(previous).unwrap();
             assert_eq!(retry.journal(), &JournalState::Durable);
             assert!(matches!(retry.application(), ApplicationState::Applied(_)));
@@ -8971,8 +9112,9 @@ mod tests {
         let attempt = |commands: &[CommandLifecycleEvidence], retained: Vec<Arc<JournalBatch>>| {
             let world = source.restore_world(scriptbots_core::BrainRegistry::new()).unwrap();
             let (persistence, journal, verifier, calls) = recovery_adapters(&world, source.journal_cut(), Some(retained));
+            let records = commands.iter().cloned().map(HostCheckpointTailRecordV1::Command).collect::<Vec<_>>();
             let result = HostCore::recover_paused_checkpoint_tail_v1(
-                &source, world, persistence, journal, commands, expected.journal_cut(), Some(resolve_test_schedule),
+                &source, world, persistence, journal, &records, expected.journal_cut(), Some(resolve_test_schedule),
             );
             assert!(result.is_err());
             assert_eq!(*calls.lock().unwrap(), 0);
@@ -9015,6 +9157,117 @@ mod tests {
         let rejected = attempt(&lifecycles, altered);
         assert!(rejected.borrow().failed);
         assert_eq!(rejected.borrow().batches.len(), 1);
+    }
+
+    #[test]
+    fn paused_host_tail_recovery_refuses_changed_or_orphaned_scheduled_actions() {
+        let (mut original, source, recorded) = recovery_source(
+            vec![
+                scheduled(1, 0, serde_json::json!({"food_max": 0.7})),
+                scheduled(2, 0, serde_json::json!({"food_max": 0.8})),
+                scheduled(3, 2, serde_json::json!({"food_max": 0.9})),
+            ],
+            1,
+        );
+        settle_continuation_command(
+            &mut original,
+            CommandEnvelope::new(CommandId::new(100), HostCommand::Step),
+            1,
+        );
+        let expected = original.capture_host_checkpoint_v1().unwrap();
+        let suffix = recorded.borrow().batches[1..].to_vec();
+        let records = recovery_records(&suffix);
+        assert_eq!(records.len(), 3);
+        let attempt = |records: &[HostCheckpointTailRecordV1], cut: HostJournalCutV1| {
+            let world = source.restore_world(scriptbots_core::BrainRegistry::new()).unwrap();
+            let (persistence, journal, verifier, calls) =
+                recovery_adapters(&world, source.journal_cut(), Some(suffix.clone()));
+            let result = HostCore::recover_paused_checkpoint_tail_v1(
+                &source, world, persistence, journal, records, cut, Some(resolve_test_schedule),
+            );
+            assert!(result.is_err());
+            assert_eq!(*calls.lock().unwrap(), 0);
+            verifier
+        };
+
+        let mut reordered = records.clone();
+        reordered.swap(0, 1);
+        assert!(attempt(&reordered, expected.journal_cut()).borrow().batches.is_empty());
+
+        let mut changed = records.clone();
+        let HostCheckpointTailRecordV1::ScheduledPatch(patch) = &mut changed[0] else {
+            unreachable!();
+        };
+        patch.scheduled = scheduled(1, 0, serde_json::json!({"food_max": 0.71}));
+        assert!(attempt(&changed, expected.journal_cut()).borrow().batches.is_empty());
+
+        let mut changed_boundary = records.clone();
+        let HostCheckpointTailRecordV1::ScheduledPatch(patch) = &mut changed_boundary[0] else {
+            unreachable!();
+        };
+        patch.boundary.revisions.scientific = ScientificRevision::new(1);
+        assert!(attempt(&changed_boundary, expected.journal_cut()).borrow().batches.is_empty());
+
+        // The owner's Step was already admitted while the schedule crossed its barriers.
+        // Moving admission after the patches must not silently reconstruct another history.
+        let mut late_admission = records.clone();
+        let HostCheckpointTailRecordV1::ScheduledPatch(last_patch) = &records[1] else {
+            unreachable!();
+        };
+        let HostCheckpointTailRecordV1::Command(command) = &mut late_admission[2] else {
+            unreachable!();
+        };
+        *command = CommandLifecycleEvidence::try_new(
+            command.envelope().clone(),
+            command.admission_sequence(),
+            vec![
+                CommandLifecycleTransition::new(0, last_patch.boundary, ApplicationState::Admitted),
+                command.terminal().unwrap().clone(),
+            ],
+        ).unwrap();
+        assert!(attempt(&late_admission, expected.journal_cut()).borrow().batches.is_empty());
+
+        let mut orphan_cut = source.journal_cut();
+        orphan_cut.last_journal_sequence += 2;
+        assert!(attempt(&records[..2], orphan_cut).borrow().batches.is_empty());
+
+        let mut changed_outcome = records.clone();
+        let HostCheckpointTailRecordV1::ScheduledPatch(patch) = &mut changed_outcome[0] else {
+            unreachable!();
+        };
+        patch.outcome = ScheduledPatchOutcome::Applied {
+            changed_paths: vec!["food_growth_rate".to_owned()],
+        };
+        assert!(!attempt(&changed_outcome, expected.journal_cut()).borrow().batches.is_empty());
+    }
+
+    #[test]
+    fn paused_host_tail_recovery_bounds_polling_per_scheduled_record() {
+        let (mut original, source, recorded) = recovery_source(
+            (1..=70)
+                .map(|sequence| scheduled(sequence, 0, serde_json::json!({"food_max": 0.7})))
+                .collect(),
+            1,
+        );
+        settle_continuation_command(
+            &mut original,
+            CommandEnvelope::new(CommandId::new(100), HostCommand::Step),
+            1,
+        );
+        let expected = original.capture_host_checkpoint_v1().unwrap();
+        let suffix = recorded.borrow().batches[1..].to_vec();
+        let records = recovery_records(&suffix);
+        let world = source.restore_world(scriptbots_core::BrainRegistry::new()).unwrap();
+        let (persistence, journal, verifier, calls) =
+            recovery_adapters(&world, source.journal_cut(), Some(suffix));
+        let recovered = HostCore::recover_paused_checkpoint_tail_v1(
+            &source, world, persistence, journal, &records, expected.journal_cut(),
+            Some(resolve_test_schedule),
+        ).unwrap();
+        assert_eq!(recovered.completed_schedule_sequence(), Some(70));
+        assert_eq!(recovered.world_checkpoint().encode().unwrap(), expected.world_checkpoint().encode().unwrap());
+        assert!(verifier.borrow().expected.as_ref().unwrap().is_empty());
+        assert_eq!(*calls.lock().unwrap(), 0);
     }
 
     #[test]

@@ -1070,18 +1070,25 @@ then authorizes continuation. A changed source or head cannot silently become th
 The recovered checkpoint has its own identity; the original artifact remains intact. The handoff
 metadata names both the original source and recovered cut, reports the number of verified
 journal batches, and distinguishes the original source tick from the tick where new work begins.
-Scientific events, command identities, admission cursors and journal positions are reconstructed.
+Scientific events, command identities, admission cursors, scheduled interventions and journal
+positions are reconstructed.
 Historical renderer polling, publication timing and transient pressure are outside this proof;
 the report records `historical_presentation_cadence_recovered=false`.
 
 This bounded mode accepts a paused owner and supported serial **applied** command lifecycles,
-including explicit steps and persistence flushes. It refuses automatic playback, concurrent or
-rejected command histories, migration, shutdown, scheduled actions that must run inside the
-suffix, partial commitment and truncated or oversized suffixes. An empty schedule or a schedule
-that remains due in the future is preserved. The clean-build, executable-brain and restored RNG
-checks still apply. Native acceptance for this recovery candidate remains open under
-`bd-2z0.5.13`; source regressions include repeated recovery versus ordinary continuation from
-the latest cut and byte-preserving refusal of a corrupt archived suffix.
+including explicit steps and persistence flushes. Successful scheduled configuration patches
+can run inside the suffix: recovery submits the triggering command at its original admission
+boundary, then lets the owner's normal schedule barriers apply each saved statement before
+science advances. Same-tick actions retain their exact order, and later actions remain queued
+for continued execution. Recovery checks every scheduled outcome, boundary and canonical batch.
+A missing, reordered, changed or orphaned scheduled action cannot authorize writable recovery.
+
+Automatic playback, concurrent or rejected command histories, migration, shutdown, failed
+scheduled actions, partial commitment and truncated or oversized suffixes remain refused.
+The clean-build, executable-brain and restored RNG checks still apply. Native acceptance for
+this recovery candidate remains open under `bd-2z0.5.13`; source regressions include repeated
+recovery versus ordinary continuation, scheduled barriers with deferred persistence cadence,
+and byte-preserving refusal of a corrupt archived suffix.
 
 Full-owner artifacts retain the successful scientific-command observations used by
 historical event review, including their original application boundaries. Continuation

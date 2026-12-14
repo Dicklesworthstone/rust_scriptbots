@@ -2095,18 +2095,63 @@ fn mock_free_host_checkpoint_journal_tail_recovery_e2e() {
     let database = directory.join("recovered.sqlite");
     let baseline = directory.join("latest-cut.sqlite");
     let corrupt = directory.join("corrupt.sqlite");
-    let source_output = produce_host_handoff(
-        &directory, "source", &database, 1, "tail-source", "0.0005", "mlp",
-    );
+    // Cross two same-tick interventions during replay, then a future intervention
+    // during repeated continuation. The CLI must retain the original owner inputs.
+    let scenario = directory.join("recovery.scenario.toml");
+    fs::write(
+        &scenario,
+        format!(
+            r#"schema = "scriptbots.scenario.v1"
+schema_version = 1
+id = "host-tail-recovery"
+[config]
+rng_seed = {SEED}
+persistence_interval = 1
+replay_event_tick_cap = 65536
+population_minimum = {HOST_MINIMUM_POPULATION}
+food_growth_rate = 0.0005
+[[interventions]]
+tick = 1
+[interventions.set]
+food_max = 0.61
+[[interventions]]
+tick = 1
+[interventions.set]
+food_max = 0.72
+[[interventions]]
+tick = 4
+[interventions.set]
+food_max = 0.83
+"#
+        ),
+    )
+    .expect("write actual recovery schedule input");
+    let mut source_command = base_command(env!("CARGO_BIN_EXE_scriptbots-app"));
+    source_command
+        .env("SCRIPTBOTS_STORAGE_PATH", &database)
+        .args(["--storage", "file", "--threads"])
+        .arg(HOST_THREAD_BUDGET.to_string())
+        .args(["--brain", "mlp", "--bootstrap-ticks", "1"])
+        .args(["--checkpoint-handoff", "tail-source"])
+        .arg("--scenario")
+        .arg(&scenario);
+    let source_output = retained_host_output(&directory, "source", &mut source_command);
+    assert_host_science_pool(&source_output, 1);
     assert!(source_output.status.success(), "{}", stderr_text(&source_output));
     let source_report = host_cli_report(&source_output, "scriptbots.host-checkpoint-handoff.v1");
     let source_record = assert_host_handoff_readback(&database, &source_report, 1);
+    let source_host = source_record.host_checkpoint().expect("scheduled source owner");
+    assert_eq!(source_host.completed_schedule_sequence(), Some(0));
+    assert_eq!(source_host.remaining_schedule().unwrap().len(), 3);
     let advanced_output =
         continue_host_handoff(&directory, "advance", &database, "tail-source", 2, "mlp");
     assert!(advanced_output.status.success(), "{}", stderr_text(&advanced_output));
     let advanced_report =
         host_cli_report(&advanced_output, "scriptbots.host-checkpoint-handoff.v1");
     let advanced_record = assert_host_handoff_readback(&database, &advanced_report, 3);
+    let advanced_host = advanced_record.host_checkpoint().expect("scheduled advanced owner");
+    assert_eq!(advanced_host.completed_schedule_sequence(), Some(2));
+    assert_eq!(advanced_host.remaining_schedule().unwrap().len(), 1);
     copy_closed_host_database(&database, &baseline);
     copy_closed_host_database(&database, &corrupt);
 
@@ -2191,6 +2236,7 @@ fn mock_free_host_checkpoint_journal_tail_recovery_e2e() {
         assert_eq!(recovered_report["metadata"]["recovery_source_tick"], 1);
         assert_eq!(recovered_report["metadata"]["source_tick"], final_tick - 1);
         assert_eq!(recovered_report["metadata"]["requested_steps"], 1);
+        assert_eq!(recovered_report["metadata"]["recovery_scope"], "paused_serial_owner_journal");
         assert!(recovered_report["metadata"]["verified_journal_batches"].as_u64().unwrap() > 0);
         assert_eq!(
             recovered_report["metadata"]["historical_presentation_cadence_recovered"], false
@@ -2203,6 +2249,15 @@ fn mock_free_host_checkpoint_journal_tail_recovery_e2e() {
         );
         assert_eq!(recovered_host.step_traces(), expected_host.step_traces());
         assert_eq!(recovered_host.journal_cut(), expected_host.journal_cut());
+        assert_eq!(
+            recovered_host.scheduled_patch_history(), expected_host.scheduled_patch_history()
+        );
+        assert_eq!(recovered_host.remaining_schedule(), expected_host.remaining_schedule());
+        assert_eq!(
+            recovered_host.completed_schedule_sequence(),
+            Some(if final_tick == 4 { 2 } else { 3 }),
+            "the future patch must execute exactly once at its original due boundary"
+        );
         let expected_prefix = host_database_prefix(&baseline);
         let recovered_prefix = host_database_prefix(&database);
         for field in ["ticks", "watermarks", "replay", "journal"] {

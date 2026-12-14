@@ -2698,7 +2698,7 @@ fn continue_host_checkpoint_cli(
                         "recovered_from_checkpoint": checkpoint_id,
                         "recovery_source_tick": source_tick,
                         "verified_journal_batches": recovered_batches,
-                        "recovery_scope": "paused_serial_command_science_journal",
+                        "recovery_scope": "paused_serial_owner_journal",
                         "historical_presentation_cadence_recovered": false,
                     }),
                 )
@@ -2745,7 +2745,7 @@ fn continue_host_checkpoint_cli(
         continuation_metadata["recovery_source_tick"] = serde_json::json!(source_tick);
         continuation_metadata["verified_journal_batches"] = serde_json::json!(recovered_batches);
         continuation_metadata["recovery_scope"] =
-            serde_json::json!("paused_serial_command_science_journal");
+            serde_json::json!("paused_serial_owner_journal");
         continuation_metadata["historical_presentation_cadence_recovered"] =
             serde_json::json!(false);
     }
@@ -2765,21 +2765,20 @@ fn recover_recorded_host_tail(
     const MAX_RECORDS: usize = 4_096;
     const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
     let recovery = reader.host_checkpoint_recovery(record, MAX_RECORDS, MAX_ARCHIVE_BYTES)?;
-    let commands = recovery
+    let records = recovery
         .records
         .iter()
-        .map(|entry| {
-            ensure!(
-                entry.scheduled_patch.is_none(),
-                "journal {} contains a scheduled owner action unsupported by paused tail recovery",
+        .map(|entry| match (&entry.command_lifecycle, &entry.scheduled_patch) {
+            (Some(command), None) => Ok(
+                scriptbots_runtime::HostCheckpointTailRecordV1::Command(command.clone()),
+            ),
+            (None, Some(scheduled)) => Ok(
+                scriptbots_runtime::HostCheckpointTailRecordV1::ScheduledPatch(scheduled.clone()),
+            ),
+            _ => bail!(
+                "journal {} has no unambiguous serial owner input; automatic playback tail recovery is unsupported",
                 entry.batch_id.sequence(),
-            );
-            entry.command_lifecycle.clone().with_context(|| {
-                format!(
-                    "journal {} has no serial command lifecycle; automatic playback tail recovery is unsupported",
-                    entry.batch_id.sequence(),
-                )
-            })
+            ),
         })
         .collect::<Result<Vec<_>>>()?;
     let persistence = world.bind_persistence(Box::new(recovery.persistence()))?;
@@ -2788,7 +2787,7 @@ fn recover_recorded_host_tail(
         world,
         persistence,
         Box::new(recovery.journal()),
-        &commands,
+        &records,
         recovery.expected_cut(),
         checkpoint.has_schedule().then_some(
             scriptbots_app::resolve_scheduled_config_patch

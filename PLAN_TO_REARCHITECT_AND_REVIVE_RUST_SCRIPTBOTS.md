@@ -9860,6 +9860,25 @@ These become separate implementation beads for terrain, camera/input, HUD, and c
 
 #### 4.1 command/event journal and product checkpoint integration
 
+[Currently In Progress — Codex, 2026-12-14, `bd-2z0.5.13`: extend the verified
+paused-owner recovery path to deterministic rejected-command histories whose
+validation or revision guards can be reproduced through the real owner.]
+
+[Source implemented and independently reviewed; pinned Rust syntax checks passed —
+Codex, 2026-12-14, `bd-2z0.5.13`: paused-owner tail recovery now accepts successful
+scheduled interventions through the same real owner schedule barriers. The original
+Step admission precedes due patches; every statement, outcome, revision boundary
+and canonical journal/persistence batch must match. Missing, changed, reordered or
+orphaned scheduled records refuse recovery, and future schedule entries remain
+queued. Runtime regression source covers same-tick and later-tick actions, deferred
+persistence and more than 64 barriers. Real-file storage tests cover unchanged
+source bytes and recovered writable authority; the real CLI regression crosses
+scheduled actions during repeated old-cut recovery and continued execution.
+Genuine DSR receipt `20261214T133615-UMG6FbUS` parsed all five changed Rust files
+with pinned `nightly-2026-08-31` and stable source hashes. This is syntax evidence,
+not type checking or executed runtime/storage/CLI acceptance. Full-file formatting
+drift remains; native compilation and `bd-2z0.5.13` qualification remain open.]
+
 [Source implemented and independently reviewed — Codex, 2026-12-13,
 `bd-2z0.5.13`: bounded paused-owner journal-tail recovery re-executes serial
 applied command lifecycles through the real owner and verifies complete canonical
