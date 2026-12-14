@@ -6956,6 +6956,7 @@ pub enum WorldStepStage {
     /// Accumulate tick counters, history, and narrative state.
     Bookkeeping,
     /// Project persistence policy and materialize the exact batch when due.
+    /// Includes any requested replay digest after scientific finalization.
     ///
     /// Legacy v2 profiles add downstream session staging and admission time to this stage;
     /// core-only v3 profiles do not stage or admit the batch inside this timing boundary.
@@ -7120,7 +7121,10 @@ impl WorldStepProfile {
     }
 
     fn record(&mut self, stage: WorldStepStage, elapsed: Duration) {
-        self.stage_ns[stage.index()] = duration_ns(elapsed);
+        // Persistence has a pre-reset projection and a post-finalization digest.
+        // Sum its disjoint segments without charging either one to Finalize.
+        self.stage_ns[stage.index()] =
+            self.stage_ns[stage.index()].saturating_add(duration_ns(elapsed));
         self.stage_executed[stage.index()] = true;
     }
 
@@ -31360,11 +31364,6 @@ impl WorldState {
             self.pending_lifecycle_death_metrics.clear();
         }
 
-        // A driver-requested world digest rides this boundary's batch so the digest covers
-        // the completed post-tick state and the verifying driver sees the same shape. This
-        // must stay ahead of the replay-event take below or the digest misses its own tick.
-        self.append_requested_replay_world_digest(next_tick);
-
         let ready = BoundaryReady {
             tick: next_tick,
             epoch: self.epoch,
@@ -31825,7 +31824,7 @@ impl WorldState {
             && !next_tick
                 .0
                 .is_multiple_of(u64::from(self.config.persistence_interval));
-        let persistence = observed_stage!(WorldStepStage::Persistence, {
+        let mut persistence = observed_stage!(WorldStepStage::Persistence, {
             self.prepare_persistence(next_tick, false)
         });
 
@@ -31908,6 +31907,9 @@ impl WorldState {
                 }
             },
         };
+        observed_stage!(WorldStepStage::Persistence, {
+            self.finish_requested_replay_world_digest(&mut persistence, completed_fault.as_ref());
+        });
         observer.end_step(step_started_at);
         Ok(StepCompletion {
             outcome: StepOutcome {
@@ -33260,7 +33262,8 @@ impl WorldState {
             return Ok(None);
         }
 
-        let projection = self.prepare_persistence(self.tick, true);
+        let mut projection = self.prepare_persistence(self.tick, true);
+        self.finish_requested_replay_world_digest(&mut projection, None);
         debug_assert_eq!(projection.status(), PersistenceProjectionStatus::Ready);
         Ok(Some(projection))
     }

@@ -37,8 +37,8 @@
 //! persistence_interval` events are retained between drains.
 
 use crate::{
-    PendingReplayInteraction, ReplayEvent, ReplayEventKind, ScientificStateError, Tick,
-    TickSummary, WorldState,
+    CompletedStepFault, PendingReplayInteraction, PersistenceProjection, ReplayEvent,
+    ReplayEventKind, ScientificStateError, Tick, TickSummary, WorldState,
     channels::{OutputChannel, OutputsExt},
     narrative::{NarrativeInputError, NarrativeInputRecordV1},
 };
@@ -259,11 +259,32 @@ impl WorldState {
         }
     }
 
-    /// Compute and append the digest event; invoked once per projection by
-    /// `prepare_persistence`, where it consumes any pending driver request.
-    pub(crate) fn append_requested_replay_world_digest(&mut self, tick: Tick) {
-        self.begin_replay_tick(tick);
+    /// Seal a digest into an unpublished ready batch after scientific finalization.
+    ///
+    /// The ordinary persistence projection captures transient per-tick metrics before
+    /// reset. Its digest must instead describe the completed world, including effect
+    /// expiry, actuator reset and epoch rollover. Forced partial flushes use this same
+    /// operation at their already-completed boundary. Deferred projections retain the
+    /// request, and downstream admission/retry only ever sees the finished immutable batch.
+    pub(crate) fn finish_requested_replay_world_digest(
+        &mut self,
+        projection: &mut PersistenceProjection,
+        fault: Option<&CompletedStepFault>,
+    ) {
         if !self.replay_world_digest_pending {
+            return;
+        }
+        // A completed fault cannot leave a request for a later partial flush to
+        // reinterpret as a healthy cut, including when this cadence is deferred.
+        if let Some(error) = fault {
+            self.replay_world_digest_pending = false;
+            diag_warn!(
+                %error,
+                "replay world digest request refused at a faulted boundary"
+            );
+            return;
+        }
+        if projection.batch.is_none() {
             return;
         }
         self.replay_world_digest_pending = false;
@@ -274,23 +295,27 @@ impl WorldState {
         if self.config.replay_event_tick_cap == 0 {
             return;
         }
-        let previous_tick = self.tick;
-        self.tick = tick;
-        let digest_result = self.world_digest_v1();
-        self.tick = previous_tick;
-        match digest_result {
+        match self.world_digest_v1() {
             // The digest anchor is a world-level fact, not an agent's: no participants and
             // no position. Deliberately not given the boundary's centroid or similar --
             // an invented position would be a field a consumer could mistake for real.
-            Ok(digest) => self.replay_events.push(ReplayEvent {
-                agent_uid: None,
-                position: None,
-                counterpart: None,
-                counterpart_position: None,
-                kind: ReplayEventKind::WorldDigest {
-                    overall: digest.overall,
-                },
-            }),
+            Ok(digest) => {
+                let batch = projection
+                    .batch
+                    .as_mut()
+                    .and_then(std::sync::Arc::get_mut)
+                    .expect("the core has not shared its unfinished persistence projection");
+                debug_assert_eq!(batch.summary.tick, self.tick);
+                batch.replay_events.push(ReplayEvent {
+                    agent_uid: None,
+                    position: None,
+                    counterpart: None,
+                    counterpart_position: None,
+                    kind: ReplayEventKind::WorldDigest {
+                        overall: digest.overall,
+                    },
+                });
+            }
             Err(error) => {
                 diag_warn!(
                     %error,
@@ -759,6 +784,217 @@ mod tests {
             "the anchor must not displace any action event"
         );
         drop(batches);
+    }
+
+    fn digest_anchors(batch: &PersistenceBatch) -> Vec<&str> {
+        batch
+            .replay_events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                ReplayEventKind::WorldDigest { overall } => Some(overall.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn completed_replay_digest_matches_finalized_effects_and_epoch() {
+        for start_tick in [0, 9_999] {
+            for effect_ticks in [1, 3] {
+                let (mut world, mut session, batches) =
+                    world_with_sink(quiescent_config(1, 1, 0x5EED_D165));
+                // Place the fixture immediately before the real epoch rollover.
+                // The production step still performs every finalization operation.
+                world.tick = Tick(start_tick);
+                world.persistence_boundary = crate::PersistenceBoundaryStatus::Open {
+                    tick: world.tick,
+                };
+                seed_agents(&mut world, 1);
+                for intervention in [
+                    crate::Intervention::Drought {
+                        region: crate::Region::All,
+                        ticks: effect_ticks,
+                        growth_scale: 0.25,
+                    },
+                    crate::Intervention::Embargo {
+                        region: crate::Region::All,
+                        ticks: effect_ticks,
+                    },
+                ] {
+                    world.enqueue_intervention(intervention).unwrap();
+                }
+                world.request_replay_world_digest();
+                let events = session.step(&mut world).expect("completed recorded tick");
+                assert_eq!(events.epoch_rolled, start_tick == 9_999);
+                assert_eq!(world.epoch, u64::from(start_tick == 9_999));
+                if effect_ticks == 1 {
+                    assert!(world.active_effects.is_empty());
+                } else {
+                    assert_eq!(world.active_effects.len(), 2);
+                    assert!(
+                        world
+                            .active_effects
+                            .iter()
+                            .all(|effect| { effect.ticks_remaining == effect_ticks - 1 })
+                    );
+                }
+                let completed = world.world_digest_v1().unwrap();
+                let batches = batches.lock().unwrap();
+                assert_eq!(batches.len(), 1);
+                assert_eq!(batches[0].summary.tick, world.tick());
+                assert_eq!(
+                    digest_anchors(&batches[0]),
+                    vec![completed.overall.as_str()],
+                    "the persisted anchor must describe finalized effects and epoch, start={start_tick}, duration={effect_ticks}"
+                );
+                assert_eq!(action_events(&batches[0]).len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn completed_replay_digest_survives_deferred_admission_and_exact_retry() {
+        struct RetrySink(Arc<Mutex<Vec<PersistenceBatch>>>);
+        impl WorldPersistence for RetrySink {
+            fn on_tick(
+                &mut self,
+                payload: &PersistenceBatch,
+            ) -> Result<(), PersistenceAdmissionError> {
+                let mut attempts = self.0.lock().unwrap();
+                attempts.push(payload.clone());
+                if attempts.len() == 1 {
+                    Err(PersistenceAdmissionError::new(
+                        payload.summary.tick.0,
+                        "fixture rejects the first admission",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let (mut world, mut session) = WorldState::with_persistence(
+            quiescent_config(2, 1, 0x5EED_D166),
+            Box::new(RetrySink(Arc::clone(&attempts))),
+        )
+        .unwrap();
+        seed_agents(&mut world, 1);
+        world
+            .enqueue_intervention(crate::Intervention::Drought {
+                region: crate::Region::All,
+                ticks: 3,
+                growth_scale: 0.25,
+            })
+            .unwrap();
+        world.request_replay_world_digest();
+        session.step(&mut world).expect("deferred first tick");
+        assert!(attempts.lock().unwrap().is_empty());
+        assert!(world.replay_world_digest_pending);
+        session
+            .step(&mut world)
+            .expect_err("first admission rejected");
+        assert_eq!(world.tick(), Tick(2));
+        assert!(session.has_pending_batch());
+        assert!(!world.replay_world_digest_pending);
+        let retained_events = attempts.lock().unwrap()[0].replay_events.clone();
+        assert!(session.retry_pending(&mut world).unwrap());
+        assert_eq!(world.tick(), Tick(2), "retry must not rerun science");
+        let completed = world.world_digest_v1().unwrap();
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        for batch in attempts.iter() {
+            assert_eq!(batch.replay_events, retained_events);
+            assert_eq!(digest_anchors(batch), vec![completed.overall.as_str()]);
+            assert_eq!(action_events(batch).len(), 2);
+        }
+    }
+
+    #[test]
+    fn completed_replay_digest_matches_a_forced_partial_cut_once() {
+        let (mut world, mut session, batches) =
+            world_with_sink(quiescent_config(4, 1, 0x5EED_D167));
+        seed_agents(&mut world, 1);
+        world
+            .enqueue_intervention(crate::Intervention::Embargo {
+                region: crate::Region::All,
+                ticks: 3,
+            })
+            .unwrap();
+        world.request_replay_world_digest();
+        session.step(&mut world).unwrap();
+        assert!(batches.lock().unwrap().is_empty());
+        session.finalize(&mut world).unwrap();
+        let completed = world.world_digest_v1().unwrap();
+        session.finalize(&mut world).unwrap();
+        let batches = batches.lock().unwrap();
+        assert_eq!(batches.len(), 1, "finalization must not duplicate the cut");
+        assert_eq!(
+            digest_anchors(&batches[0]),
+            vec![completed.overall.as_str()]
+        );
+        assert_eq!(world.tick(), Tick(1));
+        assert_eq!(world.active_effects[0].ticks_remaining, 2);
+    }
+
+    #[test]
+    fn completed_replay_digest_refuses_a_faulted_boundary() {
+        let (mut world, mut session, batches) =
+            world_with_sink(quiescent_config(1, 1, 0x5EED_D168));
+        // The mandatory narrative-input record requires retained history. This
+        // actual construction fault completes the tick but forbids continuation.
+        world.config.history_capacity = 0;
+        world.request_replay_world_digest();
+        let completion = session.step_outcome(&mut world).unwrap();
+        assert!(completion.fault.is_some());
+        assert!(world.world_digest_v1().is_err());
+        let batch = completion.outcome.persistence.batch().unwrap();
+        assert!(digest_anchors(batch).is_empty());
+        assert!(session.admit_pending(&mut world).unwrap());
+        assert!(digest_anchors(&batches.lock().unwrap()[0]).is_empty());
+    }
+
+    #[test]
+    fn completed_replay_digest_does_not_survive_a_deferred_population_fault() {
+        let (mut world, mut session, batches) = world_with_sink(ScriptBotsConfig {
+            reproduction_energy_threshold: 0.5,
+            reproduction_energy_cost: 0.0,
+            reproduction_cooldown: 1,
+            reproduction_attempt_interval: 1,
+            reproduction_attempt_chance: 1.0,
+            ..quiescent_config(2, 1, 0x5EED_D169)
+        });
+        seed_agents(&mut world, 1);
+        let id = world.agents.iter_handles().next().unwrap();
+        let runtime = world.runtime.get_mut(id).unwrap();
+        runtime.energy = 1.0;
+        runtime.reproduction_counter = 1.0;
+        world.agent_rng_counters.insert(
+            id,
+            crate::rng_domains::AgentRngCountersV1::from_ordinals(u64::MAX, 0, 0),
+        );
+        world.request_replay_world_digest();
+        let completion = session.step_outcome(&mut world).unwrap();
+        assert!(matches!(
+            completion.fault,
+            Some(crate::CompletedStepFault::ScientificState(
+                crate::ScientificStateError::AgentRngCounterExhausted { .. }
+            ))
+        ));
+        assert_eq!(world.tick(), Tick(1));
+        assert_eq!(
+            completion.outcome.persistence.status(),
+            crate::PersistenceProjectionStatus::Deferred
+        );
+        assert!(!world.replay_world_digest_pending);
+        // This rolled-back population error is carried by the completion. Even
+        // if the world's scalar state remains digestible, a later flush cannot
+        // turn its earlier failed request into a successful replay certificate.
+        assert!(world.world_digest_v1().is_ok());
+        assert!(batches.lock().unwrap().is_empty());
+        session.finalize(&mut world).unwrap();
+        let batches = batches.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert!(digest_anchors(&batches[0]).is_empty());
     }
 
     /// Determinism rests on the canonical ascending-`AgentUid` layout; the recorded stream
