@@ -553,9 +553,10 @@ use scriptbots_core::{
     world_counters_digest_v1,
 };
 use scriptbots_runtime::{
-    ApplicationState, CommandAuthorityLookup, CommandAuthorityLookupFailure, CommandClaimPolicy,
-    CommandId, EventCommitment, EventSequence, EventSequenceRange, HostSessionId, JournalBatch,
-    JournalBatchId, JournalFailure, JournalReceipt, JournalReceiptState, JournalState,
+    ApplicationState, CommandAuthorityLookup, CommandAuthorityLookupFailure, CommandAuthorityMode,
+    CommandClaimPolicy, CommandId, EventCommitment, EventSequence, EventSequenceRange,
+    HostJournalCutV1, HostSessionId, JournalAdmission, JournalBatch, JournalBatchId, JournalFailure,
+    JournalPort, JournalReceipt, JournalReceiptState, JournalState,
     JournaledCommandAuthority, JournaledScientificEvent, RunId, ShutdownCommitRequirement,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -5180,6 +5181,7 @@ enum RunOpen {
         reject_existing: bool,
     },
     Recover(RunId),
+    RecoverHost(Arc<HostRecoveryBinding>),
     RecoverSole,
 }
 
@@ -5208,6 +5210,7 @@ impl RunOpen {
         match self {
             Self::Register { manifest, .. } => Some(manifest.0.run_id),
             Self::Recover(run_id) => Some(*run_id),
+            Self::RecoverHost(binding) => Some(binding.run_id),
             Self::RecoverSole => None,
         }
     }
@@ -8450,6 +8453,241 @@ pub struct HostCheckpointReceipt {
     pub journal_cut: scriptbots_runtime::HostJournalCutV1,
 }
 
+/// Bounded immutable input and verification authority for an older owner checkpoint.
+///
+/// The source database remains untouched while the runtime reconstructs its retained suffix.
+/// Every regenerated batch must match the complete canonical archive, including persistence,
+/// before the paired journal acknowledges that already-durable historical work.
+#[derive(Debug)]
+pub struct HostCheckpointRecovery {
+    /// Exact canonical suffix in host-journal order, with no omitted or synthetic records.
+    pub records: Vec<HostJournalRecord>,
+    /// Durable session head observed under the finished-reader lease.
+    pub progress: HostJournalSessionProgress,
+    /// Durable science head observed under that same lease.
+    pub watermarks: PersistenceWatermarks,
+    journal: HostRecoveryJournal,
+}
+
+impl HostCheckpointRecovery {
+    /// Exact retained source row whose identity must survive publication.
+    #[must_use]
+    pub fn source_record(&self) -> &PersistedCheckpointRecord {
+        &self.journal.binding.source
+    }
+
+    /// Full journal and event head the reconstruction must reach.
+    #[must_use]
+    pub fn expected_cut(&self) -> HostJournalCutV1 {
+        self.journal.binding.head
+    }
+
+    /// Read-only verifier for regenerated journal batches.
+    #[must_use]
+    pub fn journal(&self) -> HostRecoveryJournal {
+        self.journal.clone()
+    }
+
+    /// Persistence sink paired by opaque identity with this recovery journal.
+    ///
+    /// It acknowledges no standalone write. Only a complete canonical archive match can
+    /// settle the owner's persistence cursor through the paired journal's durable receipt.
+    #[must_use]
+    pub fn persistence(&self) -> HostRecoveryJournal {
+        self.journal.clone()
+    }
+
+    /// Require every retained suffix batch and its receipt to have been verified.
+    pub fn ensure_verified(&self) -> Result<(), StorageError> {
+        self.journal.ensure_verified()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostRecoveryArchiveIdentity {
+    batch_id: JournalBatchId,
+    payload_digest: String,
+    payload_bytes: usize,
+    event_sequence: Option<EventSequence>,
+    linked_persistence: Option<PersistenceBatchId>,
+}
+
+#[derive(Debug)]
+struct HostRecoveryBinding {
+    run_id: RunId,
+    file_identity: FileIdentity,
+    manifest: RunManifestRecord,
+    source: PersistedCheckpointRecord,
+    start: HostJournalCutV1,
+    head: HostJournalCutV1,
+    progress: HostJournalSessionProgress,
+    watermarks: PersistenceWatermarks,
+    anchor: Option<HostRecoveryArchiveIdentity>,
+    archives: Vec<HostRecoveryArchiveIdentity>,
+}
+
+#[derive(Debug)]
+struct HostRecoveryJournalState {
+    verified: usize,
+    cut: HostJournalCutV1,
+    receipts: VecDeque<(JournalReceipt, Option<EventSequence>)>,
+    failure: Option<JournalFailure>,
+}
+
+/// Journal and persistence verifier for an explicitly reconstructed historical owner.
+///
+/// This adapter performs bounded in-memory canonical encoding, never SQL or filesystem writes.
+/// It can acknowledge only the exact archives captured by a finished storage reader; it cannot
+/// accept new science or fabricate durability for a changed or additional batch.
+#[derive(Debug, Clone)]
+pub struct HostRecoveryJournal {
+    binding: Arc<HostRecoveryBinding>,
+    state: Arc<Mutex<HostRecoveryJournalState>>,
+}
+
+impl HostRecoveryJournal {
+    fn ensure_verified(&self) -> Result<(), StorageError> {
+        let state = self.state.try_lock().map_err(|_| host_recovery_error(
+            "recovery verification state is unavailable",
+        ))?;
+        if let Some(failure) = &state.failure {
+            return Err(host_recovery_error(&failure.message));
+        }
+        if state.verified != self.binding.archives.len()
+            || !state.receipts.is_empty()
+            || state.cut != self.binding.head
+        {
+            return Err(host_recovery_error(
+                "reconstruction has not verified and acknowledged the complete retained suffix",
+            ));
+        }
+        Ok(())
+    }
+
+    fn authority(&self) -> PersistenceCommitAuthority {
+        PersistenceCommitAuthority::from_owner(Arc::clone(&self.state))
+    }
+}
+
+impl JournalPort for HostRecoveryJournal {
+    fn continuation_cut(&self) -> Option<HostJournalCutV1> {
+        let state = self.state.try_lock().ok()?;
+        (state.failure.is_none() && state.receipts.is_empty()).then_some(state.cut)
+    }
+
+    fn try_admit(&mut self, batch: &Arc<JournalBatch>) -> JournalAdmission {
+        let batch_id = batch.id();
+        let Ok(mut state) = self.state.try_lock() else {
+            return JournalAdmission::Full { batch_id, capacity: DEFAULT_COMMAND_CAPACITY };
+        };
+        if state.failure.is_some() {
+            return JournalAdmission::Closed { batch_id };
+        }
+        if state.receipts.len() >= DEFAULT_COMMAND_CAPACITY {
+            return JournalAdmission::Full { batch_id, capacity: DEFAULT_COMMAND_CAPACITY };
+        }
+        let verified = (|| {
+            let expected = self.binding.archives.get(state.verified).ok_or_else(|| {
+                host_recovery_error("reconstruction emitted a batch beyond the retained head")
+            })?;
+            if batch_id != expected.batch_id {
+                return Err(host_recovery_error(format!(
+                    "expected journal {:?}, reconstructed {batch_id:?}", expected.batch_id
+                )));
+            }
+            if batch.retained_bytes() > MAX_HOST_JOURNAL_ARCHIVE_BYTES {
+                return Err(host_recovery_error(
+                    "reconstructed journal allocation exceeds the recovery byte bound",
+                ));
+            }
+            let prepared = prepare_host_journal_archive(
+                self.binding.run_id,
+                batch,
+                expected.payload_bytes,
+            )?;
+            if prepared.payload_digest != expected.payload_digest
+                || prepared.payload_json.len() != expected.payload_bytes
+            {
+                return Err(host_recovery_error(format!(
+                    "journal {} differs from its complete retained archive",
+                    batch_id.sequence()
+                )));
+            }
+            Ok(expected.event_sequence)
+        })();
+        let (receipt, event_sequence) = match verified {
+            Ok(event_sequence) => {
+                state.verified += 1;
+                (JournalReceiptState::Durable, event_sequence)
+            }
+            Err(error) => {
+                let failure = JournalFailure {
+                    code: "host_recovery_mismatch".to_owned(),
+                    message: error.to_string(),
+                };
+                state.failure = Some(failure.clone());
+                (JournalReceiptState::Failed(failure), None)
+            }
+        };
+        state.receipts.push_back((JournalReceipt::new(batch_id, receipt), event_sequence));
+        JournalAdmission::Accepted { batch_id }
+    }
+
+    fn poll_receipts(&mut self, limit: usize) -> Vec<JournalReceipt> {
+        let Ok(mut state) = self.state.try_lock() else {
+            return Vec::new();
+        };
+        let receipt_limit = limit.min(state.receipts.len());
+        let mut receipts = Vec::with_capacity(receipt_limit);
+        for _ in 0..receipt_limit {
+            if let Some((receipt, event_sequence)) = state.receipts.pop_front() {
+                if matches!(receipt.state(), JournalReceiptState::Durable) {
+                    state.cut.last_journal_sequence = receipt.batch_id().sequence();
+                    if let Some(event) = event_sequence {
+                        state.cut.last_scientific_event_sequence = event.get();
+                    }
+                }
+                receipts.push(receipt);
+            }
+        }
+        receipts
+    }
+
+    fn persistence_commit_authority(&self) -> Option<PersistenceCommitAuthority> {
+        Some(self.authority())
+    }
+
+    fn command_authority_mode(&self) -> CommandAuthorityMode {
+        // Existing durable command authority would short-circuit historical application.
+        // Here every replayed lifecycle is checked against its exact archived bytes instead.
+        CommandAuthorityMode::ProcessLocal
+    }
+
+    fn shutdown_commit_requirement(&self) -> ShutdownCommitRequirement {
+        ShutdownCommitRequirement::Durable
+    }
+}
+
+impl WorldPersistence for HostRecoveryJournal {
+    fn on_tick(&mut self, payload: &PersistenceBatch) -> Result<(), PersistenceAdmissionError> {
+        Err(PersistenceAdmissionError::new(
+            payload.summary.tick.0,
+            "historical persistence requires its exact paired journal verification",
+        ))
+    }
+
+    fn commit_authority(&self) -> Option<PersistenceCommitAuthority> {
+        Some(self.authority())
+    }
+}
+
+fn host_recovery_error(reason: impl Into<String>) -> StorageError {
+    StorageError::InvalidData {
+        context: "checkpoints.host_recovery",
+        reason: reason.into(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HostCheckpointStorageCut {
@@ -9266,6 +9504,16 @@ struct HostJournalPageMetadata {
 }
 
 impl HostJournalPageMetadata {
+    fn recovery_identity(&self, session_id: HostSessionId) -> HostRecoveryArchiveIdentity {
+        HostRecoveryArchiveIdentity {
+            batch_id: JournalBatchId::new(session_id, self.sequence),
+            payload_digest: self.payload_digest.clone(),
+            payload_bytes: self.payload_bytes,
+            event_sequence: self.event_sequence,
+            linked_persistence: self.linked_persistence,
+        }
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "one metadata decoder fail-closes the ordered identity, byte size, event link, persistence link, and ledger state before payload allocation"
@@ -9380,6 +9628,190 @@ impl HostJournalPageMetadata {
             state,
         })
     }
+}
+
+fn load_host_recovery_metadata(
+    connection: &Connection,
+    run_id: RunId,
+    session_id: HostSessionId,
+    sequence: u64,
+    progress: HostJournalProgress,
+) -> Result<HostJournalPageMetadata, StorageError> {
+    let rows = connection.query_with_params(
+        "SELECT archive.journal_sequence, archive.payload_version, archive.payload_digest,
+                length(CAST(archive.payload_json AS BLOB)), ledger.scientific_event_sequence,
+                ledger.persistence_batch_id, ledger.state
+         FROM host_journal_archive AS archive
+         JOIN host_journal_batch_ledger AS ledger
+           ON ledger.run_id = archive.run_id
+          AND ledger.host_session_id = archive.host_session_id
+          AND ledger.journal_sequence = archive.journal_sequence
+         WHERE archive.run_id = ?1 AND archive.host_session_id = ?2
+           AND archive.journal_sequence = ?3",
+        &[
+            sqlite_run_id(run_id),
+            encode_journal_u64(session_id.get()).into(),
+            encode_journal_u64(sequence).into(),
+        ],
+    )?;
+    let [row] = rows.as_slice() else {
+        return Err(host_recovery_error("retained journal boundary is missing or ambiguous"));
+    };
+    HostJournalPageMetadata::decode(row, session_id, sequence, progress)
+}
+
+fn host_recovery_watermarks(
+    connection: &Connection,
+    run_id: RunId,
+) -> Result<PersistenceWatermarks, StorageError> {
+    let row = connection.query_row_with_params(
+        "SELECT admitted_batch_id, applied_batch_id, durable_batch_id
+         FROM storage_progress WHERE run_id = ?1 AND singleton = 1",
+        &[sqlite_run_id(run_id)],
+    )?;
+    PersistenceWatermarks::from_raw(
+        decode(&row, 0, "storage_progress.admitted_batch_id")?,
+        decode(&row, 1, "storage_progress.applied_batch_id")?,
+        decode(&row, 2, "storage_progress.durable_batch_id")?,
+    )
+}
+
+fn validate_host_recovery_binding(
+    connection: &Connection,
+    binding: &HostRecoveryBinding,
+) -> Result<(), StorageError> {
+    if connection.file_identity()? != Some(binding.file_identity) {
+        return Err(host_recovery_error("the source database filesystem identity changed"));
+    }
+    Storage::validate_existing_scriptbots_database(connection)?;
+    Storage::validate_all_persistence_invariants(connection, true)?;
+    Storage::validate_all_host_journal_invariants(connection, true)?;
+    if load_run_manifest(connection, binding.run_id)? != binding.manifest {
+        return Err(host_recovery_error("the source run manifest changed after verification"));
+    }
+    let rows = connection.query_with_params(
+        "SELECT checkpoint_id, tick, checkpoint_ordinal, format, payload, payload_digest, metadata_json
+         FROM checkpoints WHERE run_id = ?1 AND checkpoint_id = ?2 LIMIT 2",
+        &[sqlite_run_id(binding.run_id), binding.source.checkpoint_id.as_str().into()],
+    )?;
+    let [row] = rows.as_slice() else {
+        return Err(host_recovery_error("the selected source checkpoint is missing or ambiguous"));
+    };
+    if persisted_checkpoint_from_query_row(row)? != binding.source {
+        return Err(host_recovery_error("the exact source checkpoint row changed after verification"));
+    }
+    let progress = StorageReader::finished_host_journal_progress(
+        connection, binding.run_id, binding.start.session_id,
+    )?;
+    let watermarks = host_recovery_watermarks(connection, binding.run_id)?;
+    if progress.public(binding.start.session_id) != binding.progress
+        || watermarks != binding.watermarks
+    {
+        return Err(host_recovery_error("journal or science head changed after verification"));
+    }
+    let checkpoint = binding.source.host_checkpoint()?;
+    if checkpoint.journal_cut() != binding.start {
+        return Err(host_recovery_error("source owner cut differs from the verified prefix"));
+    }
+    validate_host_recovery_prefix(
+        connection, binding.run_id, &binding.source, &checkpoint, progress, watermarks,
+    )?;
+    for expected in binding.anchor.iter().chain(&binding.archives) {
+        let metadata = load_host_recovery_metadata(
+            connection, binding.run_id, binding.start.session_id,
+            expected.batch_id.sequence(), progress,
+        )?;
+        if metadata.recovery_identity(binding.start.session_id) != *expected {
+            return Err(host_recovery_error(format!(
+                "journal {} changed after verification", expected.batch_id.sequence()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_host_recovery_prefix(
+    connection: &Connection,
+    run_id: RunId,
+    source: &PersistedCheckpointRecord,
+    checkpoint: &scriptbots_runtime::HostCheckpointV1,
+    progress: HostJournalProgress,
+    watermarks: PersistenceWatermarks,
+) -> Result<(), StorageError> {
+    let cut = checkpoint.journal_cut();
+    let prefix = connection.query_row_with_params(
+        "SELECT MAX(scientific_event_sequence), MAX(persistence_batch_id)
+         FROM host_journal_batch_ledger
+         WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence <= ?3",
+        &[
+            sqlite_run_id(run_id),
+            encode_journal_u64(cut.session_id.get()).into(),
+            encode_journal_u64(cut.last_journal_sequence).into(),
+        ],
+    )?;
+    let last_event: Option<String> = decode(&prefix, 0, "host_recovery.event_prefix")?;
+    let last_event = last_event.as_deref().map(|value| {
+        decode_journal_u64("host_recovery.event_prefix", value)
+    }).transpose()?.unwrap_or(0);
+    let persistence_id: Option<i64> = decode(&prefix, 1, "host_recovery.science_prefix")?;
+    let persistence_id = persistence_id.map(|id| {
+        checked_u64("host_recovery.science_prefix", id).and_then(PersistenceBatchId::new)
+    }).transpose()?;
+    let last_tick = persistence_id.map(|id| {
+        let row = connection.query_row_with_params(
+            "SELECT tick, state FROM storage_batch_ledger WHERE run_id = ?1 AND batch_id = ?2",
+            &[sqlite_run_id(run_id), id.as_i64().into()],
+        )?;
+        let state: String = decode(&row, 1, "host_recovery.science_state")?;
+        if state != "durable" {
+            return Err(host_recovery_error("source science prefix is not durable"));
+        }
+        checked_u64("host_recovery.science_tick", decode(&row, 0, "host_recovery.science_tick")?)
+    }).transpose()?;
+    if last_event != cut.last_scientific_event_sequence
+        || last_tick != checkpoint.persistence_last_admitted_tick().map(|tick| tick.0)
+        || (cut.last_journal_sequence == 0 && checkpoint.tick() != Tick::zero())
+    {
+        return Err(host_recovery_error(
+            "checkpoint journal, event or science cursor differs from the retained prefix",
+        ));
+    }
+    let head = connection.query_row_with_params(
+        "SELECT MAX(persistence_batch_id) FROM host_journal_batch_ledger
+         WHERE run_id = ?1 AND host_session_id = ?2 AND journal_sequence <= ?3",
+        &[
+            sqlite_run_id(run_id),
+            encode_journal_u64(cut.session_id.get()).into(),
+            encode_journal_u64(progress.durable_journal).into(),
+        ],
+    )?;
+    let last_link: Option<i64> = decode(&head, 0, "host_recovery.science_head")?;
+    if last_link != watermarks.admitted.map(PersistenceBatchId::as_i64) {
+        return Err(host_recovery_error(
+            "selected host journal does not account for the durable science head",
+        ));
+    }
+    let metadata: Value = serde_json::from_str(&source.metadata_json).map_err(|error| {
+        host_recovery_error(format!("invalid source checkpoint metadata: {error}"))
+    })?;
+    if let Some(retained) = metadata.get("host_storage_cut") {
+        let retained: HostCheckpointStorageCut = serde_json::from_value(retained.clone())
+            .map_err(|error| host_recovery_error(format!("invalid source storage cut: {error}")))?;
+        let expected = HostCheckpointStorageCut {
+            schema_version: 1,
+            run_id: run_id.to_string(),
+            admitted: persistence_id.map(PersistenceBatchId::get),
+            applied: persistence_id.map(PersistenceBatchId::get),
+            durable: persistence_id.map(PersistenceBatchId::get),
+            last_admitted_tick: last_tick,
+        };
+        if retained != expected {
+            return Err(host_recovery_error(
+                "storage-owned source metadata differs from the retained science prefix",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[allow(
@@ -12598,6 +13030,160 @@ impl StorageReader {
             records,
             next_after,
             integrity_check,
+        })
+    }
+
+    /// Capture a complete bounded journal suffix for explicit owner reconstruction.
+    ///
+    /// The selected checkpoint, its prefix, the suffix archives and both durable heads are read
+    /// under this reader's immutable file lease. Count and encoded-byte limits are checked using
+    /// metadata before any suffix payload is decoded. Existing archive decoding separately bounds
+    /// each expanded section. An advanced checkpoint remains a replay source, never a direct
+    /// continuation authority; publication must pass record_recovered_host after verification.
+    pub fn host_checkpoint_recovery(
+        &self,
+        source: &PersistedCheckpointRecord,
+        max_records: usize,
+        max_archive_bytes: usize,
+    ) -> Result<HostCheckpointRecovery, StorageError> {
+        if max_records == 0 || max_records > MAX_STORAGE_QUERY_PAGE {
+            return Err(host_recovery_error(format!(
+                "journal record limit must be in 1..={MAX_STORAGE_QUERY_PAGE}"
+            )));
+        }
+        if max_archive_bytes == 0 || max_archive_bytes > MAX_HOST_JOURNAL_ARCHIVE_BYTES {
+            return Err(host_recovery_error(format!(
+                "journal byte limit must be in 1..={MAX_HOST_JOURNAL_ARCHIVE_BYTES}"
+            )));
+        }
+        let connection = self.finished_connection()?;
+        if self.load_checkpoint(&source.checkpoint_id)?.as_ref() != Some(source) {
+            return Err(host_recovery_error(
+                "selected source differs from the exact retained run checkpoint",
+            ));
+        }
+        let checkpoint = source.host_checkpoint()?;
+        let start = checkpoint.journal_cut();
+        let progress = Self::finished_host_journal_progress(connection, self.run_id, start.session_id)?;
+        if progress.shutdown_sequence.is_some()
+            || start.commitment_requirement != ShutdownCommitRequirement::Durable
+            || start.last_journal_sequence > progress.durable_journal
+            || start.last_scientific_event_sequence > progress.durable_event
+            || progress.durable_journal == u64::MAX
+        {
+            return Err(host_recovery_error(
+                "source is not a live durable prefix of the selected host session",
+            ));
+        }
+        let remaining = progress.durable_journal - start.last_journal_sequence;
+        let count = usize::try_from(remaining).map_err(|_| {
+            host_recovery_error("retained journal suffix exceeds addressable record count")
+        })?;
+        if count > max_records {
+            return Err(host_recovery_error(format!(
+                "retained suffix has {count} records, exceeding the {max_records} record limit"
+            )));
+        }
+        let watermarks = self.persistence_watermarks()?;
+        if watermarks.admitted != watermarks.applied || watermarks.admitted != watermarks.durable {
+            return Err(host_recovery_error("science persistence is not completely durable"));
+        }
+        validate_host_recovery_prefix(connection, self.run_id, source, &checkpoint, progress, watermarks)?;
+        let anchor = if start.last_journal_sequence == 0 {
+            None
+        } else {
+            let metadata = load_host_recovery_metadata(
+                connection, self.run_id, start.session_id, start.last_journal_sequence, progress,
+            )?;
+            let record = load_finished_host_journal_record(
+                connection, self.run_id, start.session_id, progress, &metadata,
+            )?;
+            if record.applied.tick != checkpoint.tick() {
+                return Err(host_recovery_error("source tick differs from its exact journal boundary"));
+            }
+            Some(metadata.recovery_identity(start.session_id))
+        };
+        let rows = connection.query_with_params(
+            "SELECT archive.journal_sequence, archive.payload_version, archive.payload_digest,
+                    length(CAST(archive.payload_json AS BLOB)), ledger.scientific_event_sequence,
+                    ledger.persistence_batch_id, ledger.state
+             FROM host_journal_archive AS archive
+             JOIN host_journal_batch_ledger AS ledger
+               ON ledger.run_id = archive.run_id
+              AND ledger.host_session_id = archive.host_session_id
+              AND ledger.journal_sequence = archive.journal_sequence
+             WHERE archive.run_id = ?1 AND archive.host_session_id = ?2
+               AND archive.journal_sequence > ?3
+             ORDER BY archive.journal_sequence ASC LIMIT ?4",
+            &[
+                sqlite_run_id(self.run_id),
+                encode_journal_u64(start.session_id.get()).into(),
+                encode_journal_u64(start.last_journal_sequence).into(),
+                checked_query_limit("checkpoints.host_recovery.records", max_records)?.into(),
+            ],
+        )?;
+        if rows.len() != count {
+            return Err(host_recovery_error("retained journal suffix is incomplete"));
+        }
+        let mut payload_bytes = 0_usize;
+        let mut metadata = Vec::with_capacity(count);
+        for (index, row) in rows.iter().enumerate() {
+            let expected = start.last_journal_sequence + u64::try_from(index).map_err(|_| {
+                host_recovery_error("journal ordinal exceeds u64")
+            })? + 1;
+            let item = HostJournalPageMetadata::decode(row, start.session_id, expected, progress)?;
+            payload_bytes = payload_bytes.checked_add(item.payload_bytes).ok_or_else(|| {
+                host_recovery_error("journal byte accounting overflowed")
+            })?;
+            if payload_bytes > max_archive_bytes {
+                return Err(host_recovery_error(format!(
+                    "retained suffix exceeds the {max_archive_bytes} archive byte limit"
+                )));
+            }
+            metadata.push(item);
+        }
+        let mut records = Vec::with_capacity(count);
+        let mut archives = Vec::with_capacity(count);
+        for item in &metadata {
+            records.push(load_finished_host_journal_record(
+                connection, self.run_id, start.session_id, progress, item,
+            )?);
+            archives.push(item.recovery_identity(start.session_id));
+        }
+        let head = HostJournalCutV1 {
+            session_id: start.session_id,
+            last_journal_sequence: progress.durable_journal,
+            last_scientific_event_sequence: progress.durable_event,
+            commitment_requirement: ShutdownCommitRequirement::Durable,
+        };
+        let progress = progress.public(start.session_id);
+        let binding = Arc::new(HostRecoveryBinding {
+            run_id: self.run_id,
+            file_identity: connection.file_identity()?.ok_or_else(|| {
+                host_recovery_error("source reader cannot prove its filesystem identity")
+            })?,
+            manifest: self.run_manifest()?,
+            source: source.clone(),
+            start,
+            head,
+            progress,
+            watermarks,
+            anchor,
+            archives,
+        });
+        Ok(HostCheckpointRecovery {
+            records,
+            progress,
+            watermarks,
+            journal: HostRecoveryJournal {
+                binding,
+                state: Arc::new(Mutex::new(HostRecoveryJournalState {
+                    verified: 0,
+                    cut: start,
+                    receipts: VecDeque::new(),
+                    failure: None,
+                })),
+            },
         })
     }
 
@@ -19166,6 +19752,11 @@ impl Storage {
                         StorageReader::resolve_run_id(&validation_connection, selected_run_id)
                             .map(Some)
                     }
+                    RunOpen::RecoverHost(binding) => {
+                        validate_host_recovery_binding(&validation_connection, binding)?;
+                        StorageReader::resolve_run_id(&validation_connection, selected_run_id)
+                            .map(Some)
+                    }
                     RunOpen::Register { .. } => Ok(selected_run_id),
                 });
             let close_result = validation_connection
@@ -19298,6 +19889,7 @@ impl Storage {
                 reject_existing,
             } => storage.register_run(*manifest, reject_existing),
             RunOpen::Recover(run_id) => storage.require_run(run_id),
+            RunOpen::RecoverHost(binding) => storage.require_run(binding.run_id),
             RunOpen::RecoverSole => storage.require_run(run_id),
         };
         if let Err(error) = run_result {
@@ -26827,6 +27419,7 @@ enum StorageCommand {
         checkpoint_id: String,
         checkpoint: Box<scriptbots_runtime::HostCheckpointV1>,
         metadata: Value,
+        recovery: Option<Arc<HostRecoveryBinding>>,
         reply: xchan::Sender<Result<HostCheckpointReceipt, StorageError>>,
     },
     ConfigureCheckpointRetention {
@@ -27099,12 +27692,51 @@ impl StorageCheckpointWriter {
         checkpoint: &scriptbots_runtime::HostCheckpointV1,
         metadata: &Value,
     ) -> Result<HostCheckpointReceipt, StorageError> {
+        self.record_host_bound(checkpoint_id, checkpoint, metadata, None)
+    }
+
+    /// Publish a fully verified recovery at the unchanged original storage head.
+    ///
+    /// The worker rechecks the exact source row, file/run identity and complete retained suffix
+    /// before inserting the new checkpoint. The source is retained, and the ordinary exact-cut
+    /// continuation gate still decides whether the returned readback can resume its session.
+    pub fn record_recovered_host(
+        &self,
+        recovery: &HostCheckpointRecovery,
+        checkpoint_id: &str,
+        checkpoint: &scriptbots_runtime::HostCheckpointV1,
+        metadata: &Value,
+    ) -> Result<HostCheckpointReceipt, StorageError> {
+        recovery.ensure_verified()?;
+        if checkpoint.journal_cut() != recovery.expected_cut()
+            || checkpoint_id == recovery.source_record().checkpoint_id
+        {
+            return Err(host_recovery_error(
+                "recovered checkpoint must have a new identity at the verified journal head",
+            ));
+        }
+        self.record_host_bound(
+            checkpoint_id,
+            checkpoint,
+            metadata,
+            Some(Arc::clone(&recovery.journal.binding)),
+        )
+    }
+
+    fn record_host_bound(
+        &self,
+        checkpoint_id: &str,
+        checkpoint: &scriptbots_runtime::HostCheckpointV1,
+        metadata: &Value,
+        recovery: Option<Arc<HostRecoveryBinding>>,
+    ) -> Result<HostCheckpointReceipt, StorageError> {
         let (reply, receiver) = xchan::bounded(1);
         match self.tx.send_timeout(
             StorageCommand::RecordHostCheckpoint {
                 checkpoint_id: checkpoint_id.to_owned(),
                 checkpoint: Box::new(checkpoint.clone()),
                 metadata: metadata.clone(),
+                recovery,
                 reply,
             },
             self.enqueue,
@@ -28759,6 +29391,28 @@ impl StoragePipeline {
         )
     }
 
+    /// Reopen a verified historical owner only if its immutable source and head still match.
+    ///
+    /// The new writer lease is acquired before a read-only connection revalidates the proof.
+    /// A stale source, changed file identity, manifest, archive or durable head refuses before
+    /// opening a writable handle or performing schema/outbox recovery.
+    pub fn recover_verified_host(
+        path: &str,
+        recovery: &HostCheckpointRecovery,
+    ) -> Result<Self, StorageError> {
+        recovery.ensure_verified()?;
+        validate_durable_storage_path(path)?;
+        Self::with_target_and_deadlines_for_run(
+            StorageTarget::RecoverExisting(path.to_owned()),
+            RunOpen::RecoverHost(Arc::clone(&recovery.journal.binding)),
+            DEFAULT_TICK_BUFFER,
+            DEFAULT_AGENT_BUFFER,
+            DEFAULT_EVENT_BUFFER,
+            DEFAULT_METRIC_BUFFER,
+            StorageDeadlines::default(),
+        )
+    }
+
     /// Atomically reserve an unattributed file-backed pipeline with explicit thresholds.
     ///
     /// This constructor is reserved for non-production fixtures and embedders that explicitly do
@@ -30293,8 +30947,26 @@ fn storage_worker(
                 checkpoint_id,
                 checkpoint,
                 metadata,
+                recovery,
                 reply,
             } => {
+                if let Some(binding) = &recovery {
+                    let validation = storage.connection()
+                        .and_then(|connection| validate_host_recovery_binding(connection, binding))
+                        .and_then(|()| {
+                            if checkpoint.journal_cut() != binding.head {
+                                Err(host_recovery_error(
+                                    "reconstructed owner does not match the verified journal head",
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        });
+                    if let Err(error) = validation {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                }
                 if let Err(error) = flush_worker_storage(&mut storage, &mut state, &analytics) {
                     analytics.publish_worker_error(&error, true);
                     storage.abandon_after_error();
@@ -48169,6 +48841,7 @@ mod tests {
             checkpoint_id: "cut".to_owned(),
             checkpoint: Box::new(checkpoint.clone()),
             metadata: metadata.clone(),
+            recovery: None,
             reply,
         })?;
         // This real FIFO worker command observes the prior write after its reply was abandoned.

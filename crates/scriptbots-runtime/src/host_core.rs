@@ -4843,6 +4843,223 @@ impl HostCore {
         Ok(host)
     }
 
+    /// Rebuild a paused owner through an independently verified durable journal suffix.
+    ///
+    /// The caller must supply every suffix batch as exactly one applied command lifecycle,
+    /// in journal order. Automatic science, scheduled actions, concurrent admissions,
+    /// migration handoffs, rejected commands and shutdown are outside this recovery format.
+    /// The supplied journal must compare each generated batch with the retained source,
+    /// including its scientific and persistence payloads, before issuing a durable receipt.
+    /// Its paired persistence sink must acknowledge those receipts without writing again.
+    /// The caller must also verify complete consumption and recheck the durable source/head
+    /// under the writer lease before publishing or continuing the returned checkpoint.
+    ///
+    /// Recovery reconstructs scientific state and command authority. Historical renderer
+    /// polling, publication timing and transient pressure are not recorded in this suffix.
+    /// No elapsed wall time or automatic simulation credit is introduced during recovery.
+    #[allow(clippy::too_many_lines)]
+    pub fn recover_paused_checkpoint_tail_v1(
+        checkpoint: &HostCheckpointV1,
+        world: WorldState,
+        persistence: PersistenceAdmissionSession,
+        journal: Box<dyn JournalPort>,
+        commands: &[CommandLifecycleEvidence],
+        expected_cut: HostJournalCutV1,
+        resolver: Option<PreparedConfigPatchResolver>,
+    ) -> Result<HostCheckpointV1, HostCheckpointError> {
+        checkpoint.validate()?;
+        let source_cut = checkpoint.journal_cut();
+        let count = u64::try_from(commands.len())
+            .map_err(|_| checkpoint_error("recovery.limit", "command count overflow"))?;
+        if commands.len() > MAX_HOST_CHECKPOINT_ENTRIES
+            || source_cut.session_id != expected_cut.session_id
+            || source_cut.commitment_requirement != ShutdownCommitRequirement::Durable
+            || expected_cut.commitment_requirement != ShutdownCommitRequirement::Durable
+            || source_cut.last_journal_sequence.checked_add(count)
+                != Some(expected_cut.last_journal_sequence)
+            || expected_cut.last_scientific_event_sequence
+                < source_cut.last_scientific_event_sequence
+        {
+            return Err(checkpoint_error(
+                "recovery.cut",
+                "suffix must be a bounded, complete durable command prefix in the same session",
+            ));
+        }
+        if !checkpoint.playback().paused {
+            return Err(checkpoint_error(
+                "recovery.playback",
+                "the saved owner must be paused before manual suffix recovery",
+            ));
+        }
+        if journal.command_authority_mode() != CommandAuthorityMode::ProcessLocal {
+            return Err(checkpoint_error(
+                "recovery.authority",
+                "offline replay must apply commands against restored local authority",
+            ));
+        }
+        if !journal
+            .persistence_commit_authority()
+            .is_some_and(|authority| persistence.accepts_commit_authority(&authority))
+        {
+            return Err(checkpoint_error(
+                "recovery.persistence",
+                "recovery journal and persistence sink must share commit authority",
+            ));
+        }
+
+        // Reject unsupported traces before admitting any work. In particular, an
+        // admission observed before the previous application is concurrent ingress,
+        // whose ordering cannot be reconstructed by this serial replay driver.
+        let mut next_admission = checkpoint.state.next_admission;
+        let mut boundary = checkpoint.state.visible_boundary;
+        let mut identities = HashSet::with_capacity(commands.len());
+        for evidence in commands {
+            evidence
+                .validate()
+                .map_err(|error| checkpoint_error("recovery.lifecycle", error.to_string()))?;
+            let envelope = evidence.envelope();
+            let terminal = evidence.terminal().ok_or_else(|| {
+                checkpoint_error("recovery.lifecycle", "missing terminal application")
+            })?;
+            if evidence.admission_sequence() != Some(next_admission)
+                || evidence
+                    .transitions()
+                    .first()
+                    .map(CommandLifecycleTransition::boundary)
+                    != Some(boundary)
+                || !matches!(terminal.application(), ApplicationState::Applied(_))
+                || !identities.insert(envelope.command_id)
+            {
+                return Err(checkpoint_error(
+                    "recovery.lifecycle",
+                    "suffix requires distinct serial applied commands at their original boundaries",
+                ));
+            }
+            let supported = match &envelope.command {
+                HostCommand::Resume
+                | HostCommand::Shutdown
+                | HostCommand::Emigrate { .. }
+                | HostCommand::Immigrate { .. } => false,
+                HostCommand::UpdateSimulation(update) => update.paused != Some(false),
+                _ => true,
+            };
+            if !supported
+                || (envelope.command_id.client_namespace() == LIFECYCLE_COMMAND_NAMESPACE
+                    && *envelope
+                        != CommandEnvelope::new(
+                            envelope.command_id,
+                            HostCommand::FlushPersistence,
+                        ))
+            {
+                return Err(checkpoint_error(
+                    "recovery.command",
+                    "suffix contains an unsupported running, migration or lifecycle command",
+                ));
+            }
+            if envelope.command.requests_step()
+                && checkpoint.remaining_schedule().is_some_and(|remaining| {
+                    remaining.iter().any(|patch| patch.due_tick <= boundary.tick)
+                })
+            {
+                return Err(checkpoint_error(
+                    "recovery.schedule",
+                    "a scheduled action precedes suffix science; manual recovery cannot omit it",
+                ));
+            }
+            next_admission = next_admission.checked_next().ok_or_else(|| {
+                checkpoint_error("recovery.admission", "admission sequence exhausted")
+            })?;
+            boundary = terminal.boundary();
+        }
+
+        let now = ManualInstant::from_nanos(0);
+        let mut owner = Self::restore_host_checkpoint_v1(
+            checkpoint,
+            world,
+            persistence,
+            journal,
+            resolver,
+            now,
+        )?;
+        for evidence in commands {
+            let envelope = evidence.envelope();
+            let mut port = owner.local_port();
+            let admitted = if envelope.command_id.client_namespace() == LIFECYCLE_COMMAND_NAMESPACE {
+                owner.request_persistence_flush()?
+            } else {
+                port.submit(envelope.clone())?
+            };
+            if admitted.command_id() != envelope.command_id
+                || admitted.admission_sequence() != evidence.admission_sequence()
+                || !matches!(admitted.application(), ApplicationState::Admitted)
+            {
+                return Err(checkpoint_error(
+                    "recovery.admission",
+                    "restored command authority did not admit the original command identity",
+                ));
+            }
+            let terminal = evidence.terminal().ok_or_else(|| {
+                checkpoint_error("recovery.lifecycle", "missing terminal application")
+            })?;
+            let mut settled = false;
+            // The read-only verifier normally settles on the next drive. A fixed ceiling
+            // also bounds an incomplete or stalled adapter without introducing elapsed time.
+            for _ in 0..64 {
+                let receipt = owner.drive_with_automatic_step_limit(now, 0)?;
+                if receipt.automatic_steps_due != 0
+                    || !owner.playback.paused
+                    || owner.health.fault().is_some()
+                    || owner.lifecycle != HostLifecycle::Running
+                {
+                    return Err(checkpoint_error(
+                        "recovery.drive",
+                        "manual suffix left the paused, nonfaulted owner boundary",
+                    ));
+                }
+                let status = port.command_status(envelope.command_id)?.ok_or_else(|| {
+                    checkpoint_error("recovery.application", "replayed command lost its authority")
+                })?;
+                if matches!(status.application(), ApplicationState::Admitted) {
+                    continue;
+                }
+                if status.application() != terminal.application()
+                    || owner.applied_boundary() != terminal.boundary()
+                {
+                    return Err(checkpoint_error(
+                        "recovery.application",
+                        "replayed command differs from its recorded terminal boundary",
+                    ));
+                }
+                if status.journal() == &JournalState::Durable
+                    && owner.ensure_host_checkpoint_quiescent().is_ok()
+                {
+                    settled = true;
+                    break;
+                }
+            }
+            if !settled {
+                return Err(checkpoint_error(
+                    "recovery.journal",
+                    "replay verifier did not durably settle the original command batch",
+                ));
+            }
+        }
+        if owner.journal.continuation_cut() != Some(expected_cut) {
+            return Err(checkpoint_error(
+                "recovery.cut",
+                "verified journal did not reach the complete expected suffix boundary",
+            ));
+        }
+        let recovered = owner.capture_host_checkpoint_v1()?;
+        if recovered.journal_cut() != expected_cut {
+            return Err(checkpoint_error(
+                "recovery.cut",
+                "reconstructed owner and verified journal disagree at the recovered boundary",
+            ));
+        }
+        Ok(recovered)
+    }
+
     fn restore_checkpoint_observers(
         &mut self,
         state: &HostCheckpointStateV1,
@@ -8374,6 +8591,319 @@ mod tests {
             port.submit(CommandEnvelope::new(CommandId::new(1), HostCommand::Resume)),
             Err(HostAccessError::CommandIdCollision { .. })
         ));
+    }
+
+    struct RecoveryJournalState {
+        cut: HostJournalCutV1,
+        batches: Vec<Arc<JournalBatch>>,
+        expected: Option<VecDeque<Arc<JournalBatch>>>,
+        receipts: VecDeque<(JournalReceipt, HostJournalCutV1)>,
+        failed: bool,
+    }
+
+    struct RecoveryJournal {
+        state: Rc<RefCell<RecoveryJournalState>>,
+        authority: PersistenceCommitAuthority,
+    }
+
+    fn recovery_batches_match(actual: &JournalBatch, expected: &JournalBatch) -> bool {
+        let persistence_matches = match (actual.persistence(), expected.persistence()) {
+            (None, None) => true,
+            (Some(actual), Some(expected)) => {
+                let payload = |batch: &PersistenceBatch| {
+                    serde_json::to_vec(&(
+                        &batch.summary,
+                        batch.epoch,
+                        batch.closed,
+                        &batch.agents,
+                        &batch.births,
+                        &batch.deaths,
+                        &batch.replay_events,
+                        &batch.narrative_events,
+                        &batch.genomes,
+                    ))
+                    .unwrap()
+                };
+                actual.metrics == expected.metrics
+                    && actual.events == expected.events
+                    && payload(actual) == payload(expected)
+            }
+            _ => false,
+        };
+        actual.id() == expected.id()
+            && actual.scientific_event_sequence() == expected.scientific_event_sequence()
+            && actual.command_lifecycle() == expected.command_lifecycle()
+            && actual.scheduled_patch() == expected.scheduled_patch()
+            && actual.applied() == expected.applied()
+            && actual.scientific() == expected.scientific()
+            && persistence_matches
+    }
+
+    impl JournalPort for RecoveryJournal {
+        fn continuation_cut(&self) -> Option<HostJournalCutV1> {
+            let state = self.state.borrow();
+            (!state.failed && state.receipts.is_empty()).then_some(state.cut)
+        }
+
+        fn try_admit(&mut self, batch: &Arc<JournalBatch>) -> JournalAdmission {
+            let mut state = self.state.borrow_mut();
+            state.batches.push(Arc::clone(batch));
+            let matches = state.expected.as_mut().is_none_or(|expected| {
+                expected
+                    .pop_front()
+                    .is_some_and(|original| recovery_batches_match(batch, &original))
+            });
+            let mut cut = state.cut;
+            let receipt = if matches {
+                cut.last_journal_sequence = batch.id().sequence();
+                if let Some(sequence) = batch.scientific_event_sequence() {
+                    cut.last_scientific_event_sequence = sequence.get();
+                }
+                JournalReceiptState::Durable
+            } else {
+                state.failed = true;
+                JournalReceiptState::Failed(JournalFailure {
+                    code: "recovery_payload_mismatch".to_owned(),
+                    message: "replayed batch differs from retained owner output".to_owned(),
+                })
+            };
+            state
+                .receipts
+                .push_back((JournalReceipt::new(batch.id(), receipt), cut));
+            JournalAdmission::Accepted {
+                batch_id: batch.id(),
+            }
+        }
+
+        fn poll_receipts(&mut self, limit: usize) -> Vec<JournalReceipt> {
+            let mut state = self.state.borrow_mut();
+            let mut receipts = Vec::new();
+            for _ in 0..limit {
+                let Some((receipt, cut)) = state.receipts.pop_front() else {
+                    break;
+                };
+                if receipt.state() == &JournalReceiptState::Durable {
+                    state.cut = cut;
+                }
+                receipts.push(receipt);
+            }
+            receipts
+        }
+
+        fn command_authority_mode(&self) -> CommandAuthorityMode {
+            CommandAuthorityMode::ProcessLocal
+        }
+
+        fn persistence_commit_authority(&self) -> Option<PersistenceCommitAuthority> {
+            Some(self.authority.clone())
+        }
+    }
+
+    fn recovery_adapters(
+        world: &WorldState,
+        cut: HostJournalCutV1,
+        expected: Option<Vec<Arc<JournalBatch>>>,
+    ) -> (
+        PersistenceAdmissionSession,
+        Box<dyn JournalPort>,
+        Rc<RefCell<RecoveryJournalState>>,
+        Arc<Mutex<usize>>,
+    ) {
+        let authority = PersistenceCommitAuthority::from_owner(Arc::new(()));
+        let calls = Arc::new(Mutex::new(0));
+        let persistence = world
+            .bind_persistence(Box::new(ReceiptPersistenceSink {
+                authority: Some(authority.clone()),
+                calls: Arc::clone(&calls),
+            }))
+            .unwrap();
+        let state = Rc::new(RefCell::new(RecoveryJournalState {
+            cut,
+            batches: Vec::new(),
+            expected: expected.map(VecDeque::from),
+            receipts: VecDeque::new(),
+            failed: false,
+        }));
+        let journal = Box::new(RecoveryJournal {
+            state: Rc::clone(&state),
+            authority,
+        });
+        (persistence, journal, state, calls)
+    }
+
+    fn recovery_source(
+        schedule: Vec<ScheduledConfigPatch>,
+    ) -> (HostCore, HostCheckpointV1, Rc<RefCell<RecoveryJournalState>>) {
+        let world = continuation_world();
+        let cut = HostJournalCutV1 {
+            session_id: HostSessionId::new(0xc0a5),
+            last_journal_sequence: 0,
+            last_scientific_event_sequence: 0,
+            commitment_requirement: ShutdownCommitRequirement::Durable,
+        };
+        let (persistence, journal, state, _) = recovery_adapters(&world, cut, None);
+        let mut owner = HostCore::with_journal_and_persistence(
+            cut.session_id,
+            world,
+            options(true),
+            journal,
+            persistence,
+        )
+        .unwrap();
+        owner.install_schedule(schedule, resolve_test_schedule).unwrap();
+        let flush = owner.request_persistence_flush().unwrap();
+        settle_continuation_command(
+            &mut owner,
+            CommandEnvelope::new(flush.command_id(), HostCommand::FlushPersistence),
+            0,
+        );
+        let source = owner.capture_host_checkpoint_v1().unwrap();
+        assert_eq!(state.borrow().cut, source.journal_cut());
+        (owner, source, state)
+    }
+
+    #[test]
+    fn paused_host_tail_recovery_replays_real_commands_and_exact_persistence_once() {
+        for schedule in [
+            Vec::new(),
+            vec![scheduled(1, 2, serde_json::json!({"food_max": 0.9}))],
+        ] {
+            let (mut original, source, recorded) = recovery_source(schedule);
+            let mut config = original.world.config().clone();
+            config.food_max = 0.63;
+            let commands = [
+                HostCommand::Step,
+                HostCommand::UpdateConfig(Box::new(config)),
+                HostCommand::SpawnAgent {
+                    herbivore_tendency: 0.4,
+                },
+                HostCommand::SetSpeed(2.0),
+                HostCommand::Step,
+                HostCommand::Pause,
+            ];
+            for (index, command) in commands.into_iter().enumerate() {
+                settle_continuation_command(
+                    &mut original,
+                    CommandEnvelope::new(CommandId::new(100 + index as u128), command),
+                    100 + index as u64,
+                );
+            }
+            let flush = original.request_persistence_flush().unwrap();
+            settle_continuation_command(
+                &mut original,
+                CommandEnvelope::new(flush.command_id(), HostCommand::FlushPersistence),
+                200,
+            );
+            let expected = original.capture_host_checkpoint_v1().unwrap();
+            let suffix = recorded.borrow().batches[1..].to_vec();
+            let lifecycles = suffix
+                .iter()
+                .map(|batch| batch.command_lifecycle().unwrap().clone())
+                .collect::<Vec<_>>();
+            assert!(suffix.iter().any(|batch| batch.persistence().is_some()));
+            let world = source.restore_world(scriptbots_core::BrainRegistry::new()).unwrap();
+            let (persistence, journal, verifier, calls) =
+                recovery_adapters(&world, source.journal_cut(), Some(suffix));
+            let recovered = HostCore::recover_paused_checkpoint_tail_v1(
+                &source,
+                world,
+                persistence,
+                journal,
+                &lifecycles,
+                expected.journal_cut(),
+                Some(resolve_test_schedule),
+            )
+            .unwrap();
+            assert!(verifier.borrow().expected.as_ref().unwrap().is_empty());
+            assert!(!verifier.borrow().failed);
+            assert_eq!(*calls.lock().unwrap(), 0, "recovery must not write persistence again");
+            assert_eq!(recovered.world_checkpoint().encode().unwrap(), expected.world_checkpoint().encode().unwrap());
+            assert_eq!(recovered.journal_cut(), expected.journal_cut());
+            assert_eq!(recovered.state.revisions, expected.state.revisions);
+            assert_eq!(recovered.state.playback, expected.state.playback);
+            assert_eq!(recovered.state.next_admission, expected.state.next_admission);
+            assert_eq!(recovered.state.next_lifecycle_command_sequence, expected.state.next_lifecycle_command_sequence);
+            assert_eq!(recovered.state.persistence_last_admitted_tick, expected.state.persistence_last_admitted_tick);
+            assert_eq!(recovered.remaining_schedule(), expected.remaining_schedule());
+
+            let world = recovered.restore_world(scriptbots_core::BrainRegistry::new()).unwrap();
+            let (persistence, journal, continued, _) = recovery_adapters(&world, recovered.journal_cut(), None);
+            let mut restored = HostCore::restore_host_checkpoint_v1(
+                &recovered, world, persistence, journal, Some(resolve_test_schedule), ManualInstant::from_nanos(900),
+            ).unwrap();
+            let previous = lifecycles[0].envelope().clone();
+            let retry = restored.local_port().submit(previous).unwrap();
+            assert_eq!(retry.journal(), &JournalState::Durable);
+            assert!(matches!(retry.application(), ApplicationState::Applied(_)));
+            assert!(continued.borrow().batches.is_empty(), "retry must not create another batch");
+            let next = CommandEnvelope::new(CommandId::new(200), HostCommand::Step);
+            settle_continuation_command(&mut original, next.clone(), 900);
+            settle_continuation_command(&mut restored, next, 900);
+            assert_eq!(restored.scientific_digest_v1().unwrap(), original.scientific_digest_v1().unwrap());
+            assert!(recovery_batches_match(continued.borrow().batches.last().unwrap(), recorded.borrow().batches.last().unwrap()));
+        }
+    }
+
+    #[test]
+    fn paused_host_tail_recovery_refuses_incomplete_nonserial_and_running_suffixes() {
+        let (mut original, source, recorded) = recovery_source(Vec::new());
+        for id in [100, 101] {
+            settle_continuation_command(
+                &mut original,
+                CommandEnvelope::new(CommandId::new(id), HostCommand::Step),
+                1,
+            );
+        }
+        let expected = original.capture_host_checkpoint_v1().unwrap();
+        let suffix = recorded.borrow().batches[1..].to_vec();
+        let lifecycles = suffix.iter().map(|batch| batch.command_lifecycle().unwrap().clone()).collect::<Vec<_>>();
+        let attempt = |commands: &[CommandLifecycleEvidence], retained: Vec<Arc<JournalBatch>>| {
+            let world = source.restore_world(scriptbots_core::BrainRegistry::new()).unwrap();
+            let (persistence, journal, verifier, calls) = recovery_adapters(&world, source.journal_cut(), Some(retained));
+            let result = HostCore::recover_paused_checkpoint_tail_v1(
+                &source, world, persistence, journal, commands, expected.journal_cut(), Some(resolve_test_schedule),
+            );
+            assert!(result.is_err());
+            assert_eq!(*calls.lock().unwrap(), 0);
+            verifier
+        };
+        assert!(attempt(&lifecycles[..1], suffix.clone()).borrow().batches.is_empty());
+        let mut concurrent = lifecycles.clone();
+        let last = concurrent[1].terminal().unwrap().clone();
+        concurrent[1] = CommandLifecycleEvidence::try_new(
+            concurrent[1].envelope().clone(), concurrent[1].admission_sequence(),
+            vec![CommandLifecycleTransition::new(0, source.state.visible_boundary, ApplicationState::Admitted), last],
+        ).unwrap();
+        assert!(attempt(&concurrent, suffix.clone()).borrow().batches.is_empty());
+        for unsupported in [
+            HostCommand::Resume,
+            HostCommand::Shutdown,
+            HostCommand::Emigrate { agent_uid: AgentUid(1) },
+            HostCommand::UpdateSimulation(scriptbots_core::SimulationCommand {
+                paused: Some(false), ..scriptbots_core::SimulationCommand::default()
+            }),
+        ] {
+            let mut changed = lifecycles.clone();
+            changed[0] = CommandLifecycleEvidence::try_new(
+                CommandEnvelope::new(changed[0].envelope().command_id, unsupported),
+                changed[0].admission_sequence(), changed[0].transitions().to_vec(),
+            ).unwrap();
+            assert!(attempt(&changed, suffix.clone()).borrow().batches.is_empty());
+        }
+        // A valid lifecycle and identical scientific boundary cannot authorize altered
+        // persistence rows. Change only the retained batch's metric payload.
+        let mut altered = suffix.clone();
+        let mut batch = suffix[0].as_ref().clone();
+        let mut persistence = batch.persistence().unwrap().as_ref().clone();
+        persistence.metrics.push(scriptbots_core::MetricSample::new(
+            "test.corrupt_recovery_payload",
+            123.0,
+        ));
+        batch.persistence = Some(Arc::new(persistence));
+        altered[0] = Arc::new(batch);
+        let rejected = attempt(&lifecycles, altered);
+        assert!(rejected.borrow().failed);
+        assert_eq!(rejected.borrow().batches.len(), 1);
     }
 
     #[test]
