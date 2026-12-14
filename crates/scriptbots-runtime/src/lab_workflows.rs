@@ -16,6 +16,8 @@ use std::{
 
 /// Maximum rows in an application catalog page.
 pub const LAB_PAGE_SIZE: usize = 12;
+/// Saved-elite rows displayed beside the complete native study composer.
+pub const LAB_ARCHIVE_PAGE_SIZE: usize = 6;
 /// Maximum retained variants, independently of seed/run cardinality.
 pub const LAB_MAX_VARIANTS: usize = 64;
 /// Variant rows presented together by native frontends.
@@ -706,6 +708,13 @@ pub enum LabWorkflowRequest {
     },
     /// Read the compiled saved-study runner's admission limits.
     BranchCapabilities,
+    /// Inspect a bounded page of the selected saved scientific archive.
+    CheckpointArchive {
+        /// Exact saved source displayed by the composer.
+        checkpoint: LabCheckpoint,
+        /// Canonical archive page offset.
+        cursor: Option<String>,
+    },
     /// Explicitly admit or exactly retry one frozen saved-source study.
     CreateCheckpointBranch {
         /// Stable client retry identity.
@@ -1017,7 +1026,7 @@ pub enum LabArtifactExportState {
 }
 
 /// Retained checkpoint catalog row.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LabCheckpoint {
     /// Stable checkpoint identity.
     pub checkpoint_id: String,
@@ -1136,6 +1145,178 @@ pub enum LabCheckpointView {
     BranchDetail,
 }
 
+/// Exact archived material and saved source inspected before study admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabArchiveSelection {
+    /// Occupied behavior-space cell in the saved archive.
+    pub cell_id: u64,
+    /// Original archived individual, distinct from the new injected agent.
+    pub agent_uid: u64,
+    /// Canonical identity of the archived heritable brain material.
+    pub genome_hash: [u8; 32],
+    /// Verified complete checkpoint artifact, including scientific continuity.
+    pub source_checksum: [u8; 32],
+    /// Deterministic whole-world placement seed for the one new agent.
+    pub placement_seed: u64,
+}
+
+impl LabArchiveSelection {
+    /// Exact selected genome identity for display and durable admission evidence.
+    #[must_use]
+    pub fn genome_hex(self) -> String {
+        archive_hash_hex(&self.genome_hash)
+    }
+
+    /// Exact selected source artifact identity.
+    #[must_use]
+    pub fn source_checksum_hex(self) -> String {
+        archive_hash_hex(&self.source_checksum)
+    }
+}
+
+fn archive_hash_hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Why a verified saved source can or cannot inject an archived elite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabArchiveAvailability {
+    /// At least one occupied cell and one place below the study population limit.
+    Available,
+    /// The old raw checkpoint format does not retain the behavioral archive.
+    RawCheckpoint,
+    /// The archive was disabled at this saved cut.
+    Disabled,
+    /// The enabled saved archive has no occupied cells.
+    Empty,
+    /// No extra agent fits below the study population limit.
+    PopulationLimit,
+}
+
+impl LabArchiveAvailability {
+    /// Source-specific explanation, shown before a study is submitted.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Available => "Select one inspected elite to inject its brain genome into a new agent.",
+            Self::RawCheckpoint => "Unavailable: this raw checkpoint does not retain the behavioral archive. Save a complete checkpoint from an archive-enabled world.",
+            Self::Disabled => "Unavailable: the behavioral archive was disabled at this saved cut.",
+            Self::Empty => "Unavailable: the saved behavioral archive has no occupied cells.",
+            Self::PopulationLimit => "Unavailable: the saved population leaves no room for one injected agent under the study limit.",
+        }
+    }
+}
+
+/// Meaning of the quality and cell coordinates in one saved archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabArchiveMetadata {
+    /// Version of the saved behavioral space.
+    pub space_version: u16,
+    /// Actual quality metric used to select the saved elites.
+    pub quality_metric: String,
+    /// Capacity of the saved behavioral grid.
+    pub total_cells: u64,
+    /// Number of occupied cells in that exact saved source.
+    pub occupied_cells: usize,
+}
+
+/// One inspected saved elite; no genome payload or live-owner state is exposed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LabArchiveElite {
+    /// Saved behavioral cell identity.
+    pub cell_id: u64,
+    /// Original archived agent identity.
+    pub agent_uid: u64,
+    /// Completed scientific tick at which this elite entered the archive.
+    pub inserted_tick: u64,
+    /// Archived lineage generation.
+    pub generation: u32,
+    /// Finite saved quality under the page's disclosed metric.
+    pub quality: f32,
+    /// Registered brain family owning this genome.
+    pub brain_family: String,
+    /// Exact archived heritable material identity.
+    pub genome_hash: [u8; 32],
+}
+
+/// Bounded, source-bound archive observations from the application's worker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LabCheckpointArchive {
+    /// Complete selected source metadata, never substituted with the live world.
+    pub checkpoint: LabCheckpoint,
+    /// Verified artifact checksum, including the saved auxiliary scientific state.
+    pub source_checksum: [u8; 32],
+    /// Actual enabled archive metadata; absent for raw or disabled sources.
+    pub archive: Option<LabArchiveMetadata>,
+    /// Source-specific admission availability.
+    pub availability: LabArchiveAvailability,
+    /// Exact remaining population capacity before injecting one agent.
+    pub population_headroom: usize,
+    /// At most one native catalog page, sorted by cell identity.
+    pub items: Vec<LabArchiveElite>,
+    /// Occupied-cell offset in the saved archive.
+    pub offset: usize,
+    /// Canonical next-page offset, if another occupied cell exists.
+    pub next_cursor: Option<String>,
+}
+
+impl LabCheckpointArchive {
+    /// Validate bounded observations and all availability/identity relationships.
+    #[must_use]
+    pub fn is_valid(&self, capabilities: &LabBranchCapabilities) -> bool {
+        let total = self.archive.as_ref().map_or(0, |archive| archive.occupied_cells);
+        let metadata_valid = self.archive.as_ref().is_none_or(|archive| {
+            archive.total_cells > 0
+                && u64::try_from(archive.occupied_cells)
+                    .is_ok_and(|occupied| occupied <= archive.total_cells)
+                && matches!(archive.quality_metric.as_str(), "lifetime_intake" | "age_at_evaluation" | "offspring_count")
+        });
+        let expected = if self.archive.is_none() {
+            matches!(self.availability, LabArchiveAvailability::RawCheckpoint | LabArchiveAvailability::Disabled)
+        } else if total == 0 {
+            self.availability == LabArchiveAvailability::Empty
+        } else if self.population_headroom == 0 {
+            self.availability == LabArchiveAvailability::PopulationLimit
+        } else {
+            self.availability == LabArchiveAvailability::Available
+        };
+        checkpoint_receipt_is_bounded(&self.checkpoint)
+            && capabilities.validate().is_ok()
+            && self.population_headroom == capabilities.max_population.saturating_sub(self.checkpoint.agent_count)
+            && metadata_valid
+            && expected
+            && page_is_bounded(&self.items, self.offset, total, self.next_cursor.as_deref())
+            && self.items.len() == total.saturating_sub(self.offset).min(LAB_ARCHIVE_PAGE_SIZE)
+            && self.offset.is_multiple_of(LAB_ARCHIVE_PAGE_SIZE)
+            && self.next_cursor.as_deref().is_none_or(|cursor| {
+                archive_cursor_offset(Some(cursor)) == self.offset.checked_add(self.items.len())
+            })
+            && self.items.iter().enumerate().all(|(index, elite)| {
+                elite.quality.is_finite()
+                    && elite.inserted_tick <= self.checkpoint.tick
+                    && artifact_text_is_bounded(&elite.brain_family, 128)
+                    && self.archive.as_ref().is_some_and(|archive| elite.cell_id < archive.total_cells)
+                    && (index == 0 || self.items[index - 1].cell_id < elite.cell_id)
+            })
+    }
+
+    /// Freeze one actually observed elite, preserving exact source and material.
+    #[must_use]
+    pub fn select(&self, cell_id: u64, placement_seed: u64) -> Option<LabArchiveSelection> {
+        if self.availability != LabArchiveAvailability::Available {
+            return None;
+        }
+        self.items.iter().find(|elite| elite.cell_id == cell_id).map(|elite| LabArchiveSelection {
+            cell_id,
+            agent_uid: elite.agent_uid,
+            genome_hash: elite.genome_hash,
+            source_checksum: self.source_checksum,
+            placement_seed,
+        })
+    }
+}
+
 /// Bounded treatments shared by native frontends and the application adapter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LabBranchTreatment {
@@ -1152,10 +1333,12 @@ pub enum LabBranchTreatment {
     TemperatureStress,
     /// Set bounded sharing controls while retaining the saved partner chance.
     Cooperation,
+    /// Inject the exact inspected saved brain genome into one new agent.
+    ArchiveElite(LabArchiveSelection),
 }
 
 impl LabBranchTreatment {
-    /// Complete native treatment vocabulary.
+    /// Static presets; archive choices require inspected source-bound evidence.
     pub const ALL: [Self; 6] = [
         Self::Unchanged,
         Self::Drought,
@@ -1175,6 +1358,7 @@ impl LabBranchTreatment {
             Self::ClosedWorld => "closed-world",
             Self::TemperatureStress => "temperature-stress",
             Self::Cooperation => "cooperation",
+            Self::ArchiveElite(_) => "archive-elite",
         }
     }
 
@@ -1188,6 +1372,7 @@ impl LabBranchTreatment {
             Self::ClosedWorld => "Closed world",
             Self::TemperatureStress => "Temperature discomfort",
             Self::Cooperation => "Cooperation",
+            Self::ArchiveElite(_) => "Selected archived brain",
         }
     }
 
@@ -1211,6 +1396,9 @@ impl LabBranchTreatment {
             Self::Cooperation => {
                 "From the treatment boundary, set the donor fraction to 0.9, maximum transfer to 0.5 energy per recipient, and sharing distance to 40 world units. Transfers depend on giving behavior and are capped by the donor's current reserve fraction and recipient capacity; distance remains capped by the saved sharing radius. Keep the saved crossover partner chance. An unchanged control uses the same source."
             }
+            Self::ArchiveElite(_) => {
+                "Immediately inject one new agent with the inspected archived brain genome, fresh evaluator state and a new body, at a seeded whole-world position. Diet tendency is 0.5. The historical body, age, energy and evaluator state are not restored. An unchanged control uses the same saved source."
+            }
         }
     }
 
@@ -1223,8 +1411,15 @@ impl LabBranchTreatment {
             | Self::FoodBloom
             | Self::ClosedWorld
             | Self::TemperatureStress
-            | Self::Cooperation => 2,
+            | Self::Cooperation
+            | Self::ArchiveElite(_) => 2,
         }
+    }
+
+    /// Whether a treatment can wait while its source world evolves.
+    #[must_use]
+    pub const fn allows_delay(self) -> bool {
+        !matches!(self, Self::Unchanged | Self::ArchiveElite(_))
     }
 }
 
@@ -1302,6 +1497,14 @@ impl LabBranchDraft {
         }
         if self.treatment == LabBranchTreatment::Unchanged && self.intervention_delay_ticks != 0 {
             return Err("An unchanged future has no intervention; select an immediate delay or a treatment.".into());
+        }
+        if matches!(self.treatment, LabBranchTreatment::ArchiveElite(_)) {
+            if self.intervention_delay_ticks != 0 {
+                return Err("An inspected archived brain must be injected immediately; a delayed archive cell could contain a different elite.".into());
+            }
+            if self.checkpoint.agent_count >= capabilities.max_population {
+                return Err("The saved population leaves no headroom for one archived brain injection.".into());
+            }
         }
         if self.checkpoint.tick.checked_add(self.ticks).is_none() {
             return Err("Saved tick plus study horizon overflows the tick counter.".into());
@@ -1638,6 +1841,8 @@ pub enum LabWorkflowResponse {
     ReplayFrame(LabReplayReview),
     /// Actual saved-study runner limits.
     BranchCapabilities(LabBranchCapabilities),
+    /// Verified bounded archive catalog for one exact saved source.
+    CheckpointArchive(LabCheckpointArchive),
     /// Source-bound managed study admission receipt.
     CheckpointBranchCreated {
         /// Original client retry identity.
@@ -1794,6 +1999,12 @@ pub enum LabAction {
     SelectCheckpointBranch(String),
     /// Choose one disclosed saved-study treatment.
     BranchTreatment(LabBranchTreatment),
+    /// Inspect or page the exact saved archive before choosing an elite.
+    CheckpointArchivePage(Option<String>),
+    /// Select one occupied cell from the currently inspected archive page.
+    SelectArchiveElite(u64),
+    /// Edit the deterministic placement seed of the selected archived brain.
+    ArchivePlacementSeed(u64),
     /// Set the exact post-checkpoint horizon.
     BranchTicks(u64),
     /// Set the exact completed-tick wait before the saved-study treatment.
@@ -1903,6 +2114,9 @@ pub struct LabWorkflows {
     pub branch_capabilities: Option<LabBranchCapabilities>,
     /// Exact displayed source and choices, also retained while admission is unconfirmed.
     pub branch_draft: Option<LabBranchDraft>,
+    /// Most recent verified bounded archive page for this saved-study source.
+    pub checkpoint_archive: Option<LabCheckpointArchive>,
+    archive_cursor: Option<String>,
     /// Latest immutable saved-study admission and its receipt state.
     pub latest_branch_creation: Option<LabBranchCreation>,
     /// One bounded retained study catalog page.
@@ -1972,6 +2186,17 @@ fn artifact_cursor_offset(cursor: Option<&str>) -> Option<usize> {
             value.len() <= 20
                 && *offset > 0
                 && offset.is_multiple_of(LAB_PAGE_SIZE)
+                && offset.to_string() == value
+        })
+    })
+}
+
+fn archive_cursor_offset(cursor: Option<&str>) -> Option<usize> {
+    cursor.map_or(Some(0), |value| {
+        value.parse::<usize>().ok().filter(|offset| {
+            value.len() <= 20
+                && *offset > 0
+                && offset.is_multiple_of(LAB_ARCHIVE_PAGE_SIZE)
                 && offset.to_string() == value
         })
     })
@@ -2764,7 +2989,19 @@ impl LabWorkflows {
                     .filter(|_| self.has_unconfirmed_branch_creation())
                     .is_none_or(|creation| creation.draft == **draft)
             })
-            .is_some_and(|draft| draft.validate(capabilities).is_ok())
+            .is_some_and(|draft| {
+                draft.validate(capabilities).is_ok()
+                    && match draft.treatment {
+                        LabBranchTreatment::ArchiveElite(selection) if !self.will_retry_branch_creation() => {
+                            self.checkpoint_archive.as_ref().is_some_and(|page| {
+                                page.checkpoint == draft.checkpoint
+                                    && page.source_checksum == selection.source_checksum
+                                    && page.availability == LabArchiveAvailability::Available
+                            })
+                        }
+                        _ => true,
+                    }
+            })
     }
 
     /// Whether local unconfirmed study identity may be forgotten without a live worker.
@@ -2826,6 +3063,8 @@ impl LabWorkflows {
         self.checkpoint_view = LabCheckpointView::BranchComposer;
         self.branch_draft = Some(draft);
         self.branch_capabilities = None;
+        self.checkpoint_archive = None;
+        self.archive_cursor = None;
         self.branch_report = None;
         self.note_prior_branch_creation();
         if !self.is_busy() {
@@ -2876,6 +3115,47 @@ impl LabWorkflows {
                 .unwrap_or_else(|| "Study worker did not start.".into());
             self.branch_creation_unconfirmed(&request, &reason);
         }
+    }
+
+    fn checkpoint_archive_page(&mut self, cursor: Option<String>) {
+        if !self.allow_branch_draft_edit() {
+            return;
+        }
+        if archive_cursor_offset(cursor.as_deref()).is_none() {
+            self.set_notice("The saved archive page cursor is invalid.");
+            return;
+        }
+        let Some(draft) = &self.branch_draft else {
+            return;
+        };
+        let checkpoint = draft.checkpoint.clone();
+        self.invalidate();
+        self.archive_cursor = cursor.clone();
+        self.checkpoint_archive = None;
+        self.start(LabWorkflowRequest::CheckpointArchive { checkpoint, cursor });
+    }
+
+    fn select_archive_elite(&mut self, cell_id: u64) {
+        if !self.allow_branch_draft_edit() {
+            return;
+        }
+        let seed = self.branch_draft.as_ref().map_or(0, |draft| match draft.treatment {
+            LabBranchTreatment::ArchiveElite(selection) => selection.placement_seed,
+            _ => 0,
+        });
+        let selection = self.checkpoint_archive.as_ref().and_then(|page| {
+            self.branch_draft.as_ref().filter(|draft| draft.checkpoint == page.checkpoint)?;
+            page.select(cell_id, seed)
+        });
+        let Some(selection) = selection else {
+            self.set_notice("Select an available elite from the inspected saved-archive page.");
+            return;
+        };
+        if let Some(draft) = &mut self.branch_draft {
+            draft.treatment = LabBranchTreatment::ArchiveElite(selection);
+            draft.intervention_delay_ticks = 0;
+        }
+        self.report_branch_draft_validation();
     }
 
     fn branch_creation_unconfirmed(&mut self, request: &LabWorkflowRequest, reason: &str) {
@@ -3945,6 +4225,7 @@ impl LabWorkflows {
             }
             LabWorkflowRequest::ExperimentCapabilities => self.experiment_capabilities = None,
             LabWorkflowRequest::BranchCapabilities => self.branch_capabilities = None,
+            LabWorkflowRequest::CheckpointArchive { .. } => self.checkpoint_archive = None,
             LabWorkflowRequest::ReplayCapabilities => self.replay_capabilities = None,
             LabWorkflowRequest::ReviewReplay { .. } => self.replay_review = None,
             LabWorkflowRequest::ListArtifacts { .. } => {
@@ -4063,6 +4344,7 @@ impl LabWorkflows {
             }
             (
                 request @ (LabWorkflowRequest::BranchCapabilities
+                | LabWorkflowRequest::CheckpointArchive { .. }
                 | LabWorkflowRequest::ListCheckpointBranches { .. }
                 | LabWorkflowRequest::GetCheckpointBranch { .. }
                 | LabWorkflowRequest::CancelCheckpointBranch { .. }
@@ -4203,6 +4485,17 @@ impl LabWorkflows {
                 self.branch_capabilities = Some(capabilities);
                 true
             }
+            (LabWorkflowRequest::CheckpointArchive { checkpoint, cursor }, LabWorkflowResponse::CheckpointArchive(page))
+                if self.panel == LabPanel::Checkpoints
+                    && self.checkpoint_view == LabCheckpointView::BranchComposer
+                    && self.branch_draft.as_ref().is_some_and(|draft| draft.checkpoint == *checkpoint)
+                    && page.checkpoint == *checkpoint
+                    && cursor == &self.archive_cursor
+                    && archive_cursor_offset(cursor.as_deref()) == Some(page.offset)
+                    && self.branch_capabilities.as_ref().is_some_and(|capabilities| page.is_valid(capabilities)) => {
+                self.checkpoint_archive = Some(page);
+                true
+            }
             (LabWorkflowRequest::ListCheckpointBranches { cursor }, LabWorkflowResponse::CheckpointBranches(page)) => {
                 self.accept_branch_page(cursor.as_deref(), page)
             }
@@ -4249,6 +4542,9 @@ impl LabWorkflows {
         }
         if !accepted && matches!(request, LabWorkflowRequest::BranchCapabilities) {
             self.branch_capabilities = None;
+        }
+        if !accepted && matches!(request, LabWorkflowRequest::CheckpointArchive { .. }) {
+            self.checkpoint_archive = None;
         }
         if !accepted && matches!(request, LabWorkflowRequest::ReplayCapabilities) {
             self.replay_capabilities = None;
@@ -4590,6 +4886,8 @@ impl LabWorkflows {
         self.selected_checkpoint = None;
         self.checkpoint_view = LabCheckpointView::SavedCuts;
         self.branch_capabilities = None;
+        self.checkpoint_archive = None;
+        self.archive_cursor = None;
         self.branch_draft = self
             .latest_branch_creation
             .as_ref()
@@ -4926,9 +5224,12 @@ impl LabWorkflows {
             LabAction::BackToCheckpoints => self.back_to_checkpoints(),
             LabAction::CheckpointBranchesPage(cursor) => self.checkpoint_branches_page(cursor),
             LabAction::SelectCheckpointBranch(id) => self.select_checkpoint_branch(id),
+            LabAction::CheckpointArchivePage(cursor) => self.checkpoint_archive_page(cursor),
+            LabAction::SelectArchiveElite(cell_id) => self.select_archive_elite(cell_id),
             action @ (LabAction::BranchTreatment(_)
             | LabAction::BranchTicks(_)
             | LabAction::BranchDelay(_)
+            | LabAction::ArchivePlacementSeed(_)
             | LabAction::TreatmentPercent(_)
             | LabAction::TreatmentTick(_)
             | LabAction::FirstSeed(_)
@@ -5074,6 +5375,15 @@ impl LabWorkflows {
         match action {
             LabAction::BranchTreatment(treatment) => {
                 if self.allow_branch_draft_edit() {
+                    if let LabBranchTreatment::ArchiveElite(selection) = treatment
+                        && !self.checkpoint_archive.as_ref().is_some_and(|page| {
+                            self.branch_draft.as_ref().is_some_and(|draft| draft.checkpoint == page.checkpoint)
+                                && page.select(selection.cell_id, selection.placement_seed) == Some(*selection)
+                        })
+                    {
+                        self.set_notice("The archived brain choice must match a currently inspected saved elite.");
+                        return;
+                    }
                     if let Some(draft) = &mut self.branch_draft {
                         draft.treatment = *treatment;
                     }
@@ -5093,6 +5403,15 @@ impl LabWorkflows {
                     if let Some(draft) = &mut self.branch_draft {
                         draft.intervention_delay_ticks = *ticks;
                     }
+                    self.report_branch_draft_validation();
+                }
+            }
+            LabAction::ArchivePlacementSeed(seed) => {
+                if self.allow_branch_draft_edit()
+                    && let Some(draft) = &mut self.branch_draft
+                    && let LabBranchTreatment::ArchiveElite(selection) = &mut draft.treatment
+                {
+                    selection.placement_seed = *seed;
                     self.report_branch_draft_validation();
                 }
             }
@@ -6525,6 +6844,202 @@ mod tests {
         assert!(state.branch_capabilities.is_some());
         assert!(state.latest_branch_creation.is_none());
         state
+    }
+
+    fn archive_test_page(checkpoint: LabCheckpoint, offset: usize) -> LabCheckpointArchive {
+        let total = 7;
+        let end = (offset + LAB_ARCHIVE_PAGE_SIZE).min(total);
+        LabCheckpointArchive {
+            population_headroom: branch_test_capabilities().max_population - checkpoint.agent_count,
+            source_checksum: [0x42; 32],
+            archive: Some(LabArchiveMetadata {
+                space_version: 0,
+                quality_metric: "lifetime_intake".into(),
+                total_cells: 128,
+                occupied_cells: total,
+            }),
+            availability: LabArchiveAvailability::Available,
+            items: (offset..end).map(|index| LabArchiveElite {
+                cell_id: u64::try_from(index * 2 + 1).unwrap(),
+                agent_uid: u64::try_from(100 + index).unwrap(),
+                inserted_tick: checkpoint.tick.saturating_sub(1),
+                generation: 2,
+                quality: 2.5,
+                brain_family: "mlp".into(),
+                genome_hash: [u8::try_from(index + 1).unwrap(); 32],
+            }).collect(),
+            checkpoint,
+            offset,
+            next_cursor: (end < total).then(|| end.to_string()),
+        }
+    }
+
+    #[test]
+    fn saved_archive_pages_bind_complete_observations_and_refuse_invalid_evidence() {
+        let capabilities = branch_test_capabilities();
+        let page = archive_test_page(saved_checkpoint(), 0);
+        assert!(page.is_valid(&capabilities));
+        assert_eq!(page.items.len(), LAB_ARCHIVE_PAGE_SIZE);
+        assert_eq!(page.next_cursor.as_deref(), Some("6"));
+        assert!(page.select(13, 137).is_none(), "an unseen final-page cell is not selectable");
+        let last = archive_test_page(saved_checkpoint(), LAB_ARCHIVE_PAGE_SIZE);
+        assert!(last.is_valid(&capabilities));
+        assert_eq!(last.items.len(), 1);
+        assert!(last.next_cursor.is_none());
+        let selected = last.select(13, u64::MAX).unwrap();
+        assert_eq!(selected.agent_uid, 106);
+        assert_eq!(selected.genome_hash, [7; 32]);
+        assert_eq!(selected.source_checksum, page.source_checksum);
+        assert_eq!(selected.placement_seed, u64::MAX);
+
+        for mutation in 0..14 {
+            let mut invalid = page.clone();
+            match mutation {
+                0 => invalid.population_headroom += 1,
+                1 => invalid.items[0].quality = f32::NAN,
+                2 => invalid.items[0].inserted_tick = invalid.checkpoint.tick + 1,
+                3 => invalid.items[1].cell_id = invalid.items[0].cell_id,
+                4 => invalid.items[0].cell_id = 128,
+                5 => invalid.archive.as_mut().unwrap().quality_metric = "unknown".into(),
+                6 => invalid.availability = LabArchiveAvailability::Disabled,
+                7 => invalid.archive.as_mut().unwrap().total_cells = 0,
+                8 => { invalid.items.pop(); }
+                9 => invalid.next_cursor = Some("06".into()),
+                10 => invalid.offset = 1,
+                11 => invalid.next_cursor = None,
+                12 => invalid.items[0].brain_family.clear(),
+                _ => invalid.archive.as_mut().unwrap().occupied_cells = 129,
+            }
+            assert!(!invalid.is_valid(&capabilities), "mutation {mutation}");
+        }
+        for availability in [LabArchiveAvailability::RawCheckpoint, LabArchiveAvailability::Disabled] {
+            let unavailable = LabCheckpointArchive {
+                archive: None,
+                availability,
+                items: Vec::new(),
+                next_cursor: None,
+                ..page.clone()
+            };
+            assert!(unavailable.is_valid(&capabilities));
+            assert!(unavailable.select(1, 0).is_none());
+            assert!(unavailable.availability.description().contains("Unavailable"));
+        }
+        let mut empty = page.clone();
+        empty.archive.as_mut().unwrap().occupied_cells = 0;
+        empty.availability = LabArchiveAvailability::Empty;
+        empty.items.clear();
+        empty.next_cursor = None;
+        assert!(empty.is_valid(&capabilities));
+        assert!(empty.select(1, 0).is_none());
+
+        let full_capabilities = LabBranchCapabilities {
+            max_population: page.checkpoint.agent_count,
+            ..capabilities
+        };
+        let full = LabCheckpointArchive {
+            population_headroom: 0,
+            availability: LabArchiveAvailability::PopulationLimit,
+            ..page
+        };
+        assert!(full.is_valid(&full_capabilities));
+        assert!(full.select(1, 0).is_none());
+        let draft = LabBranchDraft {
+            treatment: LabBranchTreatment::ArchiveElite(selected),
+            ..branch_test_draft()
+        };
+        assert!(draft.validate(&full_capabilities).is_err());
+    }
+
+    #[test]
+    fn saved_archive_selection_is_immediate_source_bound_and_frozen_for_exact_retry() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let mut state = open_branch_test_composer(Arc::new(move |request| {
+            match request {
+                LabWorkflowRequest::BranchCapabilities => Ok(LabWorkflowResponse::BranchCapabilities(
+                    branch_test_capabilities(),
+                )),
+                LabWorkflowRequest::CheckpointArchive { checkpoint, cursor } => {
+                    assert_eq!(checkpoint, saved_checkpoint());
+                    let offset = cursor.as_deref().map_or(0, |value| value.parse().unwrap());
+                    Ok(LabWorkflowResponse::CheckpointArchive(archive_test_page(checkpoint, offset)))
+                }
+                request @ LabWorkflowRequest::CreateCheckpointBranch { .. } => {
+                    let mut recorded = recorded.lock().unwrap();
+                    recorded.push(request.clone());
+                    if recorded.len() == 1 {
+                        Err("admitted study response was lost".into())
+                    } else {
+                        Ok(branch_test_creation_response(&request))
+                    }
+                }
+                other => panic!("unexpected archive workflow request: {other:?}"),
+            }
+        }));
+        let original = state.branch_draft.clone();
+        state.dispatch(LabAction::SelectArchiveElite(1));
+        assert_eq!(state.branch_draft, original);
+        state.dispatch(LabAction::CheckpointArchivePage(None));
+        drain_worker(&mut state);
+        state.dispatch(LabAction::SelectArchiveElite(3));
+        state.dispatch(LabAction::ArchivePlacementSeed(u64::MAX));
+        let mut selection = state.checkpoint_archive.as_ref().unwrap().select(3, u64::MAX).unwrap();
+        assert_eq!(state.branch_draft.as_ref().unwrap().treatment, LabBranchTreatment::ArchiveElite(selection));
+        selection.agent_uid += 1;
+        state.dispatch(LabAction::BranchTreatment(LabBranchTreatment::ArchiveElite(selection)));
+        assert_ne!(state.branch_draft.as_ref().unwrap().treatment, LabBranchTreatment::ArchiveElite(selection));
+        state.dispatch(LabAction::BranchDelay(1));
+        assert!(!state.can_create_checkpoint_branch());
+        state.dispatch(LabAction::CreateCheckpointBranch);
+        assert!(requests.lock().unwrap().is_empty());
+        state.dispatch(LabAction::BranchDelay(0));
+        state.dispatch(LabAction::CheckpointArchivePage(Some("6".into())));
+        drain_worker(&mut state);
+        assert!(state.can_create_checkpoint_branch(), "paging retains an observed source-bound choice");
+        state.dispatch(LabAction::SelectArchiveElite(13));
+        state.dispatch(LabAction::ArchivePlacementSeed(137));
+        let chosen = state.branch_draft.clone().unwrap();
+        assert_eq!(chosen.intervention_tick(), Some(chosen.checkpoint.tick));
+        assert!(!chosen.treatment.allows_delay());
+        assert_eq!(chosen.treatment.branch_count(), 2);
+        assert!(chosen.treatment.description().contains("fresh evaluator state"));
+        state.dispatch(LabAction::CreateCheckpointBranch);
+        drain_worker(&mut state);
+        assert!(state.will_retry_branch_creation());
+        state.dispatch(LabAction::ArchivePlacementSeed(42));
+        state.dispatch(LabAction::CheckpointArchivePage(None));
+        state.dispatch(LabAction::SelectArchiveElite(1));
+        assert_eq!(state.branch_draft.as_ref(), Some(&chosen));
+        state.dispatch(LabAction::NewCheckpointBranch);
+        drain_worker(&mut state);
+        assert!(state.checkpoint_archive.is_none());
+        assert!(state.can_create_checkpoint_branch(), "exact retry does not require the evictable original catalog");
+        state.dispatch(LabAction::CreateCheckpointBranch);
+        drain_worker(&mut state);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+    }
+
+    #[test]
+    fn saved_archive_response_cannot_replace_the_selected_source_or_page() {
+        let mut state = open_branch_test_composer(Arc::new(|_| {
+            Ok(LabWorkflowResponse::BranchCapabilities(branch_test_capabilities()))
+        }));
+        let checkpoint = saved_checkpoint();
+        let request = LabWorkflowRequest::CheckpointArchive { checkpoint: checkpoint.clone(), cursor: None };
+        let mut changed = archive_test_page(checkpoint.clone(), 0);
+        changed.checkpoint.tick += 1;
+        state.accept_response(&request, LabWorkflowResponse::CheckpointArchive(changed));
+        assert!(state.checkpoint_archive.is_none());
+        state.accept_response(&request, LabWorkflowResponse::CheckpointArchive(
+            archive_test_page(checkpoint.clone(), 6),
+        ));
+        assert!(state.checkpoint_archive.is_none());
+        state.accept_response(&request, LabWorkflowResponse::CheckpointArchive(
+            archive_test_page(checkpoint, 0),
+        ));
+        assert!(state.checkpoint_archive.is_some());
     }
 
     fn branch_test_report() -> LabBranchReport {

@@ -1934,6 +1934,92 @@ impl SimulationView {
         section
     }
 
+    fn render_lab_saved_archive(&self, cx: &mut Context<Self>) -> Div {
+        use scriptbots_runtime::lab_workflows::{LAB_ARCHIVE_PAGE_SIZE, LabArchiveAvailability};
+
+        let state = &self.lab_workflows;
+        let editing = state.can_edit_branch_draft();
+        let Some(draft) = &state.branch_draft else {
+            return div();
+        };
+        let selected = match draft.treatment {
+            LabBranchTreatment::ArchiveElite(selection) => Some(selection),
+            _ => None,
+        };
+        let mut panel = div().flex().flex_col().gap_2()
+            .child(div().text_sm().child("Saved behavioral archive"))
+            .child(self.lab_button(
+                "lab-archive-inspect".into(),
+                "Inspect this saved archive".into(),
+                LabAction::CheckpointArchivePage(None),
+                editing,
+                cx,
+            ));
+        if let Some(page) = &state.checkpoint_archive {
+            panel = panel.child(div().text_xs().child(page.availability.description()))
+                .child(div().text_xs().child(format!("Saved population headroom: {} agents; this treatment injects one.", page.population_headroom)));
+            if let Some(archive) = &page.archive {
+                panel = panel.child(div().text_xs().child(format!(
+                    "{} occupied / {} behavior cells · space version {} · quality metric {}.",
+                    archive.occupied_cells, archive.total_cells, archive.space_version, archive.quality_metric,
+                )));
+            }
+            for elite in &page.items {
+                panel = panel.child(self.lab_button(
+                    format!("lab-archive-cell-{}", elite.cell_id),
+                    format!(
+                        "{}Cell {} · archived UID {} · {} · generation {} · inserted tick {} · quality {}",
+                        if selected.is_some_and(|selection| selection.cell_id == elite.cell_id && selection.genome_hash == elite.genome_hash) { "Selected: " } else { "" },
+                        elite.cell_id, elite.agent_uid, elite.brain_family, elite.generation, elite.inserted_tick, elite.quality,
+                    ),
+                    LabAction::SelectArchiveElite(elite.cell_id),
+                    editing && page.availability == LabArchiveAvailability::Available,
+                    cx,
+                ));
+            }
+            let previous = page.offset.saturating_sub(LAB_ARCHIVE_PAGE_SIZE);
+            panel = panel.child(div().flex().gap_2()
+                .child(self.lab_button(
+                    "lab-archive-prev".into(), "Previous saved elites".into(),
+                    LabAction::CheckpointArchivePage((previous > 0).then(|| previous.to_string())),
+                    editing && page.offset > 0, cx,
+                ))
+                .child(self.lab_button(
+                    "lab-archive-next".into(), "Next saved elites".into(),
+                    LabAction::CheckpointArchivePage(page.next_cursor.clone()),
+                    editing && page.next_cursor.is_some(), cx,
+                )));
+        } else {
+            panel = panel.child(div().text_xs().child("Inspect the selected saved cut to discover its archive, occupied cells and injection headroom."));
+        }
+        if let Some(selection) = selected {
+            panel = panel.child(div().id("lab-archive-selection")
+                .debug_selector(|| "lab-archive-selection".to_owned())
+                .flex().flex_col().text_xs()
+                .child(format!("Selected saved cell {} · archived UID {} · placement seed {}.", selection.cell_id, selection.agent_uid, selection.placement_seed))
+                .child(format!("Exact archived brain genome: {}", selection.genome_hex()))
+                .child(format!("Exact saved source checksum: {}", selection.source_checksum_hex())));
+            let mut seeds = div().flex().flex_wrap().gap_2()
+                .child(self.lab_button(
+                    "lab-archive-seed-prev".into(), "Placement seed −1".into(),
+                    LabAction::ArchivePlacementSeed(selection.placement_seed.saturating_sub(1)),
+                    editing && selection.placement_seed > 0, cx,
+                ));
+            for seed in [0, 42, 137, u64::MAX] {
+                seeds = seeds.child(self.lab_button(
+                    format!("lab-archive-seed-{seed}"), format!("Placement seed {seed}"),
+                    LabAction::ArchivePlacementSeed(seed), editing, cx,
+                ));
+            }
+            panel = panel.child(seeds.child(self.lab_button(
+                "lab-archive-seed-next".into(), "Placement seed +1".into(),
+                LabAction::ArchivePlacementSeed(selection.placement_seed.saturating_add(1)),
+                editing && selection.placement_seed < u64::MAX, cx,
+            )));
+        }
+        panel
+    }
+
     fn render_lab_branch_composer(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.lab_workflows;
         let editing = state.can_edit_branch_draft();
@@ -2034,6 +2120,7 @@ impl SimulationView {
         panel = panel
             .child(div().text_sm().child("Treatment"))
             .child(treatments)
+            .child(self.render_lab_saved_archive(cx))
             .child(div().text_xs().child(draft.treatment.description()));
         let mut horizons = div().flex().flex_wrap().gap_2().child(self.lab_button(
             "lab-branch-ticks-prev".into(),
@@ -2098,7 +2185,7 @@ impl SimulationView {
                         },
                     ),
                     LabAction::BranchDelay(delay),
-                    editing && (delay == 0 || draft.treatment != LabBranchTreatment::Unchanged),
+                    editing && (delay == 0 || draft.treatment.allows_delay()),
                     cx,
                 ));
             }
@@ -2114,7 +2201,7 @@ impl SimulationView {
                         .unwrap_or(draft.intervention_delay_ticks),
                 ),
                 editing
-                    && draft.treatment != LabBranchTreatment::Unchanged
+                    && draft.treatment.allows_delay()
                     && draft
                         .intervention_delay_ticks
                         .checked_add(1)
@@ -3647,6 +3734,29 @@ mod tests {
                         max_population: 10_000,
                     })
                 }
+                LabWorkflowRequest::CheckpointArchive { checkpoint: source, cursor } => {
+                    use scriptbots_runtime::lab_workflows::{
+                        LabArchiveAvailability, LabArchiveElite, LabArchiveMetadata, LabCheckpointArchive,
+                    };
+                    assert_eq!(source, checkpoint);
+                    assert!(cursor.is_none());
+                    LabWorkflowResponse::CheckpointArchive(LabCheckpointArchive {
+                        checkpoint: source,
+                        source_checksum: [0x42; 32],
+                        archive: Some(LabArchiveMetadata {
+                            space_version: 0, quality_metric: "lifetime_intake".into(),
+                            total_cells: 16, occupied_cells: 1,
+                        }),
+                        availability: LabArchiveAvailability::Available,
+                        population_headroom: 10_000 - checkpoint.agent_count,
+                        items: vec![LabArchiveElite {
+                            cell_id: 7, agent_uid: 11, inserted_tick: checkpoint.tick,
+                            generation: 2, quality: 1.25, brain_family: "mlp".into(),
+                            genome_hash: [0x17; 32],
+                        }],
+                        offset: 0, next_cursor: None,
+                    })
+                }
                 LabWorkflowRequest::CreateCheckpointBranch {
                     request_id,
                     session_id,
@@ -3741,6 +3851,31 @@ mod tests {
                 && state.branch_capabilities.is_some()
                 && !state.is_busy()
         });
+        click(&mut lab, "lab-archive-inspect");
+        wait(&mut lab, &|state| state.checkpoint_archive.is_some() && !state.is_busy());
+        click(&mut lab, "lab-archive-cell-7");
+        click(&mut lab, "lab-archive-seed-137");
+        context.update(|app| {
+            let draft = hud.read(app).lab_workflows.branch_draft.as_ref().unwrap();
+            let LabBranchTreatment::ArchiveElite(selection) = draft.treatment else {
+                panic!("the archive button must select the inspected source genome");
+            };
+            assert_eq!(selection.cell_id, 7);
+            assert_eq!(selection.agent_uid, 11);
+            assert_eq!(selection.genome_hash, [0x17; 32]);
+            assert_eq!(selection.source_checksum, [0x42; 32]);
+            assert_eq!(selection.placement_seed, 137);
+            assert_eq!(draft.intervention_delay_ticks, 0);
+            assert_eq!(draft.checkpoint, expected_checkpoint);
+        });
+        draw(&mut lab);
+        assert!(lab.debug_bounds("lab-archive-selection").is_some());
+        click(&mut lab, "lab-branch-delay-1");
+        context.update(|app| {
+            assert_eq!(hud.read(app).lab_workflows.branch_draft.as_ref().unwrap().intervention_delay_ticks, 0);
+        });
+        assert!(requests.lock().unwrap().is_empty(), "archive inspection and choice do not admit scientific work");
+        click(&mut lab, "lab-branch-treatment-unchanged");
         for (treatment, label) in [
             (
                 LabBranchTreatment::TemperatureStress,
@@ -3759,6 +3894,7 @@ mod tests {
                 LabBranchTreatment::ClosedWorld => "lab-branch-treatment-closed-world",
                 LabBranchTreatment::TemperatureStress => "lab-branch-treatment-temperature-stress",
                 LabBranchTreatment::Cooperation => "lab-branch-treatment-cooperation",
+                LabBranchTreatment::ArchiveElite(_) => panic!("archive choices require inspected source evidence"),
             };
             click(&mut lab, selector);
             context.update(|app| {

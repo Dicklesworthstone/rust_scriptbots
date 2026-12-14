@@ -4459,6 +4459,9 @@ pub mod renderer {
                 LabWorkflowRequest::BranchCapabilities => {
                     native_lab_branch_capabilities().map(LabWorkflowResponse::BranchCapabilities)
                 }
+                LabWorkflowRequest::CheckpointArchive { checkpoint, cursor } => control
+                    .inspect_checkpoint_archive(&checkpoint, cursor.as_deref())
+                    .map(LabWorkflowResponse::CheckpointArchive),
                 LabWorkflowRequest::CreateCheckpointBranch {
                     request_id,
                     session_id,
@@ -4863,6 +4866,9 @@ pub mod renderer {
                     reproduction_partner_chance: None,
                 }))
             }
+            LabBranchTreatment::ArchiveElite(selection) => {
+                Some(crate::control::native_archive_intervention(selection))
+            }
         };
         let idempotency_key = format!(
             "native-lab-branch-v1:{:016x}:{request_id}",
@@ -4893,14 +4899,22 @@ pub mod renderer {
             }
             Err(error) => return Err(error),
         }
-        let branch = control.create_checkpoint_branch(CheckpointBranchRequest {
+        let request = CheckpointBranchRequest {
             checkpoint_id: draft.checkpoint.checkpoint_id.clone(),
             branch_name: draft.treatment.key().into(),
             ticks: draft.ticks,
             intervention,
             intervention_delay_ticks: draft.intervention_delay_ticks,
             idempotency_key,
-        })?;
+        };
+        let branch = match draft.treatment {
+            LabBranchTreatment::ArchiveElite(selection) => control.create_checkpoint_branch_from_archive(
+                request,
+                draft.checkpoint.clone(),
+                selection,
+            ),
+            _ => control.create_checkpoint_branch(request),
+        }?;
         if control.read_snapshot()?.session_id != session_id
             || branch.branch_id != expected_branch_id
             || branch.checkpoint_id != draft.checkpoint.checkpoint_id
@@ -6779,6 +6793,216 @@ pub mod renderer {
                     assert_eq!(host.port.scientific_digest_v1().unwrap(), live_digest);
                     assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &live));
                 }
+            }
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn native_lab_saved_archive_injects_the_inspected_genome_and_retains_exact_retry() {
+            use crate::branch_study::{BranchStudyPlan, BranchStudyReport, StudyIntervention};
+            use scriptbots_runtime::lab_workflows::{
+                LabArchiveAvailability, LabBranchDraft, LabBranchTreatment,
+                LabWorkflowRequest as Request, LabWorkflowResponse as Response,
+            };
+
+            struct StopExperiments(crate::control::ControlHandle);
+            impl Drop for StopExperiments {
+                fn drop(&mut self) {
+                    let _ = self.0.data_services().shutdown_experiments();
+                }
+            }
+
+            let root = tempfile::tempdir().unwrap();
+            let mut world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+                rng_seed: Some(739),
+                world_width: 120,
+                world_height: 120,
+                food_cell_size: 20,
+                population_minimum: 0,
+                population_spawn_interval: 0,
+                persistence_interval: 0,
+                closed: true,
+                topography_enabled: false,
+                metabolism_drain: 0.0,
+                movement_drain: 0.0,
+                temperature_discomfort_rate: 0.0,
+                aging_health_decay_rate: 0.0,
+                reproduction_energy_threshold: f32::MAX,
+                archive_enabled: true,
+                archive_interval: 1,
+                archive_min_lifetime_ticks: 1,
+                ..ScriptBotsConfig::default()
+            }).unwrap();
+            let brains = crate::install_brains(&mut world, crate::BrainPreset::Mlp).unwrap();
+            let id = world.try_spawn_agent(scriptbots_core::AgentData::default()).unwrap();
+            assert!(world.bind_agent_brain(id, brains.population()[0]).unwrap());
+            world.step().unwrap();
+            world.step().unwrap();
+            assert!(world.archive().unwrap().coverage_count() > 0);
+            let host = TestHost::spawn(world);
+            let handle = host.handle().with_artifacts_dir(root.path().to_path_buf()).unwrap();
+            let _stop = StopExperiments(handle.clone());
+            let saved = handle.create_checkpoint(crate::control::CheckpointCreateRequest::default()).unwrap();
+            let (_, source_bytes) = handle.read_artifact_bytes(&saved.checkpoint_id).unwrap();
+            let checkpoint = project_lab_checkpoint(saved.clone());
+            host.wait_applied(&handle.apply_patch(serde_json::json!({"archive_enabled": false})).unwrap());
+            host.wait_applied(&handle.step().unwrap());
+            let live = handle.read_snapshot().unwrap();
+            let live_digest = host.port.scientific_digest_v1().unwrap();
+            let provider = lab_workflow_submit(handle.clone());
+            let Response::CheckpointArchive(page) = provider(Request::CheckpointArchive {
+                checkpoint: checkpoint.clone(), cursor: None,
+            }).unwrap() else { panic!("expected the actual saved archive"); };
+            assert_eq!(page.checkpoint, checkpoint);
+            assert_eq!(page.availability, LabArchiveAvailability::Available);
+            assert!(page.is_valid(&native_lab_branch_capabilities().unwrap()));
+            assert_eq!(page.source_checksum, *blake3::hash(&source_bytes).as_bytes());
+            assert_eq!(page.archive.as_ref().unwrap().quality_metric, "lifetime_intake");
+            let selection = page.select(page.items[0].cell_id, 137).unwrap();
+            let draft = LabBranchDraft {
+                checkpoint: checkpoint.clone(),
+                ticks: 1,
+                treatment: LabBranchTreatment::ArchiveElite(selection),
+                intervention_delay_ticks: 0,
+            };
+            let create = |identity: &str, draft: LabBranchDraft| Request::CreateCheckpointBranch {
+                request_id: identity.into(), session_id: live.session_id, draft,
+            };
+            let mut wrong_source = checkpoint.clone();
+            wrong_source.tick += 1;
+            assert!(provider(Request::CheckpointArchive { checkpoint: wrong_source, cursor: None }).is_err());
+            for cursor in ["0", "06", "7", "18446744073709551616"] {
+                assert!(provider(Request::CheckpointArchive {
+                    checkpoint: checkpoint.clone(), cursor: Some(cursor.into()),
+                }).is_err(), "{cursor}");
+            }
+            for mismatch in 0..4 {
+                let mut wrong = selection;
+                match mismatch {
+                    0 => wrong.agent_uid += 1,
+                    1 => wrong.genome_hash[0] ^= 1,
+                    2 => wrong.source_checksum[0] ^= 1,
+                    _ => wrong.cell_id = u64::MAX,
+                }
+                assert!(provider(create(&format!("rejected-elite-{mismatch}"), LabBranchDraft {
+                    treatment: LabBranchTreatment::ArchiveElite(wrong),
+                    ..draft.clone()
+                })).is_err(), "mismatch {mismatch}");
+            }
+            assert!(provider(create("rejected-delayed-elite", LabBranchDraft {
+                ticks: 2, intervention_delay_ticks: 1, ..draft.clone()
+            })).is_err());
+            let mut full = draft.clone();
+            full.checkpoint.agent_count = native_lab_branch_capabilities().unwrap().max_population;
+            assert!(provider(create("rejected-full-source", full)).is_err());
+            assert_eq!(handle.list_checkpoint_branches(None, None).unwrap().total, 0);
+
+            let owner = scriptbots_runtime::HostCheckpointV1::decode(&source_bytes).unwrap();
+            let registry = crate::brains::create_brain_registry_for_checkpoint(owner.world_checkpoint()).unwrap();
+            let mut oracle = owner.restore_science_projection(registry).unwrap();
+            let original_uids = oracle.agents().iter_handles().map(|id| oracle.agent_uid(id).unwrap())
+                .collect::<std::collections::BTreeSet<_>>();
+            let genome = oracle.archive().unwrap()
+                .get(scriptbots_core::CellId(selection.cell_id)).unwrap().genome.clone();
+            assert_eq!(*genome.material_hash().as_bytes(), selection.genome_hash);
+            let expected_intervention = crate::control::native_archive_intervention(selection);
+            let StudyIntervention::Core(intervention) = expected_intervention.clone() else {
+                panic!("the exact inspected-cell treatment must be a core injection");
+            };
+            oracle.enqueue_intervention(intervention).unwrap();
+            oracle.step().unwrap();
+            let newcomers = oracle.agents().iter_handles()
+                .filter(|id| !original_uids.contains(&oracle.agent_uid(*id).unwrap()))
+                .collect::<Vec<_>>();
+            assert_eq!(newcomers.len(), 1);
+            assert_eq!(oracle.agent_brain_genome(newcomers[0]), Some(&genome));
+
+            let request = create("native-selected-archive", draft.clone());
+            let Response::CheckpointBranchCreated { branch, .. } = provider(request.clone()).unwrap() else {
+                panic!("expected the managed archive study admission");
+            };
+            assert_eq!(branch.intervention_tick, Some(saved.tick));
+            let artifact = handle.get_artifact(&saved.checkpoint_id).unwrap();
+            let source_path = root.path().join(&artifact.relative_path);
+            std::fs::rename(&source_path, source_path.with_extension("preserved-original")).unwrap();
+            assert!(handle.read_artifact_bytes(&saved.checkpoint_id).is_err());
+            let Response::CheckpointBranchCreated { branch: retry, .. } = provider(request.clone()).unwrap() else {
+                panic!("expected the same retained admission after original source eviction");
+            };
+            assert_eq!(retry.branch_id, branch.branch_id);
+            let mut wrong = selection;
+            wrong.genome_hash[0] ^= 1;
+            let conflict = provider(create("native-selected-archive", LabBranchDraft {
+                treatment: LabBranchTreatment::ArchiveElite(wrong), ..draft.clone()
+            })).unwrap_err();
+            assert!(conflict.contains("different request"), "{conflict}");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let completed = loop {
+                let observed = handle.get_checkpoint_branch(&branch.branch_id).unwrap();
+                if !matches!(observed.status.as_str(), "running" | "cancelling") { break observed; }
+                assert!(std::time::Instant::now() < deadline, "study timed out: {observed:?}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            assert_eq!(completed.status, "completed", "{:?}", completed.error_reason);
+            let (_, report_bytes) = handle.read_artifact_bytes(completed.artifact_id.as_deref().unwrap()).unwrap();
+            let report: BranchStudyReport = serde_json::from_slice(&report_bytes).unwrap();
+            assert_eq!(report.branch_reports.len(), 2);
+            let treatment = report.branch_reports.iter().find(|arm| arm.branch_id == "treatment").unwrap();
+            let control = report.branch_reports.iter().find(|arm| arm.branch_id == "control").unwrap();
+            assert_eq!(treatment.final_digest, oracle.world_digest_v1().unwrap().overall);
+            assert_eq!(treatment.terminal_sample.population, control.terminal_sample.population + 1);
+            assert_eq!(treatment.command_applied_tick, Some(saved.tick));
+            let artifacts = handle.list_checkpoint_branch_artifacts(&branch.branch_id, Some(100), None).unwrap();
+            let plan_artifact = artifacts.items.iter().find(|item| item.filename == "study_plan.json").unwrap();
+            let (_, plan_bytes) = handle.read_artifact_bytes(&plan_artifact.artifact_id).unwrap();
+            let plan: BranchStudyPlan = serde_json::from_slice(&plan_bytes).unwrap();
+            assert_eq!(plan.base_seed, 739);
+            assert_eq!(plan.checkpoint_tick, saved.tick);
+            assert!(plan.config.archive_enabled);
+            assert_eq!(plan.branches[1].intervention.as_ref(), Some(&expected_intervention));
+            assert_eq!(plan.branches[1].scheduled_tick, Some(saved.tick));
+            assert_eq!(std::fs::read(plan.source_checkpoint.unwrap()).unwrap(), source_bytes);
+            let retained: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                root.path().join("branches").join(&branch.branch_id).join("definition.json"),
+            ).unwrap()).unwrap();
+            assert_eq!(retained["definition"]["native_archive_admission"]["selection"], serde_json::to_value(selection).unwrap());
+
+            handle.data_services().shutdown_experiments().unwrap();
+            let cold = host.handle().with_artifacts_dir(root.path().to_path_buf()).unwrap();
+            let Response::CheckpointBranchCreated { branch: reopened, .. } =
+                lab_workflow_submit(cold.clone())(request).unwrap() else { panic!("expected recovered exact retry"); };
+            assert_eq!(reopened.branch_id, branch.branch_id);
+            assert_eq!(reopened.status, "completed");
+            assert_eq!(cold.list_checkpoint_branches(None, None).unwrap().total, 1);
+            assert_eq!(host.port.scientific_digest_v1().unwrap(), live_digest);
+            assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &live));
+        }
+
+        #[test]
+        fn native_lab_saved_archive_discovery_explains_disabled_and_empty_sources() {
+            use scriptbots_runtime::lab_workflows::{
+                LabArchiveAvailability, LabWorkflowRequest as Request, LabWorkflowResponse as Response,
+            };
+            for enabled in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+                    rng_seed: Some(17), world_width: 120, world_height: 120, food_cell_size: 20,
+                    population_minimum: 0, population_spawn_interval: 0, persistence_interval: 0,
+                    archive_enabled: enabled, closed: true, ..ScriptBotsConfig::default()
+                }).unwrap();
+                let host = TestHost::spawn(world);
+                let handle = host.handle().with_artifacts_dir(root.path().to_path_buf()).unwrap();
+                let saved = handle.create_checkpoint(crate::control::CheckpointCreateRequest::default()).unwrap();
+                let before = host.port.scientific_digest_v1().unwrap();
+                let Response::CheckpointArchive(page) = lab_workflow_submit(handle)(Request::CheckpointArchive {
+                    checkpoint: project_lab_checkpoint(saved), cursor: None,
+                }).unwrap() else { panic!("expected saved archive capability evidence"); };
+                assert_eq!(page.availability, if enabled { LabArchiveAvailability::Empty } else { LabArchiveAvailability::Disabled });
+                assert_eq!(page.archive.is_some(), enabled);
+                assert!(page.items.is_empty());
+                assert!(page.select(0, 0).is_none());
+                assert!(page.is_valid(&native_lab_branch_capabilities().unwrap()));
+                assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
             }
         }
 

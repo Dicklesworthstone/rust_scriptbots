@@ -36,12 +36,34 @@ blobs for review/publication. Native compilation, formatting and executable
 qualification remain required; no parent bead is closed.
 
 **Inspected native archive resurrection (2026-12-14):**
-[Currently In Progress — Codex; contributions to `bd-2z0.12.2` and `bd-16g.6.3`]
+[Source implemented — Codex; contributions to `bd-2z0.12.2` and `bd-16g.6.3`;
+native executable qualification remains open]
 
-Expose saved archive cells to the native study composer and admit resurrection
-from the exact inspected elite only after verifying the saved source, cell and
-genome identity, immediate boundary and population headroom. Reuse the existing
-isolated scientific study service and preserve exact retry identity.
+The GPUI and Bevy composers inspect a selected saved archive through the existing
+application worker and page six occupied cells. Each choice discloses the saved
+quality metric, UID, generation, insertion tick, brain family and genome identity.
+Raw, disabled, empty and population-limited sources explain their unavailability.
+The live owner is not used as the discovery source.
+
+An inspected elite can seed an immediate one-agent injection against an unchanged
+control. The frozen request binds cell, archived UID, genome hash, source checksum
+and editable whole-world placement seed. The agent receives that brain genome with
+fresh evaluator state, a new body and diet tendency 0.5; historical body, age and
+energy are not restored. Delayed exact-cell selection is refused because evolution
+could replace the inspected occupant.
+
+Managed admission revalidates source bytes, elite identity and population headroom.
+Immutable admission evidence preserves exact retries after source checkpoint eviction
+and rejects changed selection evidence. Regression source covers real saved-archive
+discovery and managed execution, source/cell/hash mismatches, headroom and timing
+refusals, retained retries, shared page state and actual Bevy controls. GPUI's native
+integration case also includes archive controls. TUI archive selection remains open;
+its existing six presets remain available.
+
+Source review corrected recovery-placement and artifact-decoder errors before
+publication. The failed executor prevented syntax checks, compilation and execution
+of these regressions. These are reviewed source implementations and authored cases,
+not passed native journeys or broader scientific acceptance; no parent bead is closed.
 
 **Complete seeded study futures and retained recovery observations (2026-12-13):**
 [Source implemented — Codex; extends the paired study functionality of

@@ -2034,6 +2034,79 @@ fn previous_cursor(offset: usize) -> Option<String> {
     (offset > LAB_PAGE_SIZE).then(|| (offset - LAB_PAGE_SIZE).to_string())
 }
 
+fn saved_archive_rows(model: &LabWorkflows, rows: &mut Vec<PanelRow>) {
+    use scriptbots_runtime::lab_workflows::{LAB_ARCHIVE_PAGE_SIZE, LabArchiveAvailability};
+
+    let editing = model.can_edit_branch_draft();
+    let Some(draft) = &model.branch_draft else {
+        return;
+    };
+    let selected = match draft.treatment {
+        LabBranchTreatment::ArchiveElite(selection) => Some(selection),
+        _ => None,
+    };
+    rows.push(PanelRow::text("Saved behavioral archive"));
+    rows.push(PanelRow::workflow(
+        "Inspect this saved archive", LabAction::CheckpointArchivePage(None), editing,
+    ));
+    if let Some(page) = &model.checkpoint_archive {
+        rows.push(PanelRow::text(page.availability.description()));
+        rows.push(PanelRow::text(format!(
+            "Saved population headroom: {} agents; this treatment injects one.", page.population_headroom,
+        )));
+        if let Some(archive) = &page.archive {
+            rows.push(PanelRow::text(format!(
+                "{} occupied / {} behavior cells | space version {} | quality metric {}.",
+                archive.occupied_cells, archive.total_cells, archive.space_version, archive.quality_metric,
+            )));
+        }
+        for elite in &page.items {
+            rows.push(PanelRow::workflow(
+                format!(
+                    "{}Cell {} | archived UID {} | {} | generation {} | inserted tick {} | quality {}",
+                    if selected.is_some_and(|selection| selection.cell_id == elite.cell_id && selection.genome_hash == elite.genome_hash) { "Selected: " } else { "" },
+                    elite.cell_id, elite.agent_uid, elite.brain_family, elite.generation, elite.inserted_tick, elite.quality,
+                ),
+                LabAction::SelectArchiveElite(elite.cell_id),
+                editing && page.availability == LabArchiveAvailability::Available,
+            ));
+        }
+        let previous = page.offset.saturating_sub(LAB_ARCHIVE_PAGE_SIZE);
+        rows.push(PanelRow::workflow(
+            "Previous saved elites",
+            LabAction::CheckpointArchivePage((previous > 0).then(|| previous.to_string())),
+            editing && page.offset > 0,
+        ));
+        rows.push(PanelRow::workflow(
+            "Next saved elites", LabAction::CheckpointArchivePage(page.next_cursor.clone()),
+            editing && page.next_cursor.is_some(),
+        ));
+    } else {
+        rows.push(PanelRow::text("Inspect the selected saved cut to discover its archive, occupied cells and injection headroom."));
+    }
+    if let Some(selection) = selected {
+        rows.push(PanelRow::text(format!(
+            "Selected saved cell {} | archived UID {} | placement seed {}.",
+            selection.cell_id, selection.agent_uid, selection.placement_seed,
+        )));
+        rows.push(PanelRow::text(format!("Exact archived brain genome: {}", selection.genome_hex())));
+        rows.push(PanelRow::text(format!("Exact saved source checksum: {}", selection.source_checksum_hex())));
+        rows.push(PanelRow::workflow(
+            "Placement seed -1", LabAction::ArchivePlacementSeed(selection.placement_seed.saturating_sub(1)),
+            editing && selection.placement_seed > 0,
+        ));
+        for seed in [0, 42, 137, u64::MAX] {
+            rows.push(PanelRow::workflow(
+                format!("Placement seed {seed}"), LabAction::ArchivePlacementSeed(seed), editing,
+            ));
+        }
+        rows.push(PanelRow::workflow(
+            "Placement seed +1", LabAction::ArchivePlacementSeed(selection.placement_seed.saturating_add(1)),
+            editing && selection.placement_seed < u64::MAX,
+        ));
+    }
+}
+
 fn branch_composer_rows(
     model: &LabWorkflows,
     presentation: &LabPresentation,
@@ -2131,6 +2204,7 @@ fn branch_composer_rows(
             editing,
         ));
     }
+    saved_archive_rows(model, rows);
     rows.push(PanelRow::text(draft.treatment.description()));
     rows.push(PanelRow::text(format!(
         "Future horizon: {} ticks",
@@ -2192,7 +2266,7 @@ fn branch_composer_rows(
                     },
                 ),
                 LabAction::BranchDelay(delay),
-                editing && (delay == 0 || draft.treatment != LabBranchTreatment::Unchanged),
+                editing && (delay == 0 || draft.treatment.allows_delay()),
             ));
         }
     }
@@ -2205,7 +2279,7 @@ fn branch_composer_rows(
                 .unwrap_or(draft.intervention_delay_ticks),
         ),
         editing
-            && draft.treatment != LabBranchTreatment::Unchanged
+            && draft.treatment.allows_delay()
             && draft
                 .intervention_delay_ticks
                 .checked_add(1)
@@ -5405,6 +5479,138 @@ mod tests {
             }),
         };
         (branch, report)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn saved_archive_buttons_page_select_and_freeze_the_disclosed_brain_and_seed() {
+        use scriptbots_runtime::lab_workflows::{
+            LAB_ARCHIVE_PAGE_SIZE, LabArchiveAvailability, LabArchiveElite, LabArchiveMetadata,
+            LabCheckpointArchive,
+        };
+        let mut presentation = LabPresentation { panel: LabPanel::Checkpoints, ..default() };
+        let mut state = SnapshotState::default();
+        let mut motion = AgentMotionSettings { enabled: true };
+        presentation.receive_live(live_frame(12), &mut state, &mut motion);
+        presentation.source_changed = false;
+        let session = presentation.source.unwrap();
+        let checkpoint = study_checkpoint_fixture();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        let mut model = consumer(Some(Arc::new(move |request| {
+            Ok(match request {
+                LabWorkflowRequest::ListCheckpoints { .. } => LabWorkflowResponse::Checkpoints(
+                    LabCheckpointPage {
+                        items: vec![checkpoint.clone()], total: 1, offset: 0, next_cursor: None,
+                        retained_bytes: checkpoint.byte_size, max_bytes: 1_000_000,
+                    },
+                ),
+                LabWorkflowRequest::BranchCapabilities => LabWorkflowResponse::BranchCapabilities(
+                    LabBranchCapabilities { max_ticks: 10_000, max_population: 10_000 },
+                ),
+                LabWorkflowRequest::CheckpointArchive { checkpoint: source, cursor } => {
+                    assert_eq!(source, checkpoint);
+                    let offset = cursor.as_deref().map_or(0, |value| value.parse::<usize>().unwrap());
+                    let end = (offset + LAB_ARCHIVE_PAGE_SIZE).min(7);
+                    LabWorkflowResponse::CheckpointArchive(LabCheckpointArchive {
+                        checkpoint: source, source_checksum: [0x42; 32],
+                        archive: Some(LabArchiveMetadata {
+                            space_version: 0, quality_metric: "lifetime_intake".into(),
+                            total_cells: 128, occupied_cells: 7,
+                        }),
+                        availability: LabArchiveAvailability::Available,
+                        population_headroom: 10_000 - checkpoint.agent_count,
+                        items: (offset..end).map(|index| LabArchiveElite {
+                            cell_id: u64::try_from(index * 2 + 1).unwrap(),
+                            agent_uid: u64::try_from(100 + index).unwrap(),
+                            inserted_tick: checkpoint.tick, generation: 2, quality: 1.25,
+                            brain_family: "mlp".into(), genome_hash: [u8::try_from(index + 1).unwrap(); 32],
+                        }).collect(),
+                        offset, next_cursor: (end < 7).then(|| end.to_string()),
+                    })
+                }
+                LabWorkflowRequest::CreateCheckpointBranch { request_id, session_id, draft } => {
+                    assert_eq!(session_id, session);
+                    recorded.lock().unwrap().push((request_id, draft));
+                    return Err("admitted archive study response was lost".into());
+                }
+                other => panic!("unexpected archive UI request: {other:?}"),
+            })
+        })));
+        model.synchronize(session, LabPanel::Checkpoints);
+        let mut app = App::new();
+        app.insert_non_send_resource(model).insert_resource(presentation)
+            .insert_resource(state).insert_resource(motion)
+            .init_resource::<ButtonInput<KeyCode>>().init_resource::<CameraRig>()
+            .add_systems(Update, update);
+        let button = app.world_mut().spawn((LabRow::default(), Interaction::None)).id();
+        let press = |app: &mut App, action: LabAction| {
+            let row = panel_rows(
+                app.world().non_send_resource::<LabWorkflows>(),
+                app.world().resource::<LabPresentation>(),
+            ).into_iter().find(|row| row.action == Some(PanelAction::Workflow(action.clone())))
+                .expect("the production composer exposes this archive action");
+            let enabled = row.enabled;
+            app.world_mut().entity_mut(button).insert((
+                LabRow { index: 0, action: row.action, enabled }, Interaction::Pressed,
+            ));
+            app.update();
+            app.world_mut().entity_mut(button).insert(Interaction::None);
+            enabled
+        };
+        let wait = |app: &mut App, ready: &dyn Fn(&LabWorkflows) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                app.update();
+                let model = app.world().non_send_resource::<LabWorkflows>();
+                if !model.is_busy() && ready(model) { break; }
+                assert!(std::time::Instant::now() < deadline, "archive UI result did not arrive");
+                std::thread::yield_now();
+            }
+        };
+        wait(&mut app, &|model| model.checkpoints.is_some());
+        assert!(press(&mut app, LabAction::SelectCheckpoint("saved-study-cut".into())));
+        assert!(press(&mut app, LabAction::NewCheckpointBranch));
+        wait(&mut app, &|model| model.branch_capabilities.is_some());
+        assert!(press(&mut app, LabAction::CheckpointArchivePage(None)));
+        wait(&mut app, &|model| model.checkpoint_archive.is_some());
+        assert!(press(&mut app, LabAction::CheckpointArchivePage(Some("6".into()))));
+        wait(&mut app, &|model| model.checkpoint_archive.as_ref().is_some_and(|page| page.offset == 6));
+        assert!(press(&mut app, LabAction::SelectArchiveElite(13)));
+        assert!(press(&mut app, LabAction::ArchivePlacementSeed(u64::MAX)));
+        let rows = panel_rows(app.world().non_send_resource::<LabWorkflows>(), app.world().resource::<LabPresentation>());
+        assert!(rows.iter().any(|row| row.text == "Placement seed +1" && !row.enabled));
+        assert!(press(&mut app, LabAction::ArchivePlacementSeed(137)));
+        assert!(!press(&mut app, LabAction::BranchDelay(1)));
+        assert!(press(&mut app, LabAction::CheckpointArchivePage(None)));
+        wait(&mut app, &|model| model.checkpoint_archive.as_ref().is_some_and(|page| page.offset == 0));
+        let selected = app.world().non_send_resource::<LabWorkflows>().branch_draft.clone().unwrap();
+        let LabBranchTreatment::ArchiveElite(selection) = selected.treatment else { panic!("expected an inspected elite"); };
+        assert_eq!(selection.cell_id, 13);
+        assert_eq!(selection.agent_uid, 106);
+        assert_eq!(selection.genome_hash, [7; 32]);
+        assert_eq!(selection.placement_seed, 137);
+        assert_eq!(selected.intervention_delay_ticks, 0);
+        let rows = panel_rows(app.world().non_send_resource::<LabWorkflows>(), app.world().resource::<LabPresentation>());
+        assert!(rows.len() <= MAX_PANEL_ROWS);
+        for expected in ["7 occupied / 128", "quality metric lifetime_intake", "Saved population headroom: 9997",
+            "Selected saved cell 13", "placement seed 137", "fresh evaluator state", "Diet tendency is 0.5"]
+        {
+            assert!(rows.iter().any(|row| row.text.contains(expected)), "{expected}");
+        }
+        assert!(rows.iter().any(|row| row.text.contains(&selection.genome_hex())));
+        assert!(rows.iter().any(|row| row.text.contains(&selection.source_checksum_hex())));
+        assert!(requests.lock().unwrap().is_empty(), "inspection and seed editing do not start science");
+        assert!(press(&mut app, LabAction::CreateCheckpointBranch));
+        wait(&mut app, &|model| model.will_retry_branch_creation());
+        assert!(!press(&mut app, LabAction::ArchivePlacementSeed(42)));
+        assert!(!press(&mut app, LabAction::CheckpointArchivePage(None)));
+        assert_eq!(app.world().non_send_resource::<LabWorkflows>().branch_draft.as_ref(), Some(&selected));
+        let rows = panel_rows(app.world().non_send_resource::<LabWorkflows>(), app.world().resource::<LabPresentation>());
+        assert!(rows.len() <= MAX_PANEL_ROWS);
+        assert!(rows.iter().any(|row| row.text.contains(&selection.genome_hex())), "the full-page frozen view still fits the widget pool");
+        assert_eq!(requests.lock().unwrap()[0].1, selected);
+        assert_eq!(app.world().resource::<SnapshotState>().latest.as_ref().unwrap().tick, 12);
     }
 
     #[test]

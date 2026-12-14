@@ -2038,8 +2038,44 @@ struct CheckpointBranchDefinitionV1 {
     world_digest_v1: String,
     source_byte_size: u64,
     source_checksum_blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_archive_admission: Option<NativeArchiveAdmissionV1>,
     plan: crate::branch_study::BranchStudyPlan,
     created_at_utc: String,
+}
+
+/// Optional native observation retained with the existing immutable admission.
+/// Ordinary browser/CLI branch records retain their original serialized shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeArchiveAdmissionV1 {
+    source: scriptbots_runtime::lab_workflows::LabCheckpoint,
+    selection: scriptbots_runtime::lab_workflows::LabArchiveSelection,
+}
+
+pub(crate) fn native_archive_intervention(
+    selection: scriptbots_runtime::lab_workflows::LabArchiveSelection,
+) -> crate::branch_study::StudyIntervention {
+    crate::branch_study::StudyIntervention::Core(scriptbots_core::Intervention::SpawnFromArchive {
+        selector: scriptbots_core::map_elites::CellSelector::Explicit(vec![
+            scriptbots_core::map_elites::CellId(selection.cell_id),
+        ]),
+        placement: scriptbots_core::Placement::Seeded {
+            region: scriptbots_core::Region::All,
+            seed: selection.placement_seed,
+        },
+        headroom: Some(1),
+        herbivore_tendency: Some(0.5),
+    })
+}
+
+impl NativeArchiveAdmissionV1 {
+    fn matches_request(&self, request: &CheckpointBranchRequest) -> bool {
+        self.source.checkpoint_id == request.checkpoint_id
+            && request.intervention_delay_ticks == 0
+            && request.intervention.as_ref() == Some(&native_archive_intervention(self.selection))
+            && (self.source.agent_count as u64) < crate::branch_study::MAX_STUDY_POPULATION
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2227,6 +2263,13 @@ impl CheckpointBranchDefinitionV1 {
             || !valid_branch_digest(&self.source_checksum_blake3)
             || self.source_byte_size == 0
             || self.source_byte_size > MAX_ARTIFACT_DOWNLOAD_BYTES as u64
+            || self.native_archive_admission.as_ref().is_some_and(|admission| {
+                !admission.matches_request(&self.request)
+                    || admission.source.tick != self.source_tick
+                    || admission.source.world_digest != self.world_digest_v1
+                    || admission.source.byte_size != self.source_byte_size
+                    || admission.selection.source_checksum_hex() != self.source_checksum_blake3
+            })
             || self.created_at_utc.parse::<u64>().is_err()
             || self.plan.study_id != self.branch_id
             || self.plan.checkpoint_tick != self.source_tick
@@ -6957,9 +7000,35 @@ impl ControlHandle {
         &self,
         request: CheckpointBranchRequest,
     ) -> Result<CheckpointBranchStatusDto, ControlError> {
+        self.create_checkpoint_branch_with_archive(request, None)
+    }
+
+    /// Admit an exact inspected elite while preserving immutable source retry semantics.
+    pub(crate) fn create_checkpoint_branch_from_archive(
+        &self,
+        request: CheckpointBranchRequest,
+        source: scriptbots_runtime::lab_workflows::LabCheckpoint,
+        selection: scriptbots_runtime::lab_workflows::LabArchiveSelection,
+    ) -> Result<CheckpointBranchStatusDto, ControlError> {
+        self.create_checkpoint_branch_with_archive(
+            request,
+            Some(NativeArchiveAdmissionV1 { source, selection }),
+        )
+    }
+
+    fn create_checkpoint_branch_with_archive(
+        &self,
+        request: CheckpointBranchRequest,
+        native_archive_admission: Option<NativeArchiveAdmissionV1>,
+    ) -> Result<CheckpointBranchStatusDto, ControlError> {
         use crate::branch_study::{BranchStudyOrchestrator, BranchStudyPlan};
 
         request.validate_shape()?;
+        if native_archive_admission.as_ref().is_some_and(|admission| !admission.matches_request(&request)) {
+            return Err(ControlError::BadRequest(
+                "native archive injection must use the inspected cell, immediate timing, one agent and the disclosed placement seed".into(),
+            ));
+        }
         let payload = request.bounded_payload()?;
         let request_hash = compute_blake3(&payload);
         let branch_id = format!(
@@ -6979,6 +7048,7 @@ impl ControlHandle {
         if let Some(job) = jobs.get_mut(&branch_id) {
             if job.definition.request.idempotency_key != request.idempotency_key
                 || job.definition.request_hash != request_hash
+                || job.definition.native_archive_admission != native_archive_admission
             {
                 return Err(ControlError::Conflict(
                     "checkpoint branch idempotency key reused with a different request".to_owned(),
@@ -6995,6 +7065,20 @@ impl ControlHandle {
         }
         let checkpoint = self.verified_canvas_source(&request.checkpoint_id)?;
         let science = checkpoint.science();
+        if let Some(admission) = &native_archive_admission {
+            let bytes = checkpoint.encode()?;
+            if !matches!(&checkpoint, CatalogCheckpoint::Host(_))
+                || science.tick().0 != admission.source.tick
+                || science.agent_count() != admission.source.agent_count
+                || science.source_digest().overall != admission.source.world_digest
+                || bytes.len() as u64 != admission.source.byte_size
+                || *blake3::hash(&bytes).as_bytes() != admission.selection.source_checksum
+            {
+                return Err(ControlError::Conflict(
+                    "the inspected saved archive source changed before admission".into(),
+                ));
+            }
+        }
         crate::branch_study::validate_study_config(science.config())
             .map_err(|error| ControlError::BadRequest(error.to_string()))?;
         if science.agent_count() as u64 > crate::branch_study::MAX_STUDY_POPULATION {
@@ -7013,6 +7097,20 @@ impl ControlHandle {
             u64::from(width) * u64::from(height),
         )?;
         let world = Self::restore_catalog_world(&checkpoint)?;
+        if let Some(admission) = &native_archive_admission {
+            let selection = admission.selection;
+            let elite = world.archive().and_then(|archive| {
+                archive.get(scriptbots_core::map_elites::CellId(selection.cell_id))
+            });
+            if elite.is_none_or(|elite| {
+                elite.uid.get() != selection.agent_uid
+                    || *elite.genome.material_hash().as_bytes() != selection.genome_hash
+            }) {
+                return Err(ControlError::Conflict(
+                    "the selected saved archive cell is unavailable or its individual/genome differs from the inspected elite".into(),
+                ));
+            }
+        }
         let preset = crate::brains::checkpoint_brain_preset(science).ok_or_else(|| {
             ControlError::BadRequest(
                 "checkpoint branching requires a versioned compiled application brain preset"
@@ -7065,6 +7163,7 @@ impl ControlHandle {
             world_digest_v1: science.source_digest().overall.clone(),
             source_byte_size: source.len() as u64,
             source_checksum_blake3: compute_blake3(&source),
+            native_archive_admission,
             plan: retained_plan,
             created_at_utc: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -7524,6 +7623,98 @@ impl ControlHandle {
             ));
         }
         Ok(checkpoint)
+    }
+
+    /// Read one bounded page from an exact saved archive without touching the live owner.
+    pub(crate) fn inspect_checkpoint_archive(
+        &self,
+        expected: &scriptbots_runtime::lab_workflows::LabCheckpoint,
+        cursor: Option<&str>,
+    ) -> Result<scriptbots_runtime::lab_workflows::LabCheckpointArchive, ControlError> {
+        use scriptbots_runtime::lab_workflows::{
+            LAB_ARCHIVE_PAGE_SIZE, LabArchiveAvailability, LabArchiveElite, LabArchiveMetadata,
+            LabCheckpointArchive,
+        };
+
+        let offset = match cursor {
+            None => 0,
+            Some(value) => {
+                let offset = value.parse::<usize>().map_err(|_| {
+                    ControlError::BadRequest("invalid saved archive page cursor".into())
+                })?;
+                if value.len() > 20 || offset == 0 || !offset.is_multiple_of(LAB_ARCHIVE_PAGE_SIZE)
+                    || offset.to_string() != value
+                {
+                    return Err(ControlError::BadRequest("invalid saved archive page cursor".into()));
+                }
+                offset
+            }
+        };
+        let metadata = self.get_checkpoint(&expected.checkpoint_id)?;
+        if metadata.checkpoint_id != expected.checkpoint_id
+            || metadata.tick != expected.tick
+            || metadata.agent_count != expected.agent_count
+            || metadata.byte_size != expected.byte_size
+            || metadata.world_digest_v1 != expected.world_digest
+        {
+            return Err(ControlError::Conflict(
+                "saved archive discovery no longer matches the selected checkpoint".into(),
+            ));
+        }
+        let (artifact, bytes) = self.read_artifact_bytes(&expected.checkpoint_id)?;
+        let checkpoint = Self::decode_canvas_checkpoint(&metadata, &artifact, &bytes)?;
+        let maximum = usize::try_from(crate::branch_study::MAX_STUDY_POPULATION)
+            .map_err(|error| ControlError::BadRequest(error.to_string()))?;
+        let mut page = LabCheckpointArchive {
+            checkpoint: expected.clone(),
+            source_checksum: *blake3::hash(&bytes).as_bytes(),
+            archive: None,
+            availability: LabArchiveAvailability::RawCheckpoint,
+            population_headroom: maximum.saturating_sub(expected.agent_count),
+            items: Vec::new(),
+            offset,
+            next_cursor: None,
+        };
+        if matches!(&checkpoint, CatalogCheckpoint::Host(_)) {
+            let world = Self::restore_catalog_world(&checkpoint)?;
+            page.availability = LabArchiveAvailability::Disabled;
+            if let Some(archive) = world.archive() {
+                let occupied = archive.coverage_count();
+                page.archive = Some(LabArchiveMetadata {
+                    space_version: archive.space.version,
+                    quality_metric: archive.quality_metric.as_str().into(),
+                    total_cells: archive.total_cells(),
+                    occupied_cells: occupied,
+                });
+                page.availability = if occupied == 0 {
+                    LabArchiveAvailability::Empty
+                } else if page.population_headroom == 0 {
+                    LabArchiveAvailability::PopulationLimit
+                } else {
+                    LabArchiveAvailability::Available
+                };
+                page.items = archive.cells.iter().skip(offset).take(LAB_ARCHIVE_PAGE_SIZE).map(|(cell, entry)| {
+                    LabArchiveElite {
+                        cell_id: cell.get(),
+                        agent_uid: entry.uid.get(),
+                        inserted_tick: entry.tick_inserted.0,
+                        generation: entry.provenance.generation.0,
+                        quality: entry.quality,
+                        brain_family: entry.genome.family_id().to_string(),
+                        genome_hash: *entry.genome.material_hash().as_bytes(),
+                    }
+                }).collect();
+                let next = offset.saturating_add(page.items.len());
+                if next < occupied {
+                    page.next_cursor = Some(next.to_string());
+                }
+            }
+        }
+        let total = page.archive.as_ref().map_or(0, |archive| archive.occupied_cells);
+        if offset > 0 && offset >= total {
+            return Err(ControlError::BadRequest("saved archive page lies beyond the occupied cells".into()));
+        }
+        Ok(page)
     }
 
     fn restore_catalog_world(checkpoint: &CatalogCheckpoint) -> Result<WorldState, ControlError> {

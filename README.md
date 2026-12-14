@@ -1673,6 +1673,30 @@ and health, extinction/recovery and available first-divergence evidence. These
 outcomes describe one saved founding seed. Fresh matched-seed experiments provide
 the independent founding-seed replication.
 
+In the GPUI and Bevy saved-checkpoint composer, **Inspect this saved archive**
+reads the selected checkpoint's behavioral archive on the application worker.
+Pages show six occupied cells with their archived UID, brain family, generation,
+insertion tick and quality under the saved quality metric. The pane also shows
+archive occupancy and remaining capacity under the study population limit.
+Raw checkpoints, disabled or empty archives and a full study population have
+explicit unavailable explanations.
+
+Select an observed elite to compare an immediate injection against an unchanged
+control. Review the exact genome hash, saved-source checksum and whole-world
+placement seed before submitting. Seed controls offer explicit values and bounded
+increments. This treatment injects **one new agent carrying the archived brain
+genome**, with fresh evaluator state, a new body and diet tendency 0.5. It does not
+restore the historical body, age, energy or evaluator state. Delaying this exact
+cell selection is refused because evolution could replace that cell's occupant.
+
+Admission verifies the immutable source bytes, selected cell, archived UID,
+genome identity and population headroom again. An admitted study retains that
+selection independently of later source-checkpoint eviction; an exact retry uses
+the existing request, while changed selection evidence is refused. Browsing or
+running this isolated study does not rewind or mutate the live owner. The TUI
+continues to offer its existing treatment presets; saved-elite inspection is
+available through GPUI and Bevy.
+
 From either **Experiments** or **Saved checkpoints**, open **Artifacts / export**
 to browse the application's retained artifacts in pages of twelve. Select a file
 to inspect its source path, creation time, byte count, BLAKE3 and SHA-256 checksums.
