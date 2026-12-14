@@ -2080,6 +2080,160 @@ fn host_checkpoint_continuation_refuses_foreign_build_without_writing() {
     assert!(!stdout_text(&output).contains("\"status\":\"handed_off\""));
 }
 
+/// Rebuild an old paused cut through the actual retained journal, then append in the same run.
+#[test]
+fn mock_free_host_checkpoint_journal_tail_recovery_e2e() {
+    let artifact_root = env::var_os("SCRIPTBOTS_TEST_ARTIFACT_ROOT")
+        .map_or_else(env::temp_dir, std::path::PathBuf::from);
+    fs::create_dir_all(&artifact_root).expect("create external host tail recovery root");
+    let directory = tempfile::Builder::new()
+        .prefix("host-journal-tail-recovery-")
+        .tempdir_in(artifact_root)
+        .expect("unique retained recovery proof")
+        .keep();
+    eprintln!("host tail recovery evidence retained at {}", directory.display());
+    let database = directory.join("recovered.sqlite");
+    let baseline = directory.join("latest-cut.sqlite");
+    let corrupt = directory.join("corrupt.sqlite");
+    let source_output = produce_host_handoff(
+        &directory, "source", &database, 1, "tail-source", "0.0005", "mlp",
+    );
+    assert!(source_output.status.success(), "{}", stderr_text(&source_output));
+    let source_report = host_cli_report(&source_output, "scriptbots.host-checkpoint-handoff.v1");
+    let source_record = assert_host_handoff_readback(&database, &source_report, 1);
+    let advanced_output =
+        continue_host_handoff(&directory, "advance", &database, "tail-source", 2, "mlp");
+    assert!(advanced_output.status.success(), "{}", stderr_text(&advanced_output));
+    let advanced_report =
+        host_cli_report(&advanced_output, "scriptbots.host-checkpoint-handoff.v1");
+    let advanced_record = assert_host_handoff_readback(&database, &advanced_report, 3);
+    copy_closed_host_database(&database, &baseline);
+    copy_closed_host_database(&database, &corrupt);
+
+    // Opt-in recovery must not weaken the existing exact-cut continuation gate.
+    let before = host_database_prefix(&database);
+    let stale = continue_host_handoff(
+        &directory, "exact-cut-refusal", &database, "tail-source", 1, "mlp",
+    );
+    assert!(!stale.status.success());
+    assert_eq!(host_database_prefix(&database), before);
+
+    // Damage only an independent closed copy's suffix. Refusal must precede writable open.
+    let connection = Connection::open_existing(corrupt.to_str().expect("UTF-8 corrupt copy"))
+        .expect("open independent negative artifact");
+    let source_sequence = source_record
+        .host_checkpoint()
+        .expect("source host")
+        .journal_cut()
+        .last_journal_sequence;
+    assert!(
+        connection
+            .execute_with_params(
+                "UPDATE host_journal_archive SET payload_json = '{}' WHERE journal_sequence > ?1",
+                &[format!("{source_sequence:016x}").into()],
+            )
+            .expect("damage only the negative copy's committed suffix")
+            > 0
+    );
+    connection.close().expect("close negative artifact");
+    let recorded_files = || {
+        fs::read_dir(&directory)
+            .expect("list retained negative database and companions")
+            .map(|entry| entry.expect("retained directory entry"))
+            .filter(|entry| {
+                entry.file_name().to_string_lossy().starts_with("corrupt.sqlite")
+                    && entry.file_type().expect("retained file type").is_file()
+            })
+            .map(|entry| {
+                (entry.file_name(), fs::read(entry.path()).expect("retained database bytes"))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before_files = recorded_files();
+    assert!(before_files.contains_key(&OsString::from("corrupt.sqlite")));
+    let mut corrupt_command = host_continuation_command(&corrupt, "tail-source", 1);
+    corrupt_command.args(["--recover-host-tail", "--brain", "mlp"]);
+    let corrupt_output = retained_host_output(&directory, "corrupt-refusal", &mut corrupt_command);
+    assert!(!corrupt_output.status.success());
+    assert_eq!(recorded_files(), before_files);
+    let refusal = strip_ansi(&format!(
+        "{}{}", stdout_text(&corrupt_output), stderr_text(&corrupt_output)
+    ));
+    assert!(
+        refusal.contains("tail-source") && refusal.contains("host_journal_archive"),
+        "recovery refusal must identify the old artifact and failed proof: {refusal}"
+    );
+    assert!(!stdout_text(&corrupt_output).contains("\"status\":\"handed_off\""));
+
+    let mut latest_id = advanced_record.checkpoint_id;
+    for (recovery_count, final_tick) in [(1, 4), (2, 5)] {
+        let expected_output = continue_host_handoff(
+            &directory, &format!("latest-{final_tick}"), &baseline, &latest_id, 1, "mlp",
+        );
+        assert!(expected_output.status.success(), "{}", stderr_text(&expected_output));
+        let expected_report =
+            host_cli_report(&expected_output, "scriptbots.host-checkpoint-handoff.v1");
+        let expected_record = assert_host_handoff_readback(&baseline, &expected_report, final_tick);
+        let mut command = host_continuation_command(&database, "tail-source", 1);
+        command.args(["--recover-host-tail", "--brain", "mlp"]);
+        let recovered_output =
+            retained_host_output(&directory, &format!("recovered-{final_tick}"), &mut command);
+        assert!(recovered_output.status.success(), "{}", stderr_text(&recovered_output));
+        // Includes real replayed transitions, all under the original explicit science budget.
+        assert_host_science_pool(&recovered_output, final_tick - 1);
+        let recovered_report =
+            host_cli_report(&recovered_output, "scriptbots.host-checkpoint-handoff.v1");
+        let recovered_record =
+            assert_host_handoff_readback(&database, &recovered_report, final_tick);
+        assert_eq!(recovered_report["session_id"], source_report["session_id"]);
+        assert_eq!(recovered_report["run_id"], source_report["run_id"]);
+        assert_eq!(recovered_report["metadata"]["recovered_from_checkpoint"], "tail-source");
+        assert_eq!(recovered_report["metadata"]["recovery_source_tick"], 1);
+        assert_eq!(recovered_report["metadata"]["source_tick"], final_tick - 1);
+        assert_eq!(recovered_report["metadata"]["requested_steps"], 1);
+        assert!(recovered_report["metadata"]["verified_journal_batches"].as_u64().unwrap() > 0);
+        assert_eq!(
+            recovered_report["metadata"]["historical_presentation_cadence_recovered"], false
+        );
+        let expected_host = expected_record.host_checkpoint().expect("ordinary latest-cut owner");
+        let recovered_host = recovered_record.host_checkpoint().expect("recovered old-cut owner");
+        assert_eq!(
+            recovered_host.world_checkpoint().source_digest(),
+            expected_host.world_checkpoint().source_digest()
+        );
+        assert_eq!(recovered_host.step_traces(), expected_host.step_traces());
+        assert_eq!(recovered_host.journal_cut(), expected_host.journal_cut());
+        let expected_prefix = host_database_prefix(&baseline);
+        let recovered_prefix = host_database_prefix(&database);
+        for field in ["ticks", "watermarks", "replay", "journal"] {
+            assert_eq!(recovered_prefix[field], expected_prefix[field], "retained {field}");
+        }
+        for table in [
+            "tick_summaries", "agents", "metrics", "replay_events", "host_journal_archive",
+            "host_journal_batch_ledger", "host_command_records",
+        ] {
+            assert_eq!(
+                recovered_prefix["row_counts"][table], expected_prefix["row_counts"][table],
+                "recovery must not duplicate or rewind retained {table}"
+            );
+        }
+        assert_eq!(
+            recovered_prefix["row_counts"]["checkpoints"].as_u64().unwrap(),
+            expected_prefix["row_counts"]["checkpoints"].as_u64().unwrap() + recovery_count,
+            "each successful replay publishes exactly one additional recovered owner cut"
+        );
+        let reader = StorageReader::open(database.to_str().expect("UTF-8 recovered database"))
+            .expect("read original artifact after repeated recovery");
+        assert_eq!(
+            reader.load_checkpoint("tail-source").expect("retained source row"),
+            Some(source_record.clone()),
+            "recovery must preserve the exact original artifact"
+        );
+        reader.close().expect("close recovered artifact reader");
+        latest_id = expected_record.checkpoint_id;
+    }
+}
+
 /// Exercise the production full-host handoff and same-session continuation with real SQL.
 /// Every database and subprocess stream remains beneath the unique external proof directory.
 #[test]

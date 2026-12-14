@@ -9816,6 +9816,22 @@ These become separate implementation beads for terrain, camera/input, HUD, and c
 #### 4.1 command/event journal and product checkpoint integration
 
 [Source implemented and independently reviewed — Codex, 2026-12-13,
+`bd-2z0.5.13`: bounded paused-owner journal-tail recovery re-executes serial
+applied command lifecycles through the real owner and verifies complete canonical
+archives, including normalized scientific persistence. A finished reader bounds
+the complete suffix; a new writer lease rechecks source, file, manifest, archives
+and science/journal heads before writable startup. The worker checks again before
+publishing the recovered cut, which still passes the original exact-cut continuation
+gate. `--recover-host-tail` adds new steps after the recovered head, retains original
+artifacts and reports the original/recovered cuts separately. Automatic playback,
+migration, shutdown, rejected/concurrent lifecycles, due scheduled suffix actions
+and incomplete histories remain refusals; historical presentation cadence is outside
+the recovery claim. Owner and real CLI regression source covers repeated continuation
+equivalence and corrupt-suffix refusal. Native acceptance remains open: the DSR
+dependency fetch stopped before compilation under resource pressure, and the later
+scoped formatter receipt failed because the pinned toolchain became unavailable.]
+
+[Source implemented and independently reviewed — Codex, 2026-12-13,
 `bd-2z0.5.13`: same-run continuation validates the retained manifest projection,
 complete matching clean-source executable identity and actual restored RNG root
 before writable recovery. The handoff report applies the same prerequisites.

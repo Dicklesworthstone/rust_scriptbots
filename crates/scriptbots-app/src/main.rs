@@ -2608,11 +2608,13 @@ fn continue_host_checkpoint_cli(
         .continue_ticks
         .context("--continue-ticks is required")?
         .get();
-    let reader = match cli.continue_host_run_id {
-        Some(run_id) => StorageReader::open_for_run(path, run_id),
-        None => StorageReader::open(path),
+    let reader = match (cli.continue_host_run_id, cli.recover_host_tail) {
+        (Some(run_id), true) => StorageReader::open_finished_for_run(path, run_id),
+        (None, true) => StorageReader::open_finished(path),
+        (Some(run_id), false) => StorageReader::open_for_run(path, run_id),
+        (None, false) => StorageReader::open(path),
     }
-    .with_context(|| format!("failed to read host continuation database {path} (use --continue-host-run-id for a multi-run database)"))?;
+    .with_context(|| format!("failed to read host continuation database {path} for checkpoint {checkpoint_id} (use --continue-host-run-id for a multi-run database)"))?;
     let run_id = reader.run_id();
     let record = reader
         .load_checkpoint(checkpoint_id)
@@ -2633,7 +2635,6 @@ fn continue_host_checkpoint_cli(
         manifest.identity.run_id == run_id,
         "host checkpoint {checkpoint_id} launch provenance belongs to a different run"
     );
-    reader.close()?;
     configure_simulation_parallelism(
         manifest
             .thread_policy
@@ -2647,11 +2648,66 @@ fn continue_host_checkpoint_cli(
         &scriptbots_app::BuildProvenanceV0::current(),
     )
     .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused world reconstruction"))?;
-    let mut pipeline = StoragePipeline::recover_existing_run(path, run_id)
+    let (checkpoint, world, recovery) = if cli.recover_host_tail {
+        let (recovered, recovery) =
+            recover_recorded_host_tail(&reader, &record, &checkpoint, world)
+                .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused committed tail recovery"))?;
+        let world = prepare_recorded_host_continuation(
+            &recovered,
+            requested_brain,
+            &manifest,
+            &scriptbots_app::BuildProvenanceV0::current(),
+        )
+        .context("verified host tail could not reconstruct its final continuation boundary")?;
+        (recovered, world, Some(recovery))
+    } else {
+        (checkpoint, world, None)
+    };
+    let continuation_tick = checkpoint.tick().0;
+    let final_tick = continuation_tick
+        .checked_add(ticks)
+        .context("recovered host continuation tick limit overflowed")?;
+    let recovered_batches = recovery.as_ref().map_or(0, |proof| proof.records.len());
+    let continuation_checkpoint_id = if recovered_batches == 0 {
+        checkpoint_id.to_owned()
+    } else {
+        format!(
+            "host-{:016x}-recovered-j{}",
+            checkpoint.session_id().get(),
+            checkpoint.journal_cut().last_journal_sequence,
+        )
+    };
+    // The finished reader holds the immutable lease through replay and final-world validation.
+    // A new writer lease revalidates the proof before writable open or outbox recovery.
+    // The connection owner checks it again before recording the recovered cut.
+    reader.close()?;
+    let mut pipeline = match recovery.as_ref() {
+        Some(proof) => StoragePipeline::recover_verified_host(path, proof),
+        None => StoragePipeline::recover_existing_run(path, run_id),
+    }
         .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused leased run recovery"))?;
     let prepared = (|| -> Result<HostThread> {
+        let continuation_record = match recovery.as_ref() {
+            Some(proof) if recovered_batches != 0 => pipeline
+                .checkpoint_writer()
+                .record_recovered_host(
+                    proof,
+                    &continuation_checkpoint_id,
+                    &checkpoint,
+                    &serde_json::json!({
+                        "recovered_from_checkpoint": checkpoint_id,
+                        "recovery_source_tick": source_tick,
+                        "verified_journal_batches": recovered_batches,
+                        "recovery_scope": "paused_serial_command_science_journal",
+                        "historical_presentation_cadence_recovered": false,
+                    }),
+                )
+                .context("recovered host cut no longer matches the leased stored history")?
+                .record,
+            _ => record.clone(),
+        };
         let journal = pipeline
-            .continue_journal_port(&record, Default::default())
+            .continue_journal_port(&continuation_record, Default::default())
             .with_context(|| format!("host checkpoint {checkpoint_id} at source tick {source_tick} in {path} refused the exact stored journal/science cut"))?;
         let persistence = world
             .bind_persistence(Box::new(pipeline.sink()))
@@ -2677,17 +2733,76 @@ fn continue_host_checkpoint_cli(
     let next_id = format!(
         "host-{:016x}-t{}",
         host.port().session_id().get(),
-        source_tick + ticks
+        final_tick
     );
-    finish_checkpoint_handoff(
-        host,
-        pipeline,
-        &next_id,
-        serde_json::json!({
-            "continued_from_checkpoint": checkpoint_id, "source_tick": source_tick,
-            "requested_steps": ticks,
-        }),
+    let mut continuation_metadata = serde_json::json!({
+        "continued_from_checkpoint": continuation_checkpoint_id,
+        "source_tick": continuation_tick,
+        "requested_steps": ticks,
+    });
+    if cli.recover_host_tail {
+        continuation_metadata["recovered_from_checkpoint"] = serde_json::json!(checkpoint_id);
+        continuation_metadata["recovery_source_tick"] = serde_json::json!(source_tick);
+        continuation_metadata["verified_journal_batches"] = serde_json::json!(recovered_batches);
+        continuation_metadata["recovery_scope"] =
+            serde_json::json!("paused_serial_command_science_journal");
+        continuation_metadata["historical_presentation_cadence_recovered"] =
+            serde_json::json!(false);
+    }
+    finish_checkpoint_handoff(host, pipeline, &next_id, continuation_metadata)
+}
+
+fn recover_recorded_host_tail(
+    reader: &StorageReader,
+    record: &scriptbots_storage::PersistedCheckpointRecord,
+    checkpoint: &scriptbots_runtime::HostCheckpointV1,
+    world: WorldState,
+) -> Result<(
+    scriptbots_runtime::HostCheckpointV1,
+    scriptbots_storage::HostCheckpointRecovery,
+)> {
+    // These bound retained proof work; a larger history is refused, never truncated.
+    const MAX_RECORDS: usize = 4_096;
+    const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+    let recovery = reader.host_checkpoint_recovery(record, MAX_RECORDS, MAX_ARCHIVE_BYTES)?;
+    let commands = recovery
+        .records
+        .iter()
+        .map(|entry| {
+            ensure!(
+                entry.scheduled_patch.is_none(),
+                "journal {} contains a scheduled owner action unsupported by paused tail recovery",
+                entry.batch_id.sequence(),
+            );
+            entry.command_lifecycle.clone().with_context(|| {
+                format!(
+                    "journal {} has no serial command lifecycle; automatic playback tail recovery is unsupported",
+                    entry.batch_id.sequence(),
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let persistence = world.bind_persistence(Box::new(recovery.persistence()))?;
+    let recovered = scriptbots_runtime::HostCore::recover_paused_checkpoint_tail_v1(
+        checkpoint,
+        world,
+        persistence,
+        Box::new(recovery.journal()),
+        &commands,
+        recovery.expected_cut(),
+        checkpoint.has_schedule().then_some(
+            scriptbots_app::resolve_scheduled_config_patch
+                as scriptbots_runtime::PreparedConfigPatchResolver,
+        ),
     )
+    .with_context(|| {
+        recovery.ensure_verified().map_or_else(
+            |error| format!("host tail replay did not verify the stored archive: {error}"),
+            |()| "host tail replay did not finish at a resumable owner boundary".to_owned(),
+        )
+    })?;
+    recovery.ensure_verified()?;
+    Ok((recovered, recovery))
 }
 
 fn host_continuation_manifest(
@@ -5453,6 +5568,10 @@ struct AppCli {
     /// Explicit science steps after restoring the host; the owner hands off again at the resulting cut.
     #[arg(long, value_name = "TICKS", requires = "continue_host_db")]
     continue_ticks: Option<std::num::NonZeroU64>,
+    /// Verify and recover a supported paused-owner journal tail before taking additional steps.
+    /// Automatic playback, migrations, incomplete commitment and unsupported history are refused.
+    #[arg(long, requires = "continue_host_db")]
+    recover_host_tail: bool,
     /// Compare complete chronological traces and final science state from two settled host artifacts.
     #[arg(long, value_name = "FILE", requires_all = ["compare_host_checkpoint_id", "host_candidate_db", "host_candidate_checkpoint_id"],
         conflicts_with_all = [
@@ -10180,6 +10299,18 @@ mod tests {
             assert_eq!(
                 continued.continue_ticks.map(std::num::NonZeroU64::get),
                 Some(5)
+            );
+            assert!(!continued.recover_host_tail);
+            let mut recovery = continuation.to_vec();
+            recovery.push("--recover-host-tail");
+            assert!(
+                AppCli::try_parse_from(recovery)
+                    .expect("bounded committed tail recovery is an explicit continuation option")
+                    .recover_host_tail
+            );
+            assert!(
+                AppCli::try_parse_from(["scriptbots-app", "--recover-host-tail"]).is_err(),
+                "tail recovery requires a named database, source checkpoint and positive step budget"
             );
             for competing in [
                 vec!["--profile-steps", "1"],

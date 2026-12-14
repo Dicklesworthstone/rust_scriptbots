@@ -803,6 +803,12 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
    `--continue-host-run-id RUN_ID`. The JSON result names the new checkpoint and
    observed admitted/applied/durable watermarks. Configuration overrides and frontend
    options are refused.
+ - `--recover-host-tail`: with `--continue-host-db`, recover a supported committed journal
+   suffix beyond the named paused checkpoint before advancing `--continue-ticks` additional
+   ticks. The complete suffix must fit 4,096 records and 64 MiB. Recovery replays serial
+   applied commands through the owner and verifies every regenerated canonical archive,
+   including its scientific persistence rows, before writable continuation. Unsupported or
+   incomplete histories are refused; ordinary exact-cut continuation remains the default.
  - `--compare-host-db EXPECTED --compare-host-checkpoint-id ID --host-candidate-db ACTUAL
    --host-candidate-checkpoint-id ID`: compare two settled full-host artifacts at the same
    tick. Requires complete retained tick-one-to-boundary stage traces and covered brain
@@ -1042,6 +1048,40 @@ restored RNG-root binding run before writable recovery. The handoff report inclu
 these prerequisites in its scoped continuation result. Ordinary launch manifests
 retain `checkpoint_replay_guarantee=false`;
 the handoff report's scoped guarantee does not discharge the remaining native acceptance.
+
+When the database has advanced beyond an older paused checkpoint, the opt-in tail recovery
+path can reconstruct its committed serial command history. For example, after the commands
+above have reached tick 18, the following replays the retained suffix from `first-cut`, then
+advances two **additional** ticks to tick 20:
+
+```bash
+scriptbots-app --continue-host-db runs/continued.sqlite \
+  --host-checkpoint-id first-cut --recover-host-tail --continue-ticks 2
+```
+
+Recovery holds a finished-reader lease while validating the source and replaying the complete
+suffix. Its journal adapter compares regenerated canonical archive digests, including normalized
+persistence rows, and acknowledges the existing durable batches without writing them again.
+Before opening a writable connection, the new writer lease rechecks the file identity, original
+checkpoint, launch provenance, journal archives and science watermarks. The connection owner
+rechecks the proof before recording the recovered checkpoint, and the existing exact-cut gate
+then authorizes continuation. A changed source or head cannot silently become the new basis.
+
+The recovered checkpoint has its own identity; the original artifact remains intact. The handoff
+metadata names both the original source and recovered cut, reports the number of verified
+journal batches, and distinguishes the original source tick from the tick where new work begins.
+Scientific events, command identities, admission cursors and journal positions are reconstructed.
+Historical renderer polling, publication timing and transient pressure are outside this proof;
+the report records `historical_presentation_cadence_recovered=false`.
+
+This bounded mode accepts a paused owner and supported serial **applied** command lifecycles,
+including explicit steps and persistence flushes. It refuses automatic playback, concurrent or
+rejected command histories, migration, shutdown, scheduled actions that must run inside the
+suffix, partial commitment and truncated or oversized suffixes. An empty schedule or a schedule
+that remains due in the future is preserved. The clean-build, executable-brain and restored RNG
+checks still apply. Native acceptance for this recovery candidate remains open under
+`bd-2z0.5.13`; source regressions include repeated recovery versus ordinary continuation from
+the latest cut and byte-preserving refusal of a corrupt archived suffix.
 
 Full-owner artifacts retain the successful scientific-command observations used by
 historical event review, including their original application boundaries. Continuation
