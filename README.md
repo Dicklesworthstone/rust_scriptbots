@@ -860,12 +860,22 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
    final membership and world digests in the launcher result describe the state after
    migration. Result fields label these phases and report the
    number of moves persisted, which can be zero if no migration falls within the run.
-   This mode currently has no scheduled interventions or bootstrap. The JSON result
-   reports the observed database durability watermarks.
+   Scenario interventions now run in every island's owner, resolving each patch against
+   that island's current configuration. A patch at completed tick `t` applies before
+   science tick `t + 1`; same-tick patches retain document order. Migration at barrier
+   `t` completes before that patch. Tick-zero patches apply before the first science tick.
+   The entire schedule is validated before database creation, including patches beyond
+   the recording horizon. Geometry, RNG seed, executable brain configuration, per-tick
+   persistence and replay capture cannot be invalidated by a scheduled patch.
+   Nonzero bootstrap remains unsupported. The JSON result reports the scheduled patch
+   count and observed database durability watermarks.
    Add `--archipelago-checkpoint FILE` to save a complete portable owner cut after the
    last recorded barrier. It includes all islands, inherited genomes and evaluator state,
-   RNG streams, migration policy and epoch, command identities and retained volatile
-   journals. Existing files are preserved; a successful save reports its byte count,
+   RNG streams, migration policy and epoch, command identities, the original schedule,
+   applied configuration revisions, pending patches and retained volatile journals.
+   Launch island configurations remain distinct from the current scheduled configuration.
+   Replay reconstructs the retained schedule; continuation executes its pending suffix.
+   Existing files are preserved; a successful save reports its byte count,
    BLAKE3 checksum and file-sync acknowledgement.
    The manifest's `archipelago` extension records all island configs and the common root seed;
    its ordinary world fields describe island zero. For example:
@@ -876,6 +886,8 @@ cargo build -p scriptbots-brain-ml --features candle # library tensor inference;
      --archipelago-checkpoint runs/islands-t100.checkpoint \
      --brain mlp --set rng_seed=42 --set persistence_interval=1
    # Add --migration-interval 25 --migration-selection random for gene flow.
+   # Add --scenario scenarios/drought_recovery.scenario.toml and a horizon of
+   # at least 221 ticks to observe both the drought and recovery patches.
    cargo run -p scriptbots-app -- report-archipelago runs/islands.sqlite \
      --verify-conservation --json runs/islands-report.json
    cargo run -p scriptbots-app -- replay-archipelago runs/islands.sqlite \

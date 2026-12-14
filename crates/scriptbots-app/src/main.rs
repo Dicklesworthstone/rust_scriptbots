@@ -2296,6 +2296,7 @@ fn run_archipelago_det_check(
             founders,
             |_| None,
         )?;
+        archipelago_report::install_archipelago_scenario_schedule(&mut arch, scenario)?;
         let mut migrations = Vec::new();
         for barrier in 1..=ticks / barrier_interval.get() {
             let expected = barrier * barrier_interval.get();
@@ -2426,10 +2427,8 @@ fn run_archipelago_det_check(
 }
 
 fn ensure_recorded_archipelago_scenario(scenario: &ScenarioIdentityV0) -> Result<()> {
-    if scenario.bootstrap_ticks != 0 || !scenario.interventions.is_empty() {
-        bail!(
-            "archipelago runs require zero bootstrap ticks and no scheduled scenario interventions"
-        );
+    if scenario.bootstrap_ticks != 0 {
+        bail!("archipelago runs require zero bootstrap ticks");
     }
     Ok(())
 }

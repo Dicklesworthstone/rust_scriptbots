@@ -88,7 +88,8 @@
 use crate::{
     ApplicationState, CommandAuthorityLookupFailure, CommandEnvelope, CommandId, CommandStatus,
     HostAccessError, HostBlocker, HostCommand, HostFault, HostHealth, HostPort, HostSessionId,
-    JournalPort, ManualHostDriver, ManualInstant, RenderSnapshot, VolatileHostCheckpointV1,
+    JournalPort, ManualHostDriver, ManualInstant, PreparedConfigPatchResolver, RenderSnapshot,
+    ScheduledConfigPatch, ScheduledPatchOutcome, VolatileHostCheckpointV1,
     host_core::{HostCore, HostCoreBuildError, HostCoreOptions, MigrationArrival},
     migrator::{
         CandidateAgent, EmigrantRecord, EmigrantSelectionRule, MigrationConfig, MigrationError,
@@ -121,6 +122,11 @@ pub const MAX_ISLANDS: usize = 64;
 pub const MAX_ARCHIPELAGO_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ARCHIPELAGO_CHECKPOINT_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const ARCHIPELAGO_CHECKPOINT_MAGIC: &[u8; 8] = b"SBARCH01";
+
+/// Maximum number of immutable configuration inputs retained by an archipelago.
+pub const MAX_ARCHIPELAGO_SCHEDULE_PATCHES: usize = 4_096;
+/// Maximum serialized bytes in the common configuration schedule.
+pub const MAX_ARCHIPELAGO_SCHEDULE_BYTES: usize = 1024 * 1024;
 
 /// Client namespace for archipelago-issued commands.
 ///
@@ -381,6 +387,8 @@ struct IslandCheckpointMetadataV1 {
     meta: IslandMeta,
     next_command_sequence: u64,
     time_cursor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schedule_start_config_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +405,9 @@ struct ArchipelagoCheckpointMetadataV1 {
     migration: Option<ArchipelagoMigration>,
     #[serde(default, skip_serializing_if = "MigrationProtocol::is_legacy")]
     migration_protocol: MigrationProtocol,
+    /// Full original input, including the prefix no longer retained by a host's bounded history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    config_schedule: Option<Vec<ScheduledConfigPatch>>,
 }
 
 /// One settled archipelago barrier, including every complete owner and retained volatile journal.
@@ -415,6 +426,104 @@ fn checkpoint_error(detail: impl Into<String>) -> ArchipelagoError {
     ArchipelagoError::Checkpoint {
         detail: detail.into(),
     }
+}
+
+fn schedule_error(island: Option<IslandId>, detail: impl Into<String>) -> ArchipelagoError {
+    ArchipelagoError::Schedule {
+        island,
+        detail: detail.into(),
+    }
+}
+
+fn validate_schedule_inputs(
+    patches: &[ScheduledConfigPatch],
+    start_tick: Tick,
+) -> Result<(), ArchipelagoError> {
+    if patches.len() > MAX_ARCHIPELAGO_SCHEDULE_PATCHES {
+        return Err(schedule_error(None, "configuration schedule exceeds its input limit"));
+    }
+    let bytes = serde_json::to_vec(patches)
+        .map_err(|error| schedule_error(None, error.to_string()))?;
+    if bytes.len() > MAX_ARCHIPELAGO_SCHEDULE_BYTES {
+        return Err(schedule_error(None, "configuration schedule exceeds its byte limit"));
+    }
+    let mut previous_tick = start_tick;
+    for (index, patch) in patches.iter().enumerate() {
+        patch.decode_patch().map_err(|detail| schedule_error(None, detail))?;
+        if patch.sequence != index as u64 + 1
+            || patch.due_tick < previous_tick
+            || patch.due_tick.0 == u64::MAX
+        {
+            return Err(schedule_error(
+                None,
+                "schedule requires contiguous sequences from one and ordered non-past, advanceable ticks",
+            ));
+        }
+        previous_tick = patch.due_tick;
+    }
+    Ok(())
+}
+
+/// Resolve through the core's canonical overlay, keeping construction-only interpretation fixed.
+/// A caller resolver may add admission restrictions, but cannot reinterpret the retained JSON.
+fn resolve_archipelago_schedule_patch(
+    island: IslandId,
+    current: &ScriptBotsConfig,
+    patch: &ScheduledConfigPatch,
+    resolver: Option<PreparedConfigPatchResolver>,
+) -> Result<ScriptBotsConfig, ArchipelagoError> {
+    let value = patch.decode_patch().map_err(|detail| schedule_error(Some(island), detail))?;
+    let next = current.with_overlay(&value)
+        .map_err(|error| schedule_error(Some(island), error.to_string()))?;
+    let before = serde_json::to_value(current)
+        .map_err(|error| schedule_error(Some(island), error.to_string()))?;
+    let after = serde_json::to_value(&next)
+        .map_err(|error| schedule_error(Some(island), error.to_string()))?;
+    for field in [
+        "world_width", "world_height", "food_cell_size", "rng_seed", "neuroflow",
+        "locomotion_model", "bot_radius",
+    ] {
+        if before[field] != after[field] {
+            return Err(schedule_error(
+                Some(island),
+                format!("scheduled patch {} changes construction-only field {field}", patch.sequence),
+            ));
+        }
+    }
+    if let Some(resolve) = resolver {
+        let prepared = resolve(current, &value)
+            .map_err(|detail| schedule_error(Some(island), detail))?;
+        let prepared = serde_json::to_vec(&prepared)
+            .map_err(|error| schedule_error(Some(island), error.to_string()))?;
+        let canonical = serde_json::to_vec(&next)
+            .map_err(|error| schedule_error(Some(island), error.to_string()))?;
+        if prepared != canonical {
+            return Err(schedule_error(
+                Some(island),
+                format!("resolver changes the canonical meaning of scheduled patch {}", patch.sequence),
+            ));
+        }
+    }
+    Ok(next)
+}
+
+fn validate_schedule_configs(
+    meta: &IslandMeta,
+    patches: &[ScheduledConfigPatch],
+    resolver: PreparedConfigPatchResolver,
+) -> Result<(), ArchipelagoError> {
+    let mut config = meta.effective_config.clone();
+    for patch in patches {
+        config = resolve_archipelago_schedule_patch(meta.id, &config, patch, Some(resolver))?;
+    }
+    Ok(())
+}
+
+fn schedule_drive_allowance(patches: &[ScheduledConfigPatch]) -> usize {
+    patches.chunk_by(|left, right| left.due_tick == right.due_tick)
+        .map(<[ScheduledConfigPatch]>::len)
+        .max()
+        .unwrap_or(0)
 }
 
 impl ArchipelagoCheckpointV1 {
@@ -447,6 +556,13 @@ impl ArchipelagoCheckpointV1 {
         self.metadata.master_seed
     }
 
+    /// Original common schedule, including completed statements evicted from owner history.
+    /// `None` preserves the historical unscheduled checkpoint contract.
+    #[must_use]
+    pub fn config_schedule(&self) -> Option<&[ScheduledConfigPatch]> {
+        self.metadata.config_schedule.as_deref()
+    }
+
     fn validate_metadata(
         metadata: &ArchipelagoCheckpointMetadataV1,
     ) -> Result<(), ArchipelagoError> {
@@ -464,6 +580,9 @@ impl ArchipelagoCheckpointV1 {
             return Err(checkpoint_error(
                 "barrier tick does not match start, interval and epoch",
             ));
+        }
+        if let Some(patches) = &metadata.config_schedule {
+            validate_schedule_inputs(patches, metadata.start_tick)?;
         }
         let ids: Vec<_> = metadata
             .islands
@@ -511,12 +630,100 @@ impl ArchipelagoCheckpointV1 {
                 || meta.effective_config.neuroflow != reference.effective_config.neuroflow
                 || island.next_command_sequence == 0
                 || island.time_cursor == u64::MAX
+                || island.schedule_start_config_revision.is_some()
+                    != metadata.config_schedule.is_some()
             {
                 return Err(checkpoint_error(format!(
                     "island {} has inconsistent configuration, session or owner counters",
                     meta.id
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Bind the current owner config to the complete input rather than only its retained suffix.
+    #[allow(clippy::too_many_lines)]
+    fn validate_owner_schedule(
+        &self,
+        island: &IslandCheckpointMetadataV1,
+        host: &crate::HostCheckpointV1,
+    ) -> Result<(), ArchipelagoError> {
+        let Some(patches) = &self.metadata.config_schedule else {
+            let declared = serde_json::to_vec(&island.meta.effective_config)
+                .map_err(|error| checkpoint_error(error.to_string()))?;
+            let actual = serde_json::to_vec(host.config())
+                .map_err(|error| checkpoint_error(error.to_string()))?;
+            if host.has_schedule() || actual != declared {
+                return Err(checkpoint_error(format!(
+                    "island {} has undeclared schedule or configuration changes",
+                    island.meta.id,
+                )));
+            }
+            return Ok(());
+        };
+        let start_revision = island.schedule_start_config_revision
+            .ok_or_else(|| checkpoint_error("scheduled island lost its launch config revision"))?;
+        let total = u64::try_from(patches.len())
+            .map_err(|error| checkpoint_error(error.to_string()))?;
+        if start_revision.checked_add(total).is_none() {
+            return Err(checkpoint_error("scheduled configuration revision would overflow"));
+        }
+        // Hosts only start scheduled work for a Step. A due patch at this barrier remains
+        // pending through migration and checkpoint settling, then gates the next transition.
+        let completed = patches.partition_point(|patch| patch.due_tick < host.tick());
+        let completed_sequence = u64::try_from(completed)
+            .map_err(|error| checkpoint_error(error.to_string()))?;
+        if host.completed_schedule_sequence() != Some(completed_sequence)
+            || host.remaining_schedule() != Some(&patches[completed..])
+            || host.config_revision().get() != start_revision + completed_sequence
+        {
+            return Err(checkpoint_error(format!(
+                "island {} schedule cursor, pending input or config revision differs from its barrier",
+                island.meta.id,
+            )));
+        }
+        let history = host.scheduled_patch_history();
+        let history_start = completed.checked_sub(history.len())
+            .ok_or_else(|| checkpoint_error("schedule history exceeds completed input"))?;
+        let mut config = island.meta.effective_config.clone();
+        let mut expected_current = config.clone();
+        for (index, patch) in patches.iter().enumerate() {
+            let next = resolve_archipelago_schedule_patch(island.meta.id, &config, patch, None)?;
+            if index >= history_start && index < completed {
+                let retained = &history[index - history_start].evidence;
+                let before = serde_json::to_value(&config)
+                    .map_err(|error| checkpoint_error(error.to_string()))?;
+                let after = serde_json::to_value(&next)
+                    .map_err(|error| checkpoint_error(error.to_string()))?;
+                let outcome = ScheduledPatchOutcome::Applied {
+                    changed_paths: crate::host_core::config_changed_paths(&before, &after),
+                };
+                if retained.scheduled != *patch
+                    || retained.boundary.tick != patch.due_tick
+                    || retained.boundary.revisions.config.get() != start_revision + patch.sequence
+                    || retained.outcome != outcome
+                {
+                    return Err(checkpoint_error(format!(
+                        "island {} retained outcome disagrees with original scheduled patch {}",
+                        island.meta.id, patch.sequence,
+                    )));
+                }
+            }
+            config = next;
+            if index + 1 == completed {
+                expected_current = config.clone();
+            }
+        }
+        let expected = serde_json::to_vec(&expected_current)
+            .map_err(|error| checkpoint_error(error.to_string()))?;
+        let actual = serde_json::to_vec(host.config())
+            .map_err(|error| checkpoint_error(error.to_string()))?;
+        if actual != expected {
+            return Err(checkpoint_error(format!(
+                "island {} current configuration is not explained by its completed schedule",
+                island.meta.id,
+            )));
         }
         Ok(())
     }
@@ -529,15 +736,10 @@ impl ArchipelagoCheckpointV1 {
         let mut registry = None;
         for (island, owner) in self.metadata.islands.iter().zip(&self.owners) {
             let host = owner.host_checkpoint();
-            let host_config = serde_json::to_vec(host.config())
-                .map_err(|error| checkpoint_error(error.to_string()))?;
-            let declared_config = serde_json::to_vec(&island.meta.effective_config)
-                .map_err(|error| checkpoint_error(error.to_string()))?;
+            self.validate_owner_schedule(island, host)?;
             if host.tick() != self.metadata.barrier_tick
                 || host.session_id() != island.meta.session_id
                 || !host.playback().paused
-                || host.has_schedule()
-                || host_config != declared_config
                 || !host.matches_exclusive_command_cursor(
                     ARCHIPELAGO_COMMAND_NAMESPACE,
                     island.next_command_sequence,
@@ -973,6 +1175,14 @@ pub struct IslandBarrierReport {
 /// Typed archipelago failure naming the exact island and boundary.
 #[derive(Debug, Error)]
 pub enum ArchipelagoError {
+    /// A configuration schedule was malformed, unsupported, or admitted after owner drive.
+    #[error("archipelago configuration schedule refused for {island:?}: {detail}")]
+    Schedule {
+        /// Island whose configuration or owner rejected the schedule, if already known.
+        island: Option<IslandId>,
+        /// Exact validation or lifecycle refusal.
+        detail: String,
+    },
     /// Portable owner state is invalid, unsupported, unsettled or exceeds a declared bound.
     #[error("archipelago checkpoint refused: {detail}")]
     Checkpoint {
@@ -1287,6 +1497,8 @@ struct Island {
     core: HostCore,
     next_command_sequence: u64,
     time_cursor: u64,
+    schedule_start_config_revision: Option<u64>,
+    schedule_drive_allowance: usize,
     /// Keep the admitted command across journal pressure, including pressure from an
     /// earlier input audit that prevents this step from applying at all.
     pending_step: Option<PendingIslandStep>,
@@ -1382,6 +1594,7 @@ pub struct Archipelago {
     migration: Option<ArchipelagoMigration>,
     migration_protocol: MigrationProtocol,
     pending_migration: Option<PendingMigration>,
+    config_schedule: Option<Vec<ScheduledConfigPatch>>,
 }
 
 impl Archipelago {
@@ -1456,6 +1669,7 @@ impl Archipelago {
                         meta: island.meta.clone(),
                         next_command_sequence: island.next_command_sequence,
                         time_cursor: island.time_cursor,
+                        schedule_start_config_revision: island.schedule_start_config_revision,
                     })
                     .collect(),
                 edges: self.edges.clone(),
@@ -1466,6 +1680,7 @@ impl Archipelago {
                 epoch: self.epoch,
                 migration: self.migration.clone(),
                 migration_protocol: self.migration_protocol,
+                config_schedule: self.config_schedule.clone(),
             },
             owners,
         };
@@ -1485,12 +1700,41 @@ impl Archipelago {
     /// and the captured volatile journals. This does not reopen or append to a prior run database.
     pub fn restore_checkpoint_v1<F>(
         checkpoint: &ArchipelagoCheckpointV1,
+        registry_factory: F,
+    ) -> Result<Self, ArchipelagoError>
+    where
+        F: FnMut(&IslandMeta) -> Result<BrainRegistry, String>,
+    {
+        Self::restore_checkpoint_v1_with_resolver(checkpoint, registry_factory, None)
+    }
+
+    /// Restore a settled cut with the original canonical schedule resolver supplied explicitly.
+    ///
+    /// The resolver must agree with every retained statement's canonical overlay and may apply
+    /// additional caller-specific admission restrictions. It is required even after a schedule
+    /// is exhausted; passing no resolver retains the historical unscheduled restoration contract.
+    /// Full input, completed prefix, config revisions and pending suffix are checked before any
+    /// executable registry is prepared. Original construction metadata remains immutable.
+    pub fn restore_checkpoint_v1_with_resolver<F>(
+        checkpoint: &ArchipelagoCheckpointV1,
         mut registry_factory: F,
+        resolver: Option<PreparedConfigPatchResolver>,
     ) -> Result<Self, ArchipelagoError>
     where
         F: FnMut(&IslandMeta) -> Result<BrainRegistry, String>,
     {
         checkpoint.validate()?;
+        match (&checkpoint.metadata.config_schedule, resolver) {
+            (Some(patches), Some(resolve)) => {
+                for saved in &checkpoint.metadata.islands {
+                    validate_schedule_configs(&saved.meta, patches, resolve)?;
+                }
+            }
+            (None, None) => {}
+            _ => return Err(checkpoint_error("prepared resolver does not match archipelago schedule")),
+        }
+        let drive_allowance = checkpoint.metadata.config_schedule.as_deref()
+            .map_or(0, schedule_drive_allowance);
         let mut islands = Vec::with_capacity(checkpoint.owners.len());
         for (saved, owner) in checkpoint.metadata.islands.iter().zip(&checkpoint.owners) {
             let registry = registry_factory(&saved.meta).map_err(|detail| {
@@ -1510,7 +1754,7 @@ impl Archipelago {
                 owner,
                 world,
                 persistence,
-                None,
+                resolver,
                 ManualInstant::from_nanos(saved.time_cursor),
             )
             .map_err(|error| checkpoint_error(format!("island {}: {error}", saved.meta.id)))?;
@@ -1520,6 +1764,8 @@ impl Archipelago {
                 core,
                 next_command_sequence: saved.next_command_sequence,
                 time_cursor: saved.time_cursor,
+                schedule_start_config_revision: saved.schedule_start_config_revision,
+                schedule_drive_allowance: drive_allowance,
                 pending_step: None,
                 committed_snapshot,
             });
@@ -1537,6 +1783,7 @@ impl Archipelago {
             migration: metadata.migration.clone(),
             migration_protocol: metadata.migration_protocol,
             pending_migration: None,
+            config_schedule: metadata.config_schedule.clone(),
         })
     }
 
@@ -1776,6 +2023,8 @@ impl Archipelago {
                 core,
                 next_command_sequence: 1,
                 time_cursor: 0,
+                schedule_start_config_revision: None,
+                schedule_drive_allowance: 0,
                 pending_step: None,
                 committed_snapshot,
             });
@@ -1822,7 +2071,67 @@ impl Archipelago {
             migration,
             migration_protocol,
             pending_migration: None,
+            config_schedule: None,
         })
+    }
+
+    /// Install one finite common schedule before any island has been driven.
+    ///
+    /// Every patch is resolved against each island's own evolving configuration before any
+    /// owner receives work. The canonical overlay may change ecological parameters, but cannot
+    /// reinterpret geometry, RNG identity, neural configuration or solid-body construction.
+    /// Caller-specific validation belongs in `resolver`; its output must equal the canonical
+    /// configuration. The exact ordered inputs are retained for portable continuation.
+    ///
+    /// A patch due at completed tick `t` gates the transition to `t + 1`. Migration at `t` and
+    /// checkpoint settling do not start that pending patch. Journal pressure retains the same
+    /// input and Step command; no shared world mutation or alternative stepping path is used.
+    pub fn install_schedule(
+        &mut self,
+        patches: Vec<ScheduledConfigPatch>,
+        resolver: PreparedConfigPatchResolver,
+    ) -> Result<(), ArchipelagoError> {
+        if self.config_schedule.is_some()
+            || self.epoch != 0
+            || self.barrier_tick != self.start_tick
+            || self.latched.is_some()
+            || self.pending_migration.is_some()
+            || self.islands.iter().any(|island| {
+                island.time_cursor != 0
+                    || island.next_command_sequence != 1
+                    || island.pending_step.is_some()
+                    || island.schedule_start_config_revision.is_some()
+                    || island.core.world_tick() != self.start_tick
+            })
+        {
+            return Err(schedule_error(None, "schedule must be installed once before driving any island"));
+        }
+        validate_schedule_inputs(&patches, self.start_tick)?;
+        let count = u64::try_from(patches.len())
+            .map_err(|error| schedule_error(None, error.to_string()))?;
+        let mut revisions = Vec::with_capacity(self.islands.len());
+        for island in &self.islands {
+            let revision = island.core.with_world(WorldState::config_revision);
+            if revision.checked_add(count).is_none() {
+                return Err(schedule_error(Some(island.meta.id), "scheduled config revision would overflow"));
+            }
+            validate_schedule_configs(&island.meta, &patches, resolver)?;
+            revisions.push(revision);
+        }
+        let allowance = schedule_drive_allowance(&patches);
+        for (island, revision) in self.islands.iter_mut().zip(revisions) {
+            if let Err(source) = island.core.install_schedule(patches.clone(), resolver) {
+                // All ordinary input/lifecycle failures are preflighted above. An unexpected
+                // owner refusal must never expose a partially installed island collection.
+                let error = ArchipelagoError::Access { island: island.meta.id, source };
+                self.latched = Some(error.to_string());
+                return Err(error);
+            }
+            island.schedule_start_config_revision = Some(revision);
+            island.schedule_drive_allowance = allowance;
+        }
+        self.config_schedule = Some(patches);
+        Ok(())
     }
 
     /// Number of islands owned by this archipelago.
@@ -2804,7 +3113,10 @@ impl Archipelago {
             let submitted = Self::submit_step_with_authority(island_id, &mut port, &envelope)?;
             let mut applied = Self::step_status_applied(island, &submitted)?;
 
-            for _attempt in 0..STEP_DRIVE_ATTEMPTS {
+            // Each due patch has its own journal commitment before the same Step may proceed.
+            // Preserve the ordinary bounded drive budget for each admitted scheduled input.
+            let attempts = STEP_DRIVE_ATTEMPTS * (1 + island.schedule_drive_allowance);
+            for _attempt in 0..attempts {
                 if applied {
                     break;
                 }
@@ -3069,6 +3381,16 @@ mod tests {
     use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
     fn checkpoint_archipelago_at(migration: bool, start_tick: u64) -> Archipelago {
+        checkpoint_archipelago_at_with_history(
+            migration, start_tick, HostCoreOptions::default().archived_command_capacity,
+        )
+    }
+
+    fn checkpoint_archipelago_at_with_history(
+        migration: bool,
+        start_tick: u64,
+        history_capacity: usize,
+    ) -> Archipelago {
         let worlds = (0..3)
             .map(|id| {
                 let config = ScriptBotsConfig {
@@ -3087,6 +3409,7 @@ mod tests {
             })
             .collect();
         let mut config = archipelago_config(worlds, 2);
+        config.host_options.archived_command_capacity = history_capacity;
         if migration {
             config.migration = Some(ArchipelagoMigration {
                 interval_ticks: 4,
@@ -3130,6 +3453,239 @@ mod tests {
 
     fn checkpoint_archipelago(migration: bool) -> Archipelago {
         checkpoint_archipelago_at(migration, 0)
+    }
+
+    fn archipelago_patch(sequence: u64, tick: u64, value: serde_json::Value) -> ScheduledConfigPatch {
+        ScheduledConfigPatch::new(sequence, Tick(tick), value).unwrap()
+    }
+
+    fn resolve_archipelago_test_patch(
+        current: &ScriptBotsConfig,
+        patch: &serde_json::Value,
+    ) -> Result<ScriptBotsConfig, String> {
+        current.with_overlay(patch).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn archipelago_config_schedule_preserves_migration_boundary_and_exact_continuation() {
+        let mut source = checkpoint_archipelago(true);
+        let launch = serde_json::to_vec(&source.islands().collect::<Vec<_>>()).unwrap();
+        let schedule = vec![
+            archipelago_patch(1, 0, serde_json::json!({"food_growth_rate": 0.125})),
+            archipelago_patch(2, 4, serde_json::json!({"food_max": 0.5})),
+            archipelago_patch(3, 4, serde_json::json!({"food_max": 0.75})),
+            archipelago_patch(4, 7, serde_json::json!({"food_growth_rate": 0.0})),
+        ];
+        source.install_schedule(schedule.clone(), resolve_archipelago_test_patch).unwrap();
+        assert!(source.step_to_barrier().unwrap().migration.is_none());
+        let migration_boundary = source.step_to_barrier().unwrap();
+        assert_eq!(migration_boundary.barrier_tick, Tick(4));
+        assert!(!migration_boundary.migration.unwrap().moves.is_empty());
+        let checkpoint = source.checkpoint_v1().unwrap();
+        assert_eq!(checkpoint.config_schedule(), Some(schedule.as_slice()));
+        for (island, owner) in checkpoint.metadata.islands.iter().zip(&checkpoint.owners) {
+            let host = owner.host_checkpoint();
+            assert_eq!(host.completed_schedule_sequence(), Some(1));
+            assert_eq!(host.remaining_schedule(), Some(&schedule[1..]));
+            assert_eq!(host.config().food_growth_rate.to_bits(), 0.125_f32.to_bits());
+            assert_eq!(host.config().food_max.to_bits(), island.meta.effective_config.food_max.to_bits());
+        }
+        let bytes = checkpoint.encode().unwrap();
+        let decoded = ArchipelagoCheckpointV1::decode(&bytes).unwrap();
+        assert_eq!(decoded.encode().unwrap(), bytes);
+        let mut prepared = false;
+        assert!(Archipelago::restore_checkpoint_v1(&decoded, |_| {
+            prepared = true;
+            Ok(BrainRegistry::new())
+        }).is_err());
+        assert!(!prepared, "a scheduled cut needs an explicit resolver before registry preparation");
+        let mut restored = Archipelago::restore_checkpoint_v1_with_resolver(
+            &decoded, |_| Ok(BrainRegistry::new()), Some(resolve_archipelago_test_patch),
+        ).unwrap();
+        assert_same_checkpoint_science(&source, &restored);
+        let mut later_moves = 0;
+        for expected_tick in [6, 8, 10] {
+            let original = source.step_to_barrier().unwrap();
+            let continued = restored.step_to_barrier().unwrap();
+            assert_eq!(original.migration, continued.migration);
+            later_moves += continued.migration.map_or(0, |report| report.moves.len());
+            assert_eq!(continued.barrier_tick, Tick(expected_tick));
+            assert_same_checkpoint_science(&source, &restored);
+            let left = source.checkpoint_v1().unwrap();
+            let right = restored.checkpoint_v1().unwrap();
+            for (left, right) in left.owners.iter().zip(&right.owners) {
+                let left = left.host_checkpoint();
+                let right = right.host_checkpoint();
+                assert_eq!(left.config_revision(), right.config_revision());
+                assert_eq!(left.journal_cut(), right.journal_cut());
+                assert_eq!(left.remaining_schedule(), right.remaining_schedule());
+                assert_eq!(left.scheduled_patch_history(), right.scheduled_patch_history());
+                assert_eq!(left.config().food_max.to_bits(), 0.75_f32.to_bits());
+                if expected_tick >= 8 {
+                    assert_eq!(left.config().food_growth_rate.to_bits(), 0.0_f32.to_bits());
+                }
+            }
+        }
+        assert!(later_moves > 0);
+        assert_eq!(serde_json::to_vec(&source.islands().collect::<Vec<_>>()).unwrap(), launch);
+        assert_eq!(serde_json::to_vec(&restored.islands().collect::<Vec<_>>()).unwrap(), launch);
+    }
+
+    #[test]
+    fn archipelago_config_schedule_preflights_every_island_before_installation() {
+        let mut source = checkpoint_archipelago(false);
+        let original = source.checkpoint_v1().unwrap().encode().unwrap();
+        // Valid and unchanged for island zero, but a geometry change for island one.
+        let incompatible = archipelago_patch(1, 0, serde_json::json!({"world_width": 200}));
+        let error = source.install_schedule(vec![incompatible], resolve_archipelago_test_patch).unwrap_err();
+        assert!(matches!(error, ArchipelagoError::Schedule { island: Some(IslandId(1)), .. }));
+        assert_eq!(source.checkpoint_v1().unwrap().encode().unwrap(), original);
+        for patch in [
+            serde_json::json!({"rng_seed": 2}),
+            serde_json::json!({"food_cell_size": 10}),
+            serde_json::json!({"bot_radius": 12.0}),
+            serde_json::json!({"neuroflow": {"enabled": true}}),
+            serde_json::json!({"food_growth_rate": -1.0}),
+        ] {
+            assert!(source.install_schedule(vec![archipelago_patch(1, 0, patch)], resolve_archipelago_test_patch).is_err());
+            assert_eq!(source.checkpoint_v1().unwrap().encode().unwrap(), original);
+        }
+        let valid = archipelago_patch(1, 0, serde_json::json!({"food_growth_rate": 0.25}));
+        let mut bad_sequence = valid.clone();
+        bad_sequence.sequence = 2;
+        assert!(source.install_schedule(vec![bad_sequence], resolve_archipelago_test_patch).is_err());
+        let mut bad_json = valid.clone();
+        bad_json.patch = "{ \"food_growth_rate\": 0.25 }".to_owned();
+        assert!(source.install_schedule(vec![bad_json], resolve_archipelago_test_patch).is_err());
+        assert!(source.install_schedule(vec![valid.clone(); MAX_ARCHIPELAGO_SCHEDULE_PATCHES + 1], resolve_archipelago_test_patch).is_err());
+        let oversized = archipelago_patch(1, 0, serde_json::json!({"oversized": "x".repeat(MAX_ARCHIPELAGO_SCHEDULE_BYTES)}));
+        assert!(source.install_schedule(vec![oversized], resolve_archipelago_test_patch).is_err());
+        assert_eq!(source.checkpoint_v1().unwrap().encode().unwrap(), original);
+        source.install_schedule(vec![valid.clone()], resolve_archipelago_test_patch).unwrap();
+        let installed = source.checkpoint_v1().unwrap().encode().unwrap();
+        assert!(source.install_schedule(vec![valid.clone()], resolve_archipelago_test_patch).is_err());
+        assert_eq!(source.checkpoint_v1().unwrap().encode().unwrap(), installed);
+        source.step_to_barrier().unwrap();
+        assert!(source.install_schedule(vec![valid], resolve_archipelago_test_patch).is_err());
+
+        let mut prestepped = checkpoint_archipelago_at(false, 2);
+        let original = prestepped.checkpoint_v1().unwrap().encode().unwrap();
+        assert!(prestepped.install_schedule(
+            vec![archipelago_patch(1, 1, serde_json::json!({"food_growth_rate": 0.1}))],
+            resolve_archipelago_test_patch,
+        ).is_err());
+        assert_eq!(prestepped.checkpoint_v1().unwrap().encode().unwrap(), original);
+    }
+
+    #[test]
+    fn archipelago_config_schedule_retains_noop_prefix_beyond_history_and_drive_budget() {
+        let mut source = checkpoint_archipelago_at_with_history(true, 0, 2);
+        let initial = &source.islands[0].meta.effective_config;
+        assert!(initial.communication_scramble_seed.is_none());
+        let unchanged = serde_json::json!({
+            "food_growth_rate": initial.food_growth_rate,
+            "archive_space": initial.archive_space,
+            "communication_scramble_seed": null,
+        });
+        let mut schedule: Vec<_> = (1..=40)
+            .map(|sequence| archipelago_patch(sequence, 0, unchanged.clone()))
+            .collect();
+        schedule.push(archipelago_patch(41, 4, serde_json::json!({"food_growth_rate": 0.0})));
+        source.install_schedule(schedule.clone(), resolve_archipelago_test_patch).unwrap();
+        // Forty same-boundary owner inputs exceed the old sixteen-drive Step budget.
+        source.step_to_barrier().unwrap();
+        source.step_to_barrier().unwrap();
+        let checkpoint = source.checkpoint_v1().unwrap();
+        for owner in &checkpoint.owners {
+            let host = owner.host_checkpoint();
+            assert_eq!(host.completed_schedule_sequence(), Some(40));
+            assert_eq!(host.config_revision().get(), 40);
+            assert_eq!(host.remaining_schedule(), Some(&schedule[40..]));
+            assert_eq!(host.scheduled_patch_history().len(), 2);
+            assert_eq!(host.scheduled_patch_history()[0].evidence.scheduled.sequence, 39);
+            assert!(host.scheduled_patch_history().iter().all(|status| {
+                matches!(&status.evidence.outcome, ScheduledPatchOutcome::Applied { changed_paths } if changed_paths.is_empty())
+            }));
+        }
+        let bytes = checkpoint.encode().unwrap();
+        let decoded = ArchipelagoCheckpointV1::decode(&bytes).unwrap();
+        let mut restored = Archipelago::restore_checkpoint_v1_with_resolver(
+            &decoded, |_| Ok(BrainRegistry::new()), Some(resolve_archipelago_test_patch),
+        ).unwrap();
+        for _ in 0..3 {
+            let expected = source.step_to_barrier().unwrap();
+            let observed = restored.step_to_barrier().unwrap();
+            assert_eq!(expected.migration, observed.migration);
+            assert_same_checkpoint_science(&source, &restored);
+            let cut = restored.checkpoint_v1().unwrap();
+            assert_eq!(cut.config_schedule(), Some(schedule.as_slice()));
+            for owner in &cut.owners {
+                assert_eq!(owner.host_checkpoint().completed_schedule_sequence(), Some(41));
+                assert_eq!(owner.host_checkpoint().remaining_schedule(), Some(&[][..]));
+            }
+            // A second handoff must keep the exhausted schedule's identity and all its input.
+            restored = Archipelago::restore_checkpoint_v1_with_resolver(
+                &cut, |_| Ok(BrainRegistry::new()), Some(resolve_archipelago_test_patch),
+            ).unwrap();
+        }
+    }
+
+    #[test]
+    fn archipelago_config_schedule_refuses_forged_prefix_suffix_and_resolver_before_restore() {
+        let mut source = checkpoint_archipelago_at_with_history(false, 0, 1);
+        let patches = vec![
+            archipelago_patch(1, 0, serde_json::json!({"food_max": 0.5})),
+            archipelago_patch(2, 0, serde_json::json!({"food_growth_rate": 0.1})),
+            archipelago_patch(3, 4, serde_json::json!({"food_growth_rate": 0.2})),
+        ];
+        source.install_schedule(patches, resolve_archipelago_test_patch).unwrap();
+        source.step_to_barrier().unwrap();
+        let valid = source.checkpoint_v1().unwrap();
+        assert_eq!(valid.owners[0].host_checkpoint().scheduled_patch_history().len(), 1);
+        let mut invalid = Vec::new();
+        let mut cut = valid.clone();
+        // The forged first input is no longer in the owner's retained outcome suffix.
+        cut.metadata.config_schedule.as_mut().unwrap()[0] =
+            archipelago_patch(1, 0, serde_json::json!({"food_max": 0.25}));
+        invalid.push(cut);
+        let mut cut = valid.clone();
+        cut.metadata.config_schedule.as_mut().unwrap()[2] =
+            archipelago_patch(3, 4, serde_json::json!({"food_growth_rate": 0.3}));
+        invalid.push(cut);
+        let mut cut = valid.clone();
+        cut.metadata.config_schedule.as_mut().unwrap()[1].due_tick = Tick(2);
+        invalid.push(cut);
+        let mut cut = valid.clone();
+        cut.metadata.islands[0].schedule_start_config_revision = Some(1);
+        invalid.push(cut);
+        let mut cut = valid.clone();
+        cut.metadata.config_schedule = None;
+        for island in &mut cut.metadata.islands {
+            island.schedule_start_config_revision = None;
+        }
+        invalid.push(cut);
+        for cut in invalid {
+            assert!(cut.encode().is_err());
+            let mut prepared = false;
+            assert!(Archipelago::restore_checkpoint_v1_with_resolver(
+                &cut, |_| { prepared = true; Ok(BrainRegistry::new()) },
+                Some(resolve_archipelago_test_patch),
+            ).is_err());
+            assert!(!prepared, "invalid schedule evidence must refuse before registry construction");
+        }
+        let wrong_resolver: PreparedConfigPatchResolver = |current, _| Ok(current.clone());
+        let mut prepared = false;
+        assert!(Archipelago::restore_checkpoint_v1_with_resolver(
+            &valid, |_| { prepared = true; Ok(BrainRegistry::new()) }, Some(wrong_resolver),
+        ).is_err());
+        assert!(!prepared);
+        let mut fresh = checkpoint_archipelago(false);
+        let before = fresh.checkpoint_v1().unwrap().encode().unwrap();
+        assert!(fresh.install_schedule(
+            vec![archipelago_patch(1, 0, serde_json::json!({"food_growth_rate": 0.5}))],
+            wrong_resolver,
+        ).is_err());
+        assert_eq!(fresh.checkpoint_v1().unwrap().encode().unwrap(), before);
     }
 
     #[test]

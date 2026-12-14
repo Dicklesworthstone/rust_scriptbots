@@ -442,6 +442,172 @@ fn recorded_archipelago_replay_reexecutes_all_islands_and_real_migrations_read_o
 }
 
 #[test]
+fn recorded_scenarios_replay_and_resume_across_same_tick_patches_and_migration()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = retained_directory("archipelago-scheduled-scenarios-")?;
+    let launch = r#"schema = "scriptbots.scenario.v1"
+schema_version = 1
+id = "archipelago-scheduled-boundaries"
+[config]
+world_width = 600
+world_height = 600
+closed = true
+persistence_interval = 1
+[[interventions]]
+tick = 0
+set = { food_growth_rate = 0.03 }
+"#;
+    let suffix = r#"
+[[interventions]]
+tick = 2
+set = { metabolism_drain = 0.02 }
+[[interventions]]
+tick = 2
+set = { metabolism_drain = 0.08 }
+[[interventions]]
+tick = 3
+set = { food_growth_rate = 0.01 }
+"#;
+    let baseline_scenario = directory.join("baseline.scenario.toml");
+    let treatment_scenario = directory.join("scheduled.scenario.toml");
+    std::fs::write(&baseline_scenario, launch)?;
+    std::fs::write(&treatment_scenario, format!("{launch}{suffix}"))?;
+    let mut runs = Vec::new();
+    for (name, ticks, scenario) in [
+        ("baseline", "4", &baseline_scenario),
+        ("prefix", "2", &treatment_scenario),
+        ("uninterrupted", "4", &treatment_scenario),
+    ] {
+        let database = directory.join(format!("{name}.sqlite"));
+        let checkpoint = directory.join(format!("{name}.checkpoint"));
+        let output = retain_cli(
+            &directory,
+            name,
+            recorded_cli()
+                .args(["--run-archipelago", "3", "--archipelago-ticks", ticks])
+                .arg("--archipelago-db")
+                .arg(&database)
+                .arg("--archipelago-checkpoint")
+                .arg(&checkpoint)
+                .arg("--scenario")
+                .arg(scenario)
+                .args([
+                    "--threads",
+                    "1",
+                    "--brain",
+                    "mlp",
+                    "--migration-interval",
+                    "2",
+                    "--migration-selection",
+                    "random",
+                    "--island-overlay",
+                    "1:{\"metabolism_drain\":0.001}",
+                    "--set",
+                    "rng_seed=42",
+                ]),
+        )?;
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(result["scenario_schedule"], "scriptbots.owner-config-schedule.v1");
+        assert_eq!(result["scheduled_patch_count"], if name == "baseline" { 1 } else { 4 });
+        assert!(result["migration_count"].as_u64().unwrap() > 0);
+        runs.push((database, checkpoint, result));
+    }
+
+    let baseline = StorageReader::open_finished(runs[0].0.to_str().unwrap())?;
+    let uninterrupted = StorageReader::open_finished(runs[2].0.to_str().unwrap())?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&uninterrupted.run_manifest()?.manifest_json)?;
+    assert_eq!(manifest["scenario"]["interventions"].as_array().unwrap().len(), 4);
+    let launch_config: ScriptBotsConfig = serde_json::from_value(
+        manifest["archipelago"]["islands"][1]["effective_config"].clone(),
+    )?;
+    assert_eq!(launch_config.metabolism_drain, 0.001_f32);
+    for island in 0..3 {
+        let baseline = baseline.recent_tick_page(4, Some(IslandId(island)))?;
+        let actual = uninterrupted.recent_tick_page(4, Some(IslandId(island)))?;
+        assert_eq!(actual.ticks.len(), 4);
+        assert_eq!(actual.ticks[..2], baseline.ticks[..2]);
+        assert!(
+            actual.ticks[2].total_energy < baseline.ticks[2].total_energy,
+            "the final same-boundary drain must first affect science tick 3 on island {island}"
+        );
+    }
+    baseline.close()?;
+    uninterrupted.close()?;
+    let source_database = std::fs::read(&runs[1].0)?;
+    let source_checkpoint = std::fs::read(&runs[1].1)?;
+    let recorded_bytes = std::fs::read(&runs[2].0)?;
+    for threads in [1, 3] {
+        let replay = replay_archipelago(&replay_args(&runs[2].0, threads))?;
+        assert!(replay.matched);
+        assert_eq!(replay.checked_summaries, 12);
+        assert_eq!(replay.checked_digest_events, 12);
+        assert_eq!(replay.checked_migrations, runs[2].2["migration_count"].as_u64().unwrap());
+        assert_eq!(std::fs::read(&runs[2].0)?, recorded_bytes);
+    }
+
+    let output = retain_cli(
+        &directory,
+        "continued",
+        recorded_cli()
+            .arg("continue-archipelago")
+            .arg(&runs[1].1)
+            .args(["--barriers", "2", "--brain", "mlp", "--threads", "3"])
+            .arg("--output")
+            .arg(directory.join("continued.checkpoint")),
+    )?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let continued: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    for (actual, expected) in continued["islands"].as_array().unwrap().iter()
+        .zip(runs[2].2["islands"].as_array().unwrap())
+    {
+        assert_eq!(actual["digest"], expected["digest"]);
+        assert_eq!(actual["population"], expected["population"]);
+    }
+    assert_eq!(
+        continued["migration_count"].as_u64().unwrap(),
+        runs[2].2["migration_count"].as_u64().unwrap()
+            - runs[1].2["migration_count"].as_u64().unwrap()
+    );
+    assert_eq!(std::fs::read(&runs[1].0)?, source_database);
+    assert_eq!(std::fs::read(&runs[1].1)?, source_checkpoint);
+
+    // Recompute the outer manifest checksum so these controls reach the execution
+    // contract and scientific comparisons instead of merely failing a stale hash.
+    for name in ["changed-value", "changed-boundary", "missing-contract"] {
+        let changed = directory.join(format!("{name}.sqlite"));
+        std::fs::copy(&runs[2].0, &changed)?;
+        rewrite_recorded_manifest(&changed, |manifest| match name {
+            "changed-value" => {
+                manifest["scenario"]["interventions"][2]["set"]["metabolism_drain"] = 0.04.into();
+            }
+            "changed-boundary" => {
+                manifest["scenario"]["interventions"][2]["tick"] = 3.into();
+            }
+            "missing-contract" => {
+                manifest["archipelago"].as_object_mut().unwrap().remove("scenario_schedule");
+            }
+            _ => unreachable!(),
+        })?;
+        let changed_bytes = std::fs::read(&changed)?;
+        if name == "missing-contract" {
+            assert!(replay_archipelago(&replay_args(&changed, 1)).is_err());
+        } else {
+            let replay = replay_archipelago(&replay_args(&changed, 1))?;
+            assert!(!replay.matched, "{name} must change the scientific evidence");
+            assert_eq!(replay.verified_through_tick, 2);
+        }
+        assert_eq!(std::fs::read(changed)?, changed_bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn recorded_archipelago_replay_reports_the_first_changed_scientific_observation()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = retained_directory("archipelago-replay-divergence-")?;

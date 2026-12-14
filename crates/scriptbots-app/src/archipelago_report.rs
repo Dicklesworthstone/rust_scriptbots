@@ -18,13 +18,16 @@ use clap::{Args, ValueEnum};
 use scriptbots_core::{
     PersistenceBatch, ReplayEventKind, ScriptBotsConfig, WorldState, WorldStateError,
 };
-use scriptbots_runtime::archipelago::{ArchipelagoCheckpointV1, MAX_ARCHIPELAGO_CHECKPOINT_BYTES};
+use scriptbots_runtime::archipelago::{
+    ArchipelagoCheckpointV1, MAX_ARCHIPELAGO_CHECKPOINT_BYTES, MAX_ARCHIPELAGO_SCHEDULE_BYTES,
+    MAX_ARCHIPELAGO_SCHEDULE_PATCHES,
+};
 use scriptbots_runtime::migrator::EmigrantSelectionRule;
 use scriptbots_runtime::{
     Archipelago, ArchipelagoConfig, ArchipelagoMigration, EventJournalReader, HostCheckpointError,
     HostCoreOptions, HostJournalCutV1, HostSessionId, IslandId, IslandSpec, JournalAdmission,
-    JournalBatch, JournalBatchId, JournalPort, JournalReceipt, RunId, ShutdownCommitRequirement,
-    Topology, VolatileJournal, VolatileJournalCheckpointV1,
+    JournalBatch, JournalBatchId, JournalPort, JournalReceipt, RunId, ScheduledConfigPatch,
+    ShutdownCommitRequirement, Topology, VolatileJournal, VolatileJournalCheckpointV1,
 };
 use scriptbots_storage::{
     ArchipelagoBarrierSink, ArchipelagoMigrationRecord, PersistedReplayEvent, PersistedTick,
@@ -34,8 +37,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::persisted_replay::{canonicalize_replay_event_order, replay_event_identity};
 use crate::{
-    BrainPreset, BuildProvenanceV0, FounderRecipe, RunManifestV3, create_brain_registry_for_config,
-    install_brains, seed_founders,
+    BrainPreset, BuildProvenanceV0, FounderRecipe, RunManifestV3, ScenarioIdentityV0,
+    create_brain_registry_for_config, install_brains, resolve_scheduled_config_patch,
+    seed_founders,
 };
 
 const MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
@@ -47,6 +51,7 @@ const REPLAY_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_REPLAY_MIGRATIONS: usize = 262_144;
 const MAX_REPLAY_GRID_CELLS: u64 = 1_048_576;
 const MAX_REPLAY_POPULATION: usize = 100_000;
+const SCENARIO_SCHEDULE_CONTRACT: &str = "scriptbots.owner-config-schedule.v1";
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum MigrationSelection {
@@ -392,6 +397,169 @@ pub fn build_seeded_archipelago(
     constructed.context("construct archipelago")
 }
 
+fn scenario_schedule(scenario: &ScenarioIdentityV0) -> Result<Vec<ScheduledConfigPatch>> {
+    ensure!(
+        scenario.bootstrap_ticks == 0,
+        "archipelago runs require zero bootstrap ticks"
+    );
+    ensure!(
+        scenario.interventions.len() <= MAX_ARCHIPELAGO_SCHEDULE_PATCHES,
+        "archipelago scenario exceeds its scheduled patch count limit"
+    );
+    let mut ordered = scenario.interventions.iter().collect::<Vec<_>>();
+    // Stable sorting preserves document order for multiple patches at one boundary.
+    ordered.sort_by_key(|patch| patch.tick);
+    let schedule = ordered
+        .into_iter()
+        .enumerate()
+        .map(|(index, patch)| {
+            let sequence = u64::try_from(index)?
+                .checked_add(1)
+                .context("archipelago scenario schedule identity exhausted")?;
+            ScheduledConfigPatch::new(sequence, scriptbots_core::Tick(patch.tick), patch.set.clone())
+                .map_err(anyhow::Error::msg)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        serde_json::to_vec(&schedule)?.len() <= MAX_ARCHIPELAGO_SCHEDULE_BYTES,
+        "archipelago scenario exceeds its scheduled input byte limit"
+    );
+    Ok(schedule)
+}
+
+/// Install the scenario in every island owner before its first drive.
+///
+/// Patches use completed-tick boundaries and stable document order, including
+/// tick zero. Each patch resolves against that island's current configuration.
+/// Nonzero bootstrap and unsupported live configuration changes refuse admission.
+/// No schedule is installed for an empty scenario, preserving the legacy owner cut.
+pub fn install_archipelago_scenario_schedule(
+    archipelago: &mut Archipelago,
+    scenario: &ScenarioIdentityV0,
+) -> Result<()> {
+    let schedule = scenario_schedule(scenario)?;
+    if !schedule.is_empty() {
+        archipelago
+            .install_schedule(schedule, resolve_scheduled_config_patch)
+            .context("admit archipelago scenario schedule")?;
+    }
+    Ok(())
+}
+
+fn resolve_recorded_archipelago_patch(
+    current: &ScriptBotsConfig,
+    patch: &serde_json::Value,
+) -> Result<ScriptBotsConfig, String> {
+    let resolved = resolve_scheduled_config_patch(current, patch)?;
+    if resolved.persistence_interval != 1 || resolved.replay_event_tick_cap == 0 {
+        return Err(
+            "recorded archipelago schedule must preserve persistence_interval=1 and per-tick replay capture"
+                .to_owned(),
+        );
+    }
+    Ok(resolved)
+}
+
+fn validate_recorded_configurations(configs: &[(IslandId, ScriptBotsConfig)]) -> Result<()> {
+    let mut grid_cells = 0_u64;
+    let mut population_floors = 0_usize;
+    let mut spawn_counts = 0_usize;
+    for (id, config) in configs {
+        config.validate()?;
+        ensure!(
+            config.rng_seed.is_some()
+                && config.persistence_interval == 1
+                && config.replay_event_tick_cap > 0,
+            "island {} requires a seed, persistence_interval=1 and per-tick replay capture",
+            id.0
+        );
+        grid_cells = grid_cells
+            .checked_add(
+                u64::from(config.world_width / config.food_cell_size)
+                    * u64::from(config.world_height / config.food_cell_size),
+            )
+            .context("archipelago scenario grid budget overflowed")?;
+        if !config.closed {
+            population_floors = population_floors
+                .checked_add(config.population_minimum)
+                .context("archipelago scenario population-floor budget overflowed")?;
+            if config.population_spawn_interval != 0 {
+                spawn_counts = spawn_counts
+                    .checked_add(usize::try_from(config.population_spawn_count)?)
+                    .context("archipelago scenario population-spawn budget overflowed")?;
+            }
+        }
+    }
+    ensure!(
+        grid_cells <= MAX_REPLAY_GRID_CELLS
+            && population_floors <= MAX_REPLAY_POPULATION
+            && spawn_counts <= MAX_REPLAY_POPULATION,
+        "archipelago scenario exceeds its replay grid or population admission bound"
+    );
+    Ok(())
+}
+
+fn install_recorded_scenario_schedule(
+    archipelago: &mut Archipelago,
+    scenario: &ScenarioIdentityV0,
+) -> Result<()> {
+    let schedule = scenario_schedule(scenario)?;
+    let mut configs = archipelago
+        .islands()
+        .map(|island| (island.id, island.effective_config.clone()))
+        .collect::<Vec<_>>();
+    validate_recorded_configurations(&configs)?;
+    // Preflight the entire finite input, including the suffix after this recording's
+    // horizon: that suffix is retained for portable continuation, not discarded.
+    for patch in &schedule {
+        let value = patch.decode_patch().map_err(anyhow::Error::msg)?;
+        for (id, config) in &mut configs {
+            *config = resolve_recorded_archipelago_patch(config, &value)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("island {} scheduled patch {}", id.0, patch.sequence))?;
+        }
+        validate_recorded_configurations(&configs)?;
+    }
+    if !schedule.is_empty() {
+        archipelago
+            .install_schedule(schedule, resolve_recorded_archipelago_patch)
+            .context("admit recorded archipelago scenario schedule")?;
+    }
+    Ok(())
+}
+
+fn validate_primary_launch(archipelago: &Archipelago, manifest: &RunManifestV3) -> Result<()> {
+    let observed = archipelago.with_island_world(IslandId(0), |world| {
+        RunManifestV3::from_world_with_provenance(
+            manifest.identity.clone(),
+            manifest.scenario.clone(),
+            world,
+            manifest.build.clone(),
+        )
+    })??;
+    let declared = serde_json::to_value(manifest)?;
+    let observed = serde_json::to_value(observed)?;
+    for field in [
+        "root_seed",
+        "random_streams",
+        "agent_substream_protocol",
+        "agent_rng_counters",
+        "next_agent_uid",
+        "next_spawn_ordinal",
+        "next_birth_ordinal",
+        "normalized_config",
+        "config_digest",
+        "config_digest_encoding",
+        "brain_roster",
+    ] {
+        ensure!(
+            declared[field] == observed[field],
+            "reconstructed primary-island {field} differs from the recorded launch"
+        );
+    }
+    Ok(())
+}
+
 /// Run populations through sole-owner hosts and one atomic science/migration writer.
 ///
 /// The supplied manifest describes the first island's launch world. The embedded
@@ -492,6 +660,22 @@ pub fn run_recorded_archipelago(
         "recorded archipelago founder recipe {} differs from manifest declaration {population_recipe}",
         founders.id()
     );
+    let declared: RunManifestV3 = serde_json::from_value(manifest_json.clone())
+        .context("recorded archipelago requires a complete application run manifest")?;
+    ensure!(
+        declared.to_storage_record()? == manifest,
+        "archipelago manifest and queryable run provenance disagree"
+    );
+    ensure!(
+        declared.identity.requested_tick_budget == Some(ticks)
+            && declared.identity.live_run_policy.is_none()
+            && declared.bootstrap_evidence.is_none(),
+        "recorded archipelago requires its original finite tick-zero launch manifest"
+    );
+    validate_primary_launch(&archipelago, &declared)?;
+    install_recorded_scenario_schedule(&mut archipelago, &declared.scenario)?;
+    let scenario_schedule = (!declared.scenario.interventions.is_empty())
+        .then_some(SCENARIO_SCHEDULE_CONTRACT);
     let manifest_object = manifest_json
         .as_object_mut()
         .context("run manifest must be a JSON object")?;
@@ -507,6 +691,7 @@ pub fn run_recorded_archipelago(
             "rayon_threads": rayon_threads,
             "step_topology": "sequential_ascending", "host_journal": "committed_volatile",
             "science_storage": "complete_barriers", "islands": islands,
+            "scenario_schedule": scenario_schedule,
         }),
     );
     manifest.manifest_json = serde_json::to_string(&manifest_json)?;
@@ -581,6 +766,8 @@ pub fn run_recorded_archipelago(
             "db": path, "run_id": run_id, "root_seed": root_seed, "ticks": ticks,
             "island_count": island_count, "migration": migration_status,
             "founder_recipe": founders.id(),
+            "scenario_schedule": scenario_schedule,
+            "scheduled_patch_count": declared.scenario.interventions.len(),
             "migration_policy": migration_policy, "migration_count": migration_count,
             "rayon_threads": rayon_threads,
             "step_topology": "sequential_ascending", "host_journal": "committed_volatile",
@@ -668,10 +855,16 @@ pub fn continue_archipelago(args: &ContinueArchipelagoArgs) -> Result<serde_json
         .num_threads(args.threads.get())
         .build()?;
     pool.install(|| {
-        let mut archipelago = Archipelago::restore_checkpoint_v1(&checkpoint, |meta| {
-            create_brain_registry_for_config(args.brain, &meta.effective_config)
-                .map_err(|error| format!("{error:#}"))
-        })
+        let mut archipelago = Archipelago::restore_checkpoint_v1_with_resolver(
+            &checkpoint,
+            |meta| {
+                create_brain_registry_for_config(args.brain, &meta.effective_config)
+                    .map_err(|error| format!("{error:#}"))
+            },
+            checkpoint.config_schedule().is_some().then_some(
+                resolve_scheduled_config_patch as scriptbots_runtime::PreparedConfigPatchResolver,
+            ),
+        )
         .context("saved archipelago refused executable owner restoration")?;
         let mut migration_count = 0_u64;
         for _ in 0..args.barriers.get() {
@@ -813,6 +1006,8 @@ struct RecordedArchipelagoManifest {
     step_topology: String,
     host_journal: String,
     science_storage: String,
+    #[serde(default)]
+    scenario_schedule: Option<String>,
     islands: Vec<scriptbots_runtime::IslandMeta>,
 }
 
@@ -907,10 +1102,14 @@ fn prepare_archipelago_replay(
         manifest.identity.requested_tick_budget == Some(metadata.ticks)
             && manifest.identity.live_run_policy.is_none()
             && manifest.bootstrap_evidence.is_none()
-            && manifest.scenario.bootstrap_ticks == 0
-            && manifest.scenario.interventions.is_empty(),
-        "recorded archipelago replay requires the original finite tick-zero launch without external interventions"
+            && manifest.scenario.bootstrap_ticks == 0,
+        "recorded archipelago replay requires the original finite tick-zero launch with zero bootstrap ticks"
     );
+    match metadata.scenario_schedule.as_deref() {
+        Some(SCENARIO_SCHEDULE_CONTRACT) => {}
+        None if manifest.scenario.interventions.is_empty() => {}
+        _ => bail!("recorded archipelago has an unsupported or missing scenario schedule contract"),
+    }
     ensure!(
         replay_build_matches(&manifest.build),
         "recorded archipelago build identity differs from this executable"
@@ -1227,34 +1426,8 @@ fn replay_archipelago_reader(
         serde_json::to_value(&reconstructed)? == serde_json::to_value(&metadata.islands)?,
         "reconstructed island configurations, hashes, or session identities differ from the recorded launch"
     );
-    let observed_manifest = archipelago.with_island_world(IslandId(0), |world| {
-        RunManifestV3::from_world_with_provenance(
-            manifest.identity.clone(),
-            manifest.scenario.clone(),
-            world,
-            manifest.build.clone(),
-        )
-    })??;
-    let declared = serde_json::to_value(&manifest)?;
-    let observed = serde_json::to_value(&observed_manifest)?;
-    for field in [
-        "root_seed",
-        "random_streams",
-        "agent_substream_protocol",
-        "agent_rng_counters",
-        "next_agent_uid",
-        "next_spawn_ordinal",
-        "next_birth_ordinal",
-        "normalized_config",
-        "config_digest",
-        "config_digest_encoding",
-        "brain_roster",
-    ] {
-        ensure!(
-            declared[field] == observed[field],
-            "reconstructed primary-island {field} differs from the recorded launch"
-        );
-    }
+    validate_primary_launch(&archipelago, &manifest)?;
+    install_recorded_scenario_schedule(&mut archipelago, &manifest.scenario)?;
     validate_replay_population(&archipelago)?;
     let mut report = ArchipelagoReplayReport {
         schema: "scriptbots.archipelago-replay.v1",
@@ -1974,6 +2147,78 @@ mod tests {
             assert!(!database.exists());
         }
         assert!(directory.path().read_dir()?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_schedule_admission_refuses_invalid_future_patches_before_storage() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = ScriptBotsConfig {
+            rng_seed: Some(42),
+            persistence_interval: 1,
+            closed: true,
+            world_width: 600,
+            world_height: 600,
+            ..Default::default()
+        };
+        for (name, patch) in [
+            ("persistence", serde_json::json!({"persistence_interval": 2})),
+            ("replay", serde_json::json!({"replay_event_tick_cap": 0})),
+            ("seed", serde_json::json!({"rng_seed": 99})),
+            ("geometry", serde_json::json!({"world_width": 1200})),
+            (
+                "population-budget",
+                serde_json::json!({"closed": false, "population_minimum": 100_001}),
+            ),
+            ("non-object", serde_json::Value::Null),
+        ] {
+            let database = directory.path().join(format!("{name}.sqlite"));
+            let result = run_recorded_archipelago(
+                config.clone(),
+                2,
+                2,
+                BrainPreset::Mlp,
+                FounderRecipe::Spread,
+                database.to_str().context("test database path")?,
+                &RecordedArchipelagoOptions::default(),
+                |world| {
+                    let mut scenario = ScenarioIdentityV0::caller_seeded("future-schedule");
+                    scenario.population_recipe = format!("{};brain=mlp", FounderRecipe::Spread.id());
+                    scenario.interventions.push(crate::ScenarioInterventionV1 {
+                        tick: 100,
+                        set: patch,
+                    });
+                    Ok(RunManifestV3::from_world_with_provenance(
+                        crate::RunIdentityV1::new(RunId::new(1), 0, Some(2), None),
+                        scenario,
+                        world,
+                        BuildProvenanceV0::current(),
+                    )?
+                    .to_storage_record()?)
+                },
+            );
+            assert!(result.is_err(), "{name} must refuse even beyond the recording horizon");
+            assert!(!database.exists(), "{name} created output before schedule admission");
+        }
+        assert!(directory.path().read_dir()?.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_scenario_schedule_preserves_same_boundary_document_order() -> Result<()> {
+        let mut scenario = ScenarioIdentityV0::caller_seeded("ordered-schedule");
+        scenario.interventions = vec![
+            crate::ScenarioInterventionV1 { tick: 3, set: serde_json::json!({"closed": true}) },
+            crate::ScenarioInterventionV1 { tick: 0, set: serde_json::json!({"food_growth_rate": 0.03}) },
+            crate::ScenarioInterventionV1 { tick: 3, set: serde_json::json!({"closed": false}) },
+        ];
+        let schedule = scenario_schedule(&scenario)?;
+        assert_eq!(schedule.iter().map(|patch| patch.sequence).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(schedule.iter().map(|patch| patch.due_tick.0).collect::<Vec<_>>(), [0, 3, 3]);
+        assert_eq!(schedule[1].decode_patch().map_err(anyhow::Error::msg)?, serde_json::json!({"closed": true}));
+        assert_eq!(schedule[2].decode_patch().map_err(anyhow::Error::msg)?, serde_json::json!({"closed": false}));
+        scenario.bootstrap_ticks = 1;
+        assert!(scenario_schedule(&scenario).is_err());
         Ok(())
     }
 

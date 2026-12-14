@@ -2,6 +2,47 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Scheduled recorded islands and portable continuation (2026-12-14):**
+[Source implemented — Codex; contributions to `bd-16g.5` and `bd-2z0.11.9`;
+native qualification remains open]
+
+Recorded archipelagos now execute the retained scenario's ordered configuration
+schedule in every island owner, reconstruct it during replay, and preserve its
+pending suffix through portable continuation. A patch at completed tick T applies
+before science tick T+1, after any migration at T. Same-boundary document order,
+tick-zero actions and heterogeneous island configurations remain explicit.
+
+Launch metadata stays separate from each owner's current scheduled configuration.
+Portable cuts bind the original input, exact completed cursor, current config
+revision, retained outcomes and pending suffix, including when older outcomes have
+left bounded history. Restoration validates the canonical patch interpretation
+before constructing executable registries. Unscheduled historical cuts keep their
+original contract. Admission protects construction-only fields, recording cadence,
+replay capture and bounded replay resources before creating a database, including
+for patches beyond the recorded horizon. Nonzero bootstrap remains unsupported.
+
+Four runtime regression cases cover migration and intermediate-barrier actions,
+exact continuation, all-island preflight, same-value patches beyond retained
+history, and corrupted schedule provenance. Application regressions cover actual
+three-island recording, replay across thread counts, retained-value/boundary
+mutations, invalid future input and checkpoint continuation versus uninterrupted
+execution. These are authored regression sources, not executed acceptance.
+
+The exact pinned Rust toolchain was restored through DSR, but dependency acquisition
+hit shared disk exhaustion before compilation. The executor then disconnected and
+failed to reconnect with a 502 response before feature syntax or runtime checks
+could execute. Manually authored patches were recovered against exact GitHub base
+blobs for review/publication. Native compilation, formatting and executable
+qualification remain required; no parent bead is closed.
+
+**Inspected native archive resurrection (2026-12-14):**
+[Currently In Progress — Codex; contributions to `bd-2z0.12.2` and `bd-16g.6.3`]
+
+Expose saved archive cells to the native study composer and admit resurrection
+from the exact inspected elite only after verifying the saved source, cell and
+genome identity, immediate boundary and population headroom. Reuse the existing
+isolated scientific study service and preserve exact retry identity.
+
 **Complete seeded study futures and retained recovery observations (2026-12-13):**
 [Source implemented — Codex; extends the paired study functionality of
 `bd-2z0.11.4`; executable qualification remains separate]
