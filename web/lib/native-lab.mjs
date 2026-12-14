@@ -873,7 +873,7 @@ export function nativeLab({ loadWasm = loadDecoder, createReplayWorker, onReview
         comfort_band: number("lab-comfort-band", "Temperature comfort band"),
       } }; break;
       case "cooperation": value = { type: "Cooperation", params: {
-        food_sharing_rate: number("lab-sharing-rate", "Legacy sharing fraction"),
+        food_sharing_rate: number("lab-sharing-rate", "Donor reserve fraction"),
         food_transfer_rate: number("lab-transfer-rate", "Sharing transfer amount"),
         food_sharing_distance: number("lab-sharing-distance", "Sharing distance"),
         reproduction_partner_chance: number("lab-partner-chance", "Crossover partner chance", true),

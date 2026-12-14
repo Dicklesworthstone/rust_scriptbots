@@ -27,6 +27,17 @@ intervention. Empty population baselines/control endpoints remain explicitly
 unavailable for relative percentages. No observation is presented as proof of
 causality, irreversibility or independent-seed statistical significance.
 
+The native study composers also expose temperature-discomfort and cooperation
+presets through the existing isolated study service. Their exact settings are
+shown before admission: discomfort multiplier 0.01 and comfort band 0.1, or donor
+fraction 0.9, maximum transfer 0.5 energy per recipient and distance 40 world units.
+Saved climate/exponent, sharing-radius limits and crossover chance remain relevant
+and are explicitly disclosed. Both presets preserve the chosen delay, saved source
+and unchanged control. Browser form explanations now describe the active donor
+fraction and the health-and-energy discomfort penalty correctly. New regressions
+inspect retained plans, command boundaries, pre-treatment observations and native
+choice/disclosure behavior without claiming that those native journeys executed.
+
 Shared native validation and the browser parser bind those observations to the
 actual baseline, trough, endpoint and retained trajectory mean. Contradictory
 thresholds, timing, signs, non-finite reductions and untraced differences are

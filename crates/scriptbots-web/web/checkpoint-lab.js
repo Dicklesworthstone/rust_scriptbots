@@ -197,7 +197,7 @@ export function validateLabIntervention(value) {
   } else if (value.type === "Cooperation" && keys(p,
     ["food_sharing_rate", "food_transfer_rate", "food_sharing_distance"], ["reproduction_partner_chance"])) {
     if (!scalar(p.food_sharing_rate) || p.food_sharing_rate < 0 || p.food_sharing_rate > 1) {
-      throw new Error("Legacy sharing fraction must be finite and between zero and one");
+      throw new Error("Donor reserve fraction must be finite and between zero and one");
     }
     if (!scalar(p.food_transfer_rate) || p.food_transfer_rate < 0) {
       throw new Error("Sharing transfer amount must be finite and nonnegative");

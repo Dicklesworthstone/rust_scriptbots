@@ -4811,7 +4811,7 @@ pub mod renderer {
         draft: scriptbots_runtime::lab_workflows::LabBranchDraft,
     ) -> Result<scriptbots_runtime::lab_workflows::LabWorkflowResponse, crate::control::ControlError>
     {
-        use crate::branch_study::StudyIntervention;
+        use crate::branch_study::{CooperationParams, StudyIntervention};
         use crate::control::{CheckpointBranchRequest, ControlError};
         use scriptbots_runtime::lab_workflows::{
             LabBranchTreatment, LabWorkflowResponse, checkpoint_request_identity_is_valid,
@@ -4850,6 +4850,18 @@ pub mod renderer {
             }),
             LabBranchTreatment::ClosedWorld => {
                 Some(StudyIntervention::ClosedWorld { closed: true })
+            }
+            LabBranchTreatment::TemperatureStress => Some(StudyIntervention::TemperatureShift {
+                discomfort_rate: 0.01,
+                comfort_band: 0.1,
+            }),
+            LabBranchTreatment::Cooperation => {
+                Some(StudyIntervention::Cooperation(CooperationParams {
+                    food_sharing_rate: 0.9,
+                    food_transfer_rate: 0.5,
+                    food_sharing_distance: 40.0,
+                    reproduction_partner_chance: None,
+                }))
             }
         };
         let idempotency_key = format!(
@@ -6566,6 +6578,208 @@ pub mod renderer {
             );
             assert_eq!(host.port.scientific_digest_v1().unwrap(), before);
             assert_eq!(host.port.snapshot_hub().latest().world.tick, 1);
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn native_lab_thermal_and_cooperation_presets_retain_exact_plans_and_delayed_observations()
+        {
+            use crate::branch_study::{
+                BranchStudyPlan, BranchStudyReport, CooperationParams, StudyIntervention,
+            };
+            use scriptbots_runtime::lab_workflows::{
+                LabBranchDraft, LabBranchTreatment, LabWorkflowRequest as Request,
+                LabWorkflowResponse as Response,
+            };
+
+            struct StopExperiments(crate::control::ControlHandle);
+            impl Drop for StopExperiments {
+                fn drop(&mut self) {
+                    let _ = self.0.data_services().shutdown_experiments();
+                }
+            }
+
+            let root = tempfile::tempdir().unwrap();
+            let mut world = scriptbots_core::WorldState::new(ScriptBotsConfig {
+                rng_seed: Some(739),
+                world_width: 120,
+                world_height: 120,
+                food_cell_size: 20,
+                population_minimum: 0,
+                population_spawn_interval: 0,
+                persistence_interval: 0,
+                closed: true,
+                topography_enabled: false,
+                metabolism_drain: 0.0,
+                movement_drain: 0.0,
+                temperature_discomfort_rate: 0.0,
+                temperature_comfort_band: 0.3,
+                food_sharing_rate: 0.2,
+                food_transfer_rate: 0.05,
+                food_sharing_distance: 20.0,
+                food_sharing_radius: 12.0,
+                reproduction_partner_chance: 0.37,
+                aging_health_decay_rate: 0.0,
+                reproduction_energy_threshold: f32::MAX,
+                ..ScriptBotsConfig::default()
+            })
+            .unwrap();
+            let brains = crate::install_brains(&mut world, crate::BrainPreset::Mlp).unwrap();
+            for _ in 0..2 {
+                let id = world
+                    .try_spawn_agent(scriptbots_core::AgentData::default())
+                    .unwrap();
+                assert!(world.bind_agent_brain(id, brains.population()[0]).unwrap());
+            }
+            let host = TestHost::spawn(world);
+            let handle = host
+                .handle()
+                .with_artifacts_dir(root.path().to_path_buf())
+                .unwrap();
+            let _stop = StopExperiments(handle.clone());
+            host.wait_applied(&handle.step().unwrap());
+            let saved = handle
+                .create_checkpoint(crate::control::CheckpointCreateRequest::default())
+                .unwrap();
+            let (_, saved_bytes) = handle.read_artifact_bytes(&saved.checkpoint_id).unwrap();
+            host.wait_applied(&handle.step().unwrap());
+            let live = handle.read_snapshot().unwrap();
+            let live_digest = host.port.scientific_digest_v1().unwrap();
+            let provider = lab_workflow_submit(handle.clone());
+
+            for (preset, expected) in [
+                (
+                    LabBranchTreatment::TemperatureStress,
+                    StudyIntervention::TemperatureShift {
+                        discomfort_rate: 0.01,
+                        comfort_band: 0.1,
+                    },
+                ),
+                (
+                    LabBranchTreatment::Cooperation,
+                    StudyIntervention::Cooperation(CooperationParams {
+                        food_sharing_rate: 0.9,
+                        food_transfer_rate: 0.5,
+                        food_sharing_distance: 40.0,
+                        reproduction_partner_chance: None,
+                    }),
+                ),
+            ] {
+                for delay in [0, 1] {
+                    let response = provider(Request::CreateCheckpointBranch {
+                        request_id: format!("preset-{}-delay-{delay}", preset.key()),
+                        session_id: live.session_id,
+                        draft: LabBranchDraft {
+                            checkpoint: project_lab_checkpoint(saved.clone()),
+                            ticks: 2,
+                            treatment: preset,
+                            intervention_delay_ticks: delay,
+                        },
+                    })
+                    .unwrap();
+                    let Response::CheckpointBranchCreated { branch, .. } = response else {
+                        panic!("native preset must return its admitted saved-source study");
+                    };
+                    assert_eq!(branch.branch_name, preset.key());
+                    assert_eq!(branch.source_tick, saved.tick);
+                    assert_eq!(branch.target_tick, saved.tick + 2);
+                    assert_eq!(branch.intervention_tick, Some(saved.tick + delay));
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    let completed = loop {
+                        let observed = handle.get_checkpoint_branch(&branch.branch_id).unwrap();
+                        if !matches!(observed.status.as_str(), "running" | "cancelling") {
+                            break observed;
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "study timed out: {observed:?}"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    };
+                    assert_eq!(
+                        completed.status, "completed",
+                        "{:?}",
+                        completed.error_reason
+                    );
+                    let artifacts = handle
+                        .list_checkpoint_branch_artifacts(&branch.branch_id, Some(100), None)
+                        .unwrap();
+                    let plan_artifact = artifacts
+                        .items
+                        .iter()
+                        .find(|artifact| artifact.filename == "study_plan.json")
+                        .expect("a native study must retain its executable plan");
+                    let (_, plan_bytes) = handle
+                        .read_artifact_bytes(&plan_artifact.artifact_id)
+                        .unwrap();
+                    let plan: BranchStudyPlan = serde_json::from_slice(&plan_bytes).unwrap();
+                    assert_eq!(plan.base_seed, 739);
+                    assert_eq!(plan.checkpoint_tick, saved.tick);
+                    assert_eq!(plan.horizon_ticks, 2);
+                    assert_eq!(plan.config.temperature_discomfort_rate, 0.0);
+                    assert_eq!(plan.config.temperature_comfort_band, 0.3);
+                    assert_eq!(plan.config.food_sharing_rate, 0.2);
+                    assert_eq!(plan.config.food_transfer_rate, 0.05);
+                    assert_eq!(plan.config.food_sharing_distance, 20.0);
+                    assert_eq!(plan.config.food_sharing_radius, 12.0);
+                    assert_eq!(plan.config.reproduction_partner_chance, 0.37);
+                    assert_eq!(plan.branches.len(), 2);
+                    let control = plan
+                        .branches
+                        .iter()
+                        .find(|arm| arm.branch_id == "control")
+                        .unwrap();
+                    let treatment = plan
+                        .branches
+                        .iter()
+                        .find(|arm| arm.branch_id == "treatment")
+                        .unwrap();
+                    assert_eq!(control.intervention, None);
+                    assert_eq!(control.scheduled_tick, None);
+                    assert_eq!(treatment.intervention.as_ref(), Some(&expected));
+                    assert_eq!(treatment.scheduled_tick, Some(saved.tick + delay));
+                    assert_eq!(
+                        std::fs::read(plan.source_checkpoint.unwrap()).unwrap(),
+                        saved_bytes
+                    );
+
+                    let (_, report_bytes) = handle
+                        .read_artifact_bytes(completed.artifact_id.as_deref().unwrap())
+                        .unwrap();
+                    let report: BranchStudyReport = serde_json::from_slice(&report_bytes).unwrap();
+                    let control = report
+                        .branch_reports
+                        .iter()
+                        .find(|arm| arm.branch_id == "control")
+                        .unwrap();
+                    let treatment = report
+                        .branch_reports
+                        .iter()
+                        .find(|arm| arm.branch_id == "treatment")
+                        .unwrap();
+                    assert!(control.bundle_verified && treatment.bundle_verified);
+                    assert_eq!(control.command_applied_tick, None);
+                    assert_eq!(treatment.command_applied_tick, Some(saved.tick + delay));
+                    assert_eq!(treatment.recovery.baseline_tick, saved.tick + delay);
+                    let preceding_rows = |arm: &crate::branch_study::BranchOutcomeReport| {
+                        std::fs::read_to_string(
+                            std::path::Path::new(arm.bundle_path.as_deref().unwrap())
+                                .join("exports/summary.csv"),
+                        )
+                        .unwrap()
+                        .lines()
+                        .skip(1)
+                        .take(usize::try_from(delay).unwrap() + 1)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                    };
+                    let control_rows = preceding_rows(control);
+                    assert_eq!(control_rows.len(), usize::try_from(delay).unwrap() + 1);
+                    assert_eq!(control_rows, preceding_rows(treatment));
+                    assert_eq!(host.port.scientific_digest_v1().unwrap(), live_digest);
+                    assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &live));
+                }
+            }
         }
 
         #[test]

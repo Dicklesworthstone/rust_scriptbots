@@ -378,12 +378,17 @@ unchanged control start from the same saved cut and run independently of the
 live world. After an uncertain submission, **Retry same study request** retains
 the original source, settings, timing and retry identity even if the form changes.
 
-The transfer amount requests energy for each eligible giver/recipient pair,
-capped by the giver's energy and the recipient's remaining capacity. Agents'
-giving behavior still determines whether they share. Sharing distance must be
-positive; set the transfer amount to zero to disable transfers. The **Legacy
-sharing fraction** is retained in the study configuration for compatibility but
-does not affect the current sharing calculation.
+The maximum transfer amount requests energy for each eligible giver/recipient
+pair. The actual transfer is the smallest of that amount, the **donor reserve
+fraction** multiplied by the donor's current energy, and the recipient's remaining
+capacity up to 2.0 energy. The donor's current energy is recomputed for each
+recipient, so the fraction is not a total per-tick donation cap. Agents' giving
+behavior still determines whether they share.
+
+Sharing distance must be positive and is capped by the saved configuration's
+sharing radius. Set the maximum transfer amount or donor fraction to zero to
+disable transfers. These controls apply only to the treatment; the unchanged
+control retains the saved sharing configuration.
 
 Leave the optional crossover partner chance blank to keep the saved value.
 Entering zero explicitly overrides it to zero; entered values must be between

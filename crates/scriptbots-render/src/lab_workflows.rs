@@ -3741,6 +3741,41 @@ mod tests {
                 && state.branch_capabilities.is_some()
                 && !state.is_busy()
         });
+        for (treatment, label) in [
+            (
+                LabBranchTreatment::TemperatureStress,
+                "Temperature discomfort",
+            ),
+            (LabBranchTreatment::Cooperation, "Cooperation"),
+        ] {
+            assert!(LabBranchTreatment::ALL.contains(&treatment));
+            assert_eq!(treatment.label(), label);
+        }
+        for treatment in LabBranchTreatment::ALL {
+            let selector = match treatment {
+                LabBranchTreatment::Unchanged => "lab-branch-treatment-unchanged",
+                LabBranchTreatment::Drought => "lab-branch-treatment-drought",
+                LabBranchTreatment::FoodBloom => "lab-branch-treatment-food-bloom",
+                LabBranchTreatment::ClosedWorld => "lab-branch-treatment-closed-world",
+                LabBranchTreatment::TemperatureStress => "lab-branch-treatment-temperature-stress",
+                LabBranchTreatment::Cooperation => "lab-branch-treatment-cooperation",
+            };
+            click(&mut lab, selector);
+            context.update(|app| {
+                let draft = hud.read(app).lab_workflows.branch_draft.as_ref().unwrap();
+                assert_eq!(draft.treatment, treatment);
+                assert_eq!(draft.checkpoint, expected_checkpoint);
+                assert_eq!(
+                    draft.intervention_tick(),
+                    (treatment != LabBranchTreatment::Unchanged)
+                        .then_some(expected_checkpoint.tick)
+                );
+            });
+        }
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "selecting a treatment must not admit a study"
+        );
         click(&mut lab, "lab-branch-treatment-food-bloom");
         click(&mut lab, "lab-branch-ticks-10");
         click(&mut lab, "lab-branch-ticks-next");

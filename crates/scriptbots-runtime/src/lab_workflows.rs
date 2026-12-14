@@ -1148,15 +1148,21 @@ pub enum LabBranchTreatment {
     FoodBloom,
     /// Disable newcomer restocking from the chosen treatment boundary.
     ClosedWorld,
+    /// Set discomfort health/energy drain to 0.01 with a comfort band of 0.1.
+    TemperatureStress,
+    /// Set bounded sharing controls while retaining the saved partner chance.
+    Cooperation,
 }
 
 impl LabBranchTreatment {
     /// Complete native treatment vocabulary.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::Unchanged,
         Self::Drought,
         Self::FoodBloom,
         Self::ClosedWorld,
+        Self::TemperatureStress,
+        Self::Cooperation,
     ];
 
     /// Exact human-readable branch name submitted to the managed service.
@@ -1167,6 +1173,8 @@ impl LabBranchTreatment {
             Self::Drought => "drought",
             Self::FoodBloom => "food-bloom",
             Self::ClosedWorld => "closed-world",
+            Self::TemperatureStress => "temperature-stress",
+            Self::Cooperation => "cooperation",
         }
     }
 
@@ -1178,6 +1186,8 @@ impl LabBranchTreatment {
             Self::Drought => "Whole-world drought",
             Self::FoodBloom => "Whole-world food bloom",
             Self::ClosedWorld => "Closed world",
+            Self::TemperatureStress => "Temperature discomfort",
+            Self::Cooperation => "Cooperation",
         }
     }
 
@@ -1195,6 +1205,12 @@ impl LabBranchTreatment {
             Self::ClosedWorld => {
                 "Treatment disables newcomer restocking at the chosen intervention boundary; an unchanged control uses the same source."
             }
+            Self::TemperatureStress => {
+                "From the treatment boundary, set the discomfort health and energy drain multiplier to 0.01 and comfort band to 0.1. The saved temperature field, gradient and discomfort exponent remain in use; this does not warm the world. An unchanged control uses the same saved source."
+            }
+            Self::Cooperation => {
+                "From the treatment boundary, set the donor fraction to 0.9, maximum transfer to 0.5 energy per recipient, and sharing distance to 40 world units. Transfers depend on giving behavior and are capped by the donor's current reserve fraction and recipient capacity; distance remains capped by the saved sharing radius. Keep the saved crossover partner chance. An unchanged control uses the same source."
+            }
         }
     }
 
@@ -1203,7 +1219,11 @@ impl LabBranchTreatment {
     pub const fn branch_count(self) -> u64 {
         match self {
             Self::Unchanged => 1,
-            Self::Drought | Self::FoodBloom | Self::ClosedWorld => 2,
+            Self::Drought
+            | Self::FoodBloom
+            | Self::ClosedWorld
+            | Self::TemperatureStress
+            | Self::Cooperation => 2,
         }
     }
 }
@@ -6887,6 +6907,61 @@ mod tests {
         drain_worker(&mut state);
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(state.branch.as_ref().unwrap().intervention_tick, None);
+    }
+
+    #[test]
+    fn thermal_and_cooperation_studies_retain_delayed_choices_after_uncertain_admission() {
+        for treatment in [
+            LabBranchTreatment::TemperatureStress,
+            LabBranchTreatment::Cooperation,
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let observed = Arc::clone(&calls);
+            let mut state = open_branch_test_composer(Arc::new(move |request| {
+                if request == LabWorkflowRequest::BranchCapabilities {
+                    return Ok(LabWorkflowResponse::BranchCapabilities(
+                        branch_test_capabilities(),
+                    ));
+                }
+                let mut observed = observed.lock().unwrap();
+                observed.push(request.clone());
+                if observed.len() == 1 {
+                    Err("study admitted but its receipt was lost".into())
+                } else {
+                    Ok(branch_test_creation_response(&request))
+                }
+            }));
+            let source = state.branch_draft.as_ref().unwrap().checkpoint.clone();
+            state.dispatch(LabAction::BranchTreatment(treatment));
+            state.dispatch(LabAction::BranchTicks(11));
+            state.dispatch(LabAction::BranchDelay(11));
+            state.dispatch(LabAction::CreateCheckpointBranch);
+            assert!(calls.lock().unwrap().is_empty());
+            state.dispatch(LabAction::BranchDelay(10));
+            assert!(state.can_create_checkpoint_branch());
+            let chosen = state.branch_draft.clone().unwrap();
+            assert_eq!(chosen.checkpoint, source);
+            assert_eq!(chosen.intervention_tick(), Some(source.tick + 10));
+            assert_eq!(chosen.treatment.branch_count(), 2);
+            state.dispatch(LabAction::CreateCheckpointBranch);
+            drain_worker(&mut state);
+            assert!(state.will_retry_branch_creation());
+            state.dispatch(LabAction::BranchTreatment(LabBranchTreatment::Unchanged));
+            state.dispatch(LabAction::BranchDelay(0));
+            assert_eq!(state.branch_draft.as_ref(), Some(&chosen));
+            state.dispatch(LabAction::CreateCheckpointBranch);
+            drain_worker(&mut state);
+            let requests = calls.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0], requests[1]);
+            let LabWorkflowRequest::CreateCheckpointBranch { draft, .. } = &requests[0] else {
+                panic!("the composer must submit a saved-source study");
+            };
+            assert_eq!(draft, &chosen);
+            let receipt = state.branch.as_ref().unwrap();
+            assert_eq!(receipt.branch_name, treatment.key());
+            assert_eq!(receipt.intervention_tick, Some(source.tick + 10));
+        }
     }
 
     #[test]

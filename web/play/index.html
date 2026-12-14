@@ -986,7 +986,7 @@
                 </fieldset>
                 <fieldset data-lab-kinds="temperature" hidden disabled>
                   <legend>Temperature stress</legend>
-                  <label for="lab-discomfort">Discomfort health drain rate
+                  <label for="lab-discomfort">Discomfort health and energy drain multiplier
                     <input id="lab-discomfort" type="number" min="0" step="any" value="0.01" required>
                   </label>
                   <label for="lab-comfort-band">Comfort band around preferred temperature
@@ -995,17 +995,17 @@
                 </fieldset>
                 <fieldset data-lab-kinds="cooperation" hidden disabled>
                   <legend>Sharing and reproduction</legend>
-                  <label for="lab-sharing-rate">Legacy sharing fraction (recorded only, 0–1)
+                  <label for="lab-sharing-rate">Maximum donor reserve fraction per recipient (0–1)
                     <input id="lab-sharing-rate" type="number" min="0" max="1" step="any" value="0.9" aria-describedby="lab-sharing-rate-help" required>
                   </label>
-                  <p id="lab-sharing-rate-help" class="subtle">This fraction is retained in the study. Current sharing behavior uses the transfer amount and distance below.</p>
-                  <label for="lab-transfer-rate">Energy transferred during sharing
+                  <p id="lab-sharing-rate-help" class="subtle">Each eligible transfer is capped by this fraction of the donor's current energy, the maximum transfer amount and the recipient's remaining capacity. Giving behavior still determines whether agents share; zero fraction disables transfers.</p>
+                  <label for="lab-transfer-rate">Maximum energy transferred per recipient
                     <input id="lab-transfer-rate" type="number" min="0" step="any" value="0.5" required>
                   </label>
                   <label for="lab-sharing-distance">Sharing distance (positive world units)
                     <input id="lab-sharing-distance" type="number" min="1e-45" step="any" value="40" required>
                   </label>
-                  <p class="subtle">Use a positive distance. Set the transfer amount to zero to disable sharing.</p>
+                  <p class="subtle">The effective distance is the smaller of this value and the saved sharing radius. Use a positive distance. Set the transfer amount or donor fraction to zero to disable sharing.</p>
                   <label for="lab-partner-chance">Crossover partner chance (optional, 0–1)
                     <input id="lab-partner-chance" type="number" min="0" max="1" step="any" placeholder="Keep saved value" aria-describedby="lab-partner-chance-help">
                   </label>

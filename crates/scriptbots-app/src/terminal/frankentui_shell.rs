@@ -536,6 +536,8 @@ enum BranchTreatment {
     Drought,
     FoodBloom,
     ClosedWorld,
+    TemperatureStress,
+    Cooperation,
 }
 
 impl BranchTreatment {
@@ -543,8 +545,10 @@ impl BranchTreatment {
         match (self, forward) {
             (Self::Unchanged, true) | (Self::FoodBloom, false) => Self::Drought,
             (Self::Drought, true) | (Self::ClosedWorld, false) => Self::FoodBloom,
-            (Self::FoodBloom, true) | (Self::Unchanged, false) => Self::ClosedWorld,
-            (Self::ClosedWorld, true) | (Self::Drought, false) => Self::Unchanged,
+            (Self::FoodBloom, true) | (Self::TemperatureStress, false) => Self::ClosedWorld,
+            (Self::ClosedWorld, true) | (Self::Cooperation, false) => Self::TemperatureStress,
+            (Self::TemperatureStress, true) | (Self::Unchanged, false) => Self::Cooperation,
+            (Self::Cooperation, true) | (Self::Drought, false) => Self::Unchanged,
         }
     }
 
@@ -554,11 +558,29 @@ impl BranchTreatment {
             Self::Drought => "Drought (halt growth from treatment through finish) + control",
             Self::FoodBloom => "Food bloom (+0.5 per cell) + control",
             Self::ClosedWorld => "Close world (disable restocking) + control",
+            Self::TemperatureStress => "Temperature discomfort + control",
+            Self::Cooperation => "Cooperation (sharing limits) + control",
+        }
+    }
+
+    fn details(self) -> &'static [&'static str] {
+        match self {
+            Self::TemperatureStress => &[
+                "Sets health/energy discomfort multiplier 0.01 and comfort band 0.1.",
+                "Saved temperature field, gradient and exponent stay in use.",
+            ],
+            Self::Cooperation => &[
+                "Sets max transfer 0.5 energy and donor fraction 0.9 per recipient.",
+                "Uses current donor energy, recipient capacity and giving intent >0.5.",
+                "Sets distance 40 world units, capped by saved sharing radius.",
+                "Keeps the saved crossover partner chance.",
+            ],
+            Self::Unchanged | Self::Drought | Self::FoodBloom | Self::ClosedWorld => &[],
         }
     }
 
     fn intervention(self, ticks: u64) -> Option<crate::branch_study::StudyIntervention> {
-        use crate::branch_study::StudyIntervention;
+        use crate::branch_study::{CooperationParams, StudyIntervention};
         match self {
             Self::Unchanged => None,
             Self::Drought => Some(StudyIntervention::Drought {
@@ -572,6 +594,16 @@ impl BranchTreatment {
                 scorch: 0.0,
             }),
             Self::ClosedWorld => Some(StudyIntervention::ClosedWorld { closed: true }),
+            Self::TemperatureStress => Some(StudyIntervention::TemperatureShift {
+                discomfort_rate: 0.01,
+                comfort_band: 0.1,
+            }),
+            Self::Cooperation => Some(StudyIntervention::Cooperation(CooperationParams {
+                food_sharing_rate: 0.9,
+                food_transfer_rate: 0.5,
+                food_sharing_distance: 40.0,
+                reproduction_partner_chance: None,
+            })),
         }
     }
 }
@@ -1935,7 +1967,7 @@ impl Model for FrankenTuiModel {
                 print_to_frame(frame, 4, 22, "  [Q]      Quit application");
             }
         } else if let Some(draft) = &self.branch_draft {
-            for (row, text) in [
+            let mut rows = vec![
                 "CHECKPOINT BRANCH STUDY".to_owned(),
                 format!("Source: {}", draft.checkpoint_id),
                 format!("Name: {}", draft.branch_name),
@@ -1957,6 +1989,15 @@ impl Model for FrankenTuiModel {
                 } else {
                     "Treatment boundary exceeds the tick counter".into()
                 },
+            ];
+            rows.extend(
+                draft
+                    .treatment
+                    .details()
+                    .iter()
+                    .map(|line| (*line).to_owned()),
+            );
+            rows.extend([
                 "Left/Right: treatment    +/- or Up/Down: horizon".into(),
                 "[/]: delay -/+1 tick    {/}: delay -/+120 ticks".into(),
                 "Enter: start    Esc/X: discard draft".into(),
@@ -1964,10 +2005,8 @@ impl Model for FrankenTuiModel {
                 "Runs an independent scientific future; the live run stays attached.".into(),
                 "Treatments include an unchanged control from the same saved state.".into(),
                 "Reports compare trajectories; one source is not independent replication.".into(),
-            ]
-            .iter()
-            .enumerate()
-            {
+            ]);
+            for (row, text) in rows.iter().enumerate() {
                 let y = 3 + row as u16;
                 if y < height.saturating_sub(SHELL_FOOTER_ROWS) {
                     print_to_frame(frame, 2, y, text);
@@ -2533,7 +2572,7 @@ mod tests {
 
     #[test]
     fn checkpoint_branch_draft_bounds_choices_and_retains_pending_intent_until_observation() {
-        use crate::branch_study::StudyIntervention;
+        use crate::branch_study::{CooperationParams, StudyIntervention};
         use crate::control::MAX_CHECKPOINT_BRANCH_TICKS;
         for (steps_right, expected) in [
             (0, None),
@@ -2554,6 +2593,22 @@ mod tests {
                 }),
             ),
             (3, Some(StudyIntervention::ClosedWorld { closed: true })),
+            (
+                4,
+                Some(StudyIntervention::TemperatureShift {
+                    discomfort_rate: 0.01,
+                    comfort_band: 0.1,
+                }),
+            ),
+            (
+                5,
+                Some(StudyIntervention::Cooperation(CooperationParams {
+                    food_sharing_rate: 0.9,
+                    food_transfer_rate: 0.5,
+                    food_sharing_distance: 40.0,
+                    reproduction_partner_chance: None,
+                })),
+            ),
         ] {
             let mut harness = checkpoint_branch_harness();
             harness.inject_key(KeyCode::Char('n'));
@@ -2625,6 +2680,116 @@ mod tests {
                 ReceiptStatusKind::Pending
             );
         }
+    }
+
+    #[test]
+    fn checkpoint_branch_thermal_and_cooperation_presets_disclose_and_freeze_delayed_inputs() {
+        use crate::branch_study::{CooperationParams, StudyIntervention};
+        for (steps_right, expected, disclosures) in [
+            (
+                4,
+                StudyIntervention::TemperatureShift {
+                    discomfort_rate: 0.01,
+                    comfort_band: 0.1,
+                },
+                vec![
+                    "Temperature discomfort + control",
+                    "health/energy discomfort multiplier 0.01 and comfort band 0.1",
+                    "Saved temperature field, gradient and exponent stay in use",
+                ],
+            ),
+            (
+                5,
+                StudyIntervention::Cooperation(CooperationParams {
+                    food_sharing_rate: 0.9,
+                    food_transfer_rate: 0.5,
+                    food_sharing_distance: 40.0,
+                    reproduction_partner_chance: None,
+                }),
+                vec![
+                    "Cooperation (sharing limits) + control",
+                    "max transfer 0.5 energy and donor fraction 0.9 per recipient",
+                    "current donor energy, recipient capacity and giving intent >0.5",
+                    "distance 40 world units, capped by saved sharing radius",
+                    "Keeps the saved crossover partner chance",
+                ],
+            ),
+        ] {
+            let mut harness = checkpoint_branch_harness();
+            let live_tick = harness.model().tick;
+            harness.inject_key(KeyCode::Char('n'));
+            for _ in 0..steps_right {
+                harness.inject_key(KeyCode::Right);
+            }
+            harness.inject_key(KeyCode::Down);
+            harness.inject_key(KeyCode::Char('}'));
+            harness.inject_key(KeyCode::Enter);
+            assert_eq!(harness.model().command_counter, 0);
+            assert!(harness.model().branch_draft.is_some());
+            assert_eq!(harness.model_mut().drain_effects().count(), 0);
+            harness.inject_key(KeyCode::Char('['));
+            let frame = harness.capture_frame_str(80, 24);
+            for disclosure in disclosures {
+                assert!(
+                    frame.contains(disclosure),
+                    "missing visible preset detail: {disclosure}"
+                );
+            }
+            assert!(frame.contains("Apply after 119 ticks, at saved-world tick 131"));
+            assert!(frame.contains("Enter: start"));
+            assert!(frame.contains("one source is not independent replication"));
+            assert_eq!(harness.model().tick, live_tick);
+            assert!(harness.model().receipts.is_empty());
+            harness.inject_key(KeyCode::Enter);
+            let effects: Vec<_> = harness.model_mut().drain_effects().collect();
+            let [
+                ShellEffect::BranchCheckpoint {
+                    request_id,
+                    checkpoint_id,
+                    branch_name,
+                    ticks,
+                    intervention_delay_ticks,
+                    intervention,
+                },
+            ] = effects.as_slice()
+            else {
+                panic!("expected one frozen scientific request: {effects:?}");
+            };
+            assert_eq!(request_id, "branch-request-1");
+            assert_eq!(checkpoint_id, "saved-source");
+            assert_eq!(branch_name, "branch-rev-0");
+            assert_eq!(*ticks, 120);
+            assert_eq!(*intervention_delay_ticks, 119);
+            assert_eq!(intervention.as_ref(), Some(&expected));
+            assert_eq!(harness.model().tick, live_tick);
+            assert!(harness.model().branch_request_pending);
+            assert!(harness.model().branch_draft.is_none());
+        }
+
+        // Both navigation directions visit all six choices and wrap to the same source draft.
+        let mut harness = checkpoint_branch_harness();
+        harness.inject_key(KeyCode::Char('n'));
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..6 {
+            let draft = harness.model().branch_draft.as_ref().unwrap();
+            assert_eq!(draft.checkpoint_id, "saved-source");
+            seen.insert(draft.treatment.label());
+            harness.inject_key(KeyCode::Right);
+        }
+        assert_eq!(seen.len(), 6);
+        assert_eq!(
+            harness.model().branch_draft.as_ref().unwrap().treatment,
+            BranchTreatment::Unchanged
+        );
+        for _ in 0..6 {
+            harness.inject_key(KeyCode::Left);
+        }
+        assert_eq!(
+            harness.model().branch_draft.as_ref().unwrap().treatment,
+            BranchTreatment::Unchanged
+        );
+        assert_eq!(harness.model_mut().drain_effects().count(), 0);
+        assert_eq!(harness.model().command_counter, 0);
     }
 
     #[test]

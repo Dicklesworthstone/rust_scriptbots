@@ -5572,6 +5572,55 @@ mod tests {
         wait(&mut app, &|model| {
             model.branch_capabilities.is_some() && !model.is_busy()
         });
+        let rows = panel_rows(
+            app.world().non_send_resource::<LabWorkflows>(),
+            app.world().resource::<LabPresentation>(),
+        );
+        assert!(rows.len() <= MAX_PANEL_ROWS);
+        let choices = rows
+            .iter()
+            .filter_map(|row| match &row.action {
+                Some(PanelAction::Workflow(LabAction::BranchTreatment(treatment))) => {
+                    Some(*treatment)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(choices.as_slice(), LabBranchTreatment::ALL.as_slice());
+        for (treatment, label) in [
+            (
+                LabBranchTreatment::TemperatureStress,
+                "Temperature discomfort",
+            ),
+            (LabBranchTreatment::Cooperation, "Cooperation"),
+        ] {
+            assert!(rows.iter().any(|row| {
+                row.action == Some(PanelAction::Workflow(LabAction::BranchTreatment(treatment)))
+                    && row.enabled
+                    && row.text == label
+            }));
+        }
+        for treatment in LabBranchTreatment::ALL {
+            assert!(press(&mut app, LabAction::BranchTreatment(treatment)));
+            let model = app.world().non_send_resource::<LabWorkflows>();
+            let draft = model.branch_draft.as_ref().unwrap();
+            assert_eq!(draft.treatment, treatment);
+            assert_eq!(draft.checkpoint, study_checkpoint_fixture());
+            assert_eq!(
+                draft.intervention_tick(),
+                (treatment != LabBranchTreatment::Unchanged).then_some(draft.checkpoint.tick)
+            );
+            let rows = panel_rows(model, app.world().resource::<LabPresentation>());
+            assert!(rows.len() <= MAX_PANEL_ROWS);
+            assert!(rows.iter().any(|row| {
+                row.action == Some(PanelAction::Workflow(LabAction::BranchTreatment(treatment)))
+                    && row.text == format!("Selected: {}", treatment.label())
+            }));
+        }
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "selecting a treatment must not admit a study"
+        );
         assert!(press(
             &mut app,
             LabAction::BranchTreatment(LabBranchTreatment::Drought)
