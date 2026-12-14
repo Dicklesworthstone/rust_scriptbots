@@ -37,10 +37,11 @@
 //!
 //! Complete host checkpoints restore auxiliary scientific state into independent futures,
 //! including selection history, imported map temperature and the scrambling RNG. Their saved
-//! session, schedules, journal and recording ownership are not adopted. Raw scientific cuts
-//! and seeded checkpoint studies retain their standalone-state restrictions. Archive resurrection
-//! treatments require a complete source and respect its retained archive, cohort headroom and
-//! the study population limit at the actual intervention boundary.
+//! session, schedules, journal and recording ownership are not adopted. Seeded warmup captures
+//! this same complete state independently for every founding seed. Raw scientific cuts retain
+//! their standalone-state restrictions. Archive resurrection treatments require a complete
+//! source and respect its retained archive, cohort headroom and the study population limit at
+//! the actual intervention boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -54,7 +55,10 @@ use scriptbots_core::{
     Region, ScriptBotsConfig, WorldCheckpointError, WorldCheckpointV1, WorldDigestV1, WorldState,
     WorldStateError, apply_control_command,
 };
-use scriptbots_runtime::{HostCheckpointError, HostCheckpointV1, RunId};
+use scriptbots_runtime::{
+    HostCheckpointError, HostCheckpointV1, HostCore, HostCoreOptions, HostSessionId,
+    PlaybackSnapshot, RunId,
+};
 use scriptbots_storage::{
     RunBundleV1, RunManifestRecord, bundle::RunBundleVerificationLimits,
     bundle::verify_run_bundle_bounded, create_run_bundle_from_artifacts,
@@ -455,7 +459,7 @@ pub struct StudyBranchSpec {
 /// `source_checkpoint` in this JSON plan. When present, the path names an existing
 /// scientific checkpoint; relative paths are resolved from the invocation's working
 /// directory. The plan's config, tick and root seed must match that cut exactly.
-/// Omitting the field retains independently seeded warmup.
+/// Omitting the field retains independently seeded warmup with complete scientific continuity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BranchStudyPlan {
@@ -1486,7 +1490,7 @@ impl BranchStudyOrchestrator {
                 &self.plan.effective_config(),
                 self.plan.total_transitions()?,
                 false,
-                false,
+                true,
             )
         }
     }
@@ -1604,6 +1608,19 @@ impl BranchStudyOrchestrator {
                         reason: "raw checkpoints omit the behavioral archive required by SpawnFromArchive".to_owned(),
                     });
                 }
+                if !saved_source
+                    && !config.archive_enabled
+                    && matches!(
+                        intervention,
+                        StudyIntervention::Core(Intervention::SpawnFromArchive { .. })
+                    )
+                {
+                    return Err(BranchStudyError::InvalidIntervention {
+                        branch_id: branch.branch_id.clone(),
+                        reason: "archive resurrection requires archive_enabled during seeded warmup"
+                            .to_owned(),
+                    });
+                }
                 intervention
                     .validate(self.plan.config.world_width, self.plan.config.world_height)?;
                 if let StudyIntervention::ConfigPatch(patch) = intervention {
@@ -1717,9 +1734,28 @@ impl BranchStudyOrchestrator {
             enforce_study_population(&world)?;
         }
 
-        let checkpoint = world.checkpoint_v1()?;
+        check_study_cancellation(cancellation)?;
+        let checkpoint = {
+            // The warmup has no persistence or pending owner work. A fresh paused
+            // owner exposes the existing complete capture boundary without advancing
+            // another tick or changing the founder, brain or random-stream recipes.
+            // Its private session never becomes authority for the detached branches.
+            let owner = HostCore::new(
+                HostSessionId::new(self.plan.base_seed),
+                world,
+                HostCoreOptions {
+                    initial_playback: PlaybackSnapshot {
+                        paused: true,
+                        speed_multiplier: 1.0,
+                    },
+                    ..HostCoreOptions::default()
+                },
+            )
+            .map_err(HostCheckpointError::from)?;
+            owner.capture_host_checkpoint_v1()?
+        };
         self.execute_checkpoint_branches(
-            StudyCheckpoint::Science(&checkpoint),
+            StudyCheckpoint::Host(&checkpoint),
             BranchStudySource::SeededWarmup,
             cancellation,
         )
@@ -3102,6 +3138,7 @@ fn replicated_summary(report: &ReplicatedBranchStudyReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scriptbots_core::RandomStream as _;
     use tempfile::tempdir;
 
     #[test]
@@ -3416,7 +3453,7 @@ mod tests {
         assert_eq!(runner.plan.total_transitions().unwrap(), 8);
     }
 
-    fn complete_study_fixture() -> (BranchStudyPlan, HostCheckpointV1, WorldState) {
+    fn auxiliary_study_plan() -> BranchStudyPlan {
         let mut plan = replicated_fixture().study;
         plan.config.archive_enabled = true;
         plan.config.archive_interval = 1;
@@ -3426,6 +3463,11 @@ mod tests {
         plan.config.communication_scramble_seed = Some(0x6675_7475);
         plan.config.communication_mi_interval = 1;
         plan.config.communication_mi_window = 4;
+        plan
+    }
+
+    fn complete_study_fixture() -> (BranchStudyPlan, HostCheckpointV1, WorldState) {
+        let mut plan = auxiliary_study_plan();
         let oracle = world_at_checkpoint(&plan);
         let world = world_at_checkpoint(&plan);
         assert!(oracle.agent_count() > 0);
@@ -3448,6 +3490,123 @@ mod tests {
         let checkpoint = owner.capture_host_checkpoint_v1().unwrap();
         plan.config = checkpoint.world_checkpoint().config().clone();
         (plan, checkpoint, oracle)
+    }
+
+    #[test]
+    fn seeded_checkpoint_studies_preserve_auxiliary_science_and_repeatable_outputs() {
+        let directory = tempdir().unwrap();
+        for (name, mode) in [
+            ("novelty", EvolutionSelectionMode::Novelty),
+            ("curiosity", EvolutionSelectionMode::Curiosity { w: 0.5 }),
+        ] {
+            let mut plan = auxiliary_study_plan();
+            plan.config.selection_mode = mode;
+            plan.branches[1] = StudyBranchSpec {
+                branch_id: "second_control".to_owned(),
+                description: "An independently restored unperturbed future".to_owned(),
+                intervention: None,
+                scheduled_tick: None,
+            };
+            let mut oracle = world_at_checkpoint(&plan);
+            assert!(!oracle.archive().unwrap().is_empty());
+            assert!(!oracle.novelty_state().unwrap().scores.is_empty());
+            let stream = oracle.communication_scramble_stream().unwrap();
+            assert_ne!(
+                stream.checkpoint(),
+                scriptbots_core::SmallRngStream::seed_from_u64(stream.seed()).checkpoint(),
+                "the warmup must consume the scrambling stream before it is captured"
+            );
+            let expected_pre = oracle.world_digest_v1().unwrap().overall;
+            for _ in 0..plan.horizon_ticks {
+                oracle.step().unwrap();
+            }
+            let expected_final = oracle.world_digest_v1().unwrap().overall;
+            let output = directory.path().join(name);
+            let report = BranchStudyOrchestrator::new(plan.clone(), output.clone())
+                .execute_study(None)
+                .unwrap();
+            assert_eq!(report.source, BranchStudySource::SeededWarmup);
+            assert_eq!(report.pre_intervention_digest, expected_pre);
+            assert!(report.pre_intervention_digest_verified_for_all_branches);
+            assert_eq!(report.branch_reports.len(), 2);
+            for branch in &report.branch_reports {
+                assert_eq!(branch.final_digest, expected_final);
+                assert_eq!(branch.terminal_sample.tick, plan.final_tick().unwrap());
+                assert!(branch.first_divergence.is_none());
+                assert!(branch.command_applied_tick.is_none());
+                assert!(branch.bundle_verified);
+            }
+
+            let retained_plan: BranchStudyPlan =
+                serde_json::from_slice(&fs::read(output.join("study_plan.json")).unwrap())
+                    .unwrap();
+            assert_eq!(retained_plan, plan);
+            assert!(retained_plan.source_checkpoint.is_none());
+            let reproduced = BranchStudyOrchestrator::new(
+                retained_plan,
+                directory.path().join(format!("{name}-reproduced")),
+            )
+            .execute_study(None)
+            .unwrap();
+            assert_eq!(reproduced.source, BranchStudySource::SeededWarmup);
+            assert_eq!(reproduced.pre_intervention_digest, expected_pre);
+            for (expected, observed) in report.branch_reports.iter().zip(&reproduced.branch_reports) {
+                assert_eq!(observed.terminal_sample, expected.terminal_sample);
+                assert_eq!(exported_run_id(observed), exported_run_id(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn seeded_checkpoint_treatments_enable_selection_and_scrambling_at_the_declared_boundary() {
+        let directory = tempdir().unwrap();
+        for (name, mode) in [
+            ("novelty", EvolutionSelectionMode::Novelty),
+            ("curiosity", EvolutionSelectionMode::Curiosity { w: 0.5 }),
+        ] {
+            let mut plan = auxiliary_study_plan();
+            plan.config.selection_mode = EvolutionSelectionMode::Fitness;
+            plan.config.communication_scramble = false;
+            let due = plan.checkpoint_tick + 1;
+            plan.branches[1].intervention = Some(StudyIntervention::ConfigPatch(
+                serde_json::json!({"selection_mode": mode, "communication_scramble": true}),
+            ));
+            plan.branches[1].scheduled_tick = Some(due);
+            let mut oracle = world_at_checkpoint(&plan);
+            assert!(oracle.novelty_state().is_none());
+            assert!(oracle.communication_scramble_stream().is_none());
+            assert!(!oracle.archive().unwrap().is_empty());
+            for _ in 0..plan.horizon_ticks {
+                if oracle.tick().0 == due {
+                    let mut config = oracle.config().clone();
+                    config.selection_mode = mode;
+                    config.communication_scramble = true;
+                    apply_control_command(
+                        &mut oracle,
+                        ControlCommand::UpdateConfig(Box::new(config)),
+                    )
+                    .unwrap();
+                }
+                oracle.step().unwrap();
+            }
+            assert_eq!(oracle.config().selection_mode, mode);
+            assert!(!oracle.novelty_state().unwrap().scores.is_empty());
+            let stream = oracle.communication_scramble_stream().unwrap();
+            assert_ne!(
+                stream.checkpoint(),
+                scriptbots_core::SmallRngStream::seed_from_u64(stream.seed()).checkpoint()
+            );
+            let report = BranchStudyOrchestrator::new(plan, directory.path().join(name))
+                .execute_study(None)
+                .unwrap();
+            let control = &report.branch_reports[0];
+            let treatment = &report.branch_reports[1];
+            assert_eq!(report.source, BranchStudySource::SeededWarmup);
+            assert_eq!(treatment.final_digest, oracle.world_digest_v1().unwrap().overall);
+            assert_eq!(treatment.command_applied_tick, Some(due));
+            assert_eq!(treatment.first_divergence.as_ref().unwrap().tick, due + 1);
+            assert_ne!(treatment.final_digest, control.final_digest);
+        }
     }
 
     #[test]
@@ -3524,7 +3683,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_checkpoint_archive_treatments_match_real_resurrection_at_the_due_boundary() {
+    fn complete_and_seeded_checkpoint_archive_treatments_match_real_resurrection_at_the_due_boundary() {
         let directory = tempdir().unwrap();
         for delay in [0, 1] {
             let (mut plan, checkpoint, mut oracle) = complete_study_fixture();
@@ -3572,7 +3731,7 @@ mod tests {
                 "the oracle must inject the actual selected archived genome"
             );
             let output = directory.path().join(format!("archive-delay-{delay}"));
-            let report = BranchStudyOrchestrator::new(plan, output.clone())
+            let report = BranchStudyOrchestrator::new(plan.clone(), output.clone())
                 .execute_from_host_checkpoint(&checkpoint, None)
                 .unwrap();
             let control = &report.branch_reports[0];
@@ -3594,6 +3753,21 @@ mod tests {
                 original
             );
             assert_eq!(checkpoint.encode().unwrap(), original);
+
+            let seeded = BranchStudyOrchestrator::new(
+                plan,
+                directory.path().join(format!("seeded-archive-delay-{delay}")),
+            )
+            .execute_study(None)
+            .unwrap();
+            assert_eq!(seeded.source, BranchStudySource::SeededWarmup);
+            assert_eq!(seeded.pre_intervention_digest, report.pre_intervention_digest);
+            for (expected, observed) in report.branch_reports.iter().zip(&seeded.branch_reports) {
+                assert_eq!(observed.terminal_sample, expected.terminal_sample);
+                assert_eq!(observed.command_applied_tick, expected.command_applied_tick);
+                assert_eq!(observed.first_divergence, expected.first_divergence);
+                assert!(observed.bundle_verified);
+            }
         }
     }
 
@@ -3767,7 +3941,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_studies_refuse_missing_selection_history_in_sources_and_treatments() {
+    fn raw_checkpoint_studies_refuse_missing_selection_history_in_sources_and_treatments() {
         let directory = tempdir().unwrap();
         let base = replicated_fixture().study;
         let fitness_source = world_at_checkpoint(&base).checkpoint_v1().unwrap();
@@ -3790,43 +3964,29 @@ mod tests {
             ));
             let (checkpoint, _) = source_world.capture_host_checkpoint_parts_v1().unwrap();
             let original = checkpoint.encode().unwrap();
-            for imported in [false, true] {
-                let output = directory.path().join(format!("mode-{index}-{imported}"));
-                let runner = BranchStudyOrchestrator::new(source_plan.clone(), output.clone());
-                let result = if imported {
-                    runner.execute_from_checkpoint(&checkpoint, None)
-                } else {
-                    runner.execute_study(None)
-                };
-                assert!(matches!(
-                    result,
-                    Err(BranchStudyError::InvalidPlan(ref reason)) if reason.contains("selection history")
-                ));
-                assert!(!output.exists());
-            }
+            let output = directory.path().join(format!("mode-{index}"));
+            let runner = BranchStudyOrchestrator::new(source_plan, output.clone());
+            assert!(matches!(
+                runner.execute_from_checkpoint(&checkpoint, None),
+                Err(BranchStudyError::InvalidPlan(ref reason)) if reason.contains("selection history")
+            ));
+            assert!(!output.exists());
             assert_eq!(checkpoint.encode().unwrap(), original);
 
             let mut treatment_plan = base.clone();
             treatment_plan.branches[1].intervention = Some(StudyIntervention::ConfigPatch(patch));
-            for imported in [false, true] {
-                let output = directory.path().join(format!("patch-{index}-{imported}"));
-                let runner = BranchStudyOrchestrator::new(treatment_plan.clone(), output.clone());
-                let result = if imported {
-                    runner.execute_from_checkpoint(&fitness_source, None)
-                } else {
-                    runner.execute_study(None)
-                };
-                assert!(matches!(
-                    result,
-                    Err(BranchStudyError::InvalidPlan(ref reason)) if reason.contains("selection history")
-                ));
-                assert!(!output.exists());
-            }
+            let output = directory.path().join(format!("patch-{index}"));
+            let runner = BranchStudyOrchestrator::new(treatment_plan, output.clone());
+            assert!(matches!(
+                runner.execute_from_checkpoint(&fitness_source, None),
+                Err(BranchStudyError::InvalidPlan(ref reason)) if reason.contains("selection history")
+            ));
+            assert!(!output.exists());
         }
     }
 
     #[test]
-    fn checkpoint_studies_refuse_missing_scramble_rng_in_sources_and_treatments() {
+    fn raw_checkpoint_studies_refuse_missing_scramble_rng_in_sources_and_treatments() {
         let directory = tempdir().unwrap();
         let base = replicated_fixture().study;
         let fitness_source = world_at_checkpoint(&base).checkpoint_v1().unwrap();
@@ -3841,43 +4001,29 @@ mod tests {
         ));
         let (checkpoint, _) = source_world.capture_host_checkpoint_parts_v1().unwrap();
         let original = checkpoint.encode().unwrap();
-        for imported in [false, true] {
-            let output = directory.path().join(format!("source-{imported}"));
-            let runner = BranchStudyOrchestrator::new(source_plan.clone(), output.clone());
-            let result = if imported {
-                runner.execute_from_checkpoint(&checkpoint, None)
-            } else {
-                runner.execute_study(None)
-            };
-            assert!(matches!(
-                result,
-                Err(BranchStudyError::InvalidPlan(ref reason)) if reason.contains("scrambling RNG")
-            ));
-            assert!(!output.exists());
-        }
+        let output = directory.path().join("source");
+        let runner = BranchStudyOrchestrator::new(source_plan, output.clone());
+        assert!(matches!(
+            runner.execute_from_checkpoint(&checkpoint, None),
+            Err(BranchStudyError::InvalidPlan(ref reason)) if reason.contains("scrambling RNG")
+        ));
+        assert!(!output.exists());
         let mut treatment_plan = base;
         treatment_plan.branches[1].intervention = Some(StudyIntervention::ConfigPatch(
             serde_json::json!({"communication_scramble": true}),
         ));
-        for imported in [false, true] {
-            let output = directory.path().join(format!("patch-{imported}"));
-            let runner = BranchStudyOrchestrator::new(treatment_plan.clone(), output.clone());
-            let result = if imported {
-                runner.execute_from_checkpoint(&fitness_source, None)
-            } else {
-                runner.execute_study(None)
-            };
-            assert!(matches!(
-                result,
-                Err(BranchStudyError::InvalidPlan(ref reason)) if reason.contains("scrambling RNG")
-            ));
-            assert!(!output.exists());
-        }
+        let output = directory.path().join("patch");
+        let runner = BranchStudyOrchestrator::new(treatment_plan, output.clone());
+        assert!(matches!(
+            runner.execute_from_checkpoint(&fitness_source, None),
+            Err(BranchStudyError::InvalidPlan(ref reason)) if reason.contains("scrambling RNG")
+        ));
+        assert!(!output.exists());
         assert_eq!(checkpoint.encode().unwrap(), original);
     }
 
     #[test]
-    fn checkpoint_studies_refuse_archive_dependent_treatments_before_output() {
+    fn raw_checkpoint_studies_refuse_archive_dependent_treatments_before_output() {
         let directory = tempdir().unwrap();
         let mut plan = replicated_fixture().study;
         plan.config.archive_enabled = true;
@@ -3894,21 +4040,45 @@ mod tests {
         let (checkpoint, _) = world_at_checkpoint(&plan)
             .capture_host_checkpoint_parts_v1()
             .unwrap();
-        for imported in [false, true] {
-            let output = directory.path().join(format!("archive-{imported}"));
-            let runner = BranchStudyOrchestrator::new(plan.clone(), output.clone());
-            let result = if imported {
-                runner.execute_from_checkpoint(&checkpoint, None)
-            } else {
-                runner.execute_study(None)
-            };
-            assert!(matches!(
-                result,
-                Err(BranchStudyError::InvalidIntervention { ref reason, .. })
-                    if reason.contains("archive")
-            ));
-            assert!(!output.exists());
-        }
+        let output = directory.path().join("archive");
+        let runner = BranchStudyOrchestrator::new(plan, output.clone());
+        assert!(matches!(
+            runner.execute_from_checkpoint(&checkpoint, None),
+            Err(BranchStudyError::InvalidIntervention { ref reason, .. })
+                if reason.contains("archive")
+        ));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn seeded_archive_resurrection_requires_an_archive_before_claiming_output() {
+        let directory = tempdir().unwrap();
+        let mut plan = replicated_fixture();
+        assert!(!plan.study.config.archive_enabled);
+        plan.study.branches[1].intervention =
+            Some(StudyIntervention::Core(Intervention::SpawnFromArchive {
+                selector: scriptbots_core::CellSelector::TopKByQuality(1),
+                placement: scriptbots_core::Placement::Seeded {
+                    region: Region::All,
+                    seed: 1111,
+                },
+                headroom: Some(1),
+                herbivore_tendency: None,
+            }));
+        let output = directory.path().join("seeded");
+        assert!(matches!(
+            BranchStudyOrchestrator::new(plan.study.clone(), output.clone()).execute_study(None),
+            Err(BranchStudyError::InvalidIntervention { ref reason, .. })
+                if reason.contains("archive_enabled during seeded warmup")
+        ));
+        assert!(!output.exists());
+        let output = directory.path().join("replicated");
+        assert!(matches!(
+            ReplicatedBranchStudyOrchestrator::new(plan, output.clone()).execute_study(None),
+            Err(BranchStudyError::InvalidIntervention { ref reason, .. })
+                if reason.contains("archive_enabled during seeded warmup")
+        ));
+        assert!(!output.exists());
     }
 
     #[test]
@@ -4182,6 +4352,77 @@ mod tests {
             !output.exists(),
             "no rejected plan reserves its destination"
         );
+    }
+
+    #[test]
+    fn replicated_checkpoint_studies_preserve_independent_auxiliary_histories() {
+        let directory = tempdir().unwrap();
+        let mut study = auxiliary_study_plan();
+        let due = study.checkpoint_tick + 1;
+        let intervention = Intervention::SpawnFromArchive {
+            selector: scriptbots_core::CellSelector::TopKByQuality(1),
+            placement: scriptbots_core::Placement::Seeded {
+                region: Region::All,
+                seed: 1111,
+            },
+            headroom: Some(1),
+            herbivore_tendency: Some(0.7),
+        };
+        study.branches[1].intervention = Some(StudyIntervention::Core(intervention.clone()));
+        study.branches[1].scheduled_tick = Some(due);
+        let plan = ReplicatedBranchStudyPlan {
+            study,
+            seeds: vec![42, 137],
+        };
+        let runner =
+            ReplicatedBranchStudyOrchestrator::new(plan.clone(), directory.path().join("study"));
+        let report = runner.execute_study(None).unwrap();
+        assert_eq!(report.replicates.len(), plan.seeds.len());
+        assert_ne!(
+            report.replicates[0].report.pre_intervention_digest,
+            report.replicates[1].report.pre_intervention_digest,
+            "independent seeds must produce different warmed scientific states"
+        );
+        let mut run_ids = BTreeSet::new();
+        for (&seed, replicate) in plan.seeds.iter().zip(&report.replicates) {
+            assert_eq!(replicate.seed, seed);
+            assert_eq!(replicate.report.base_seed, seed);
+            assert_eq!(replicate.report.source, BranchStudySource::SeededWarmup);
+            let mut oracle_plan = plan.study.clone();
+            oracle_plan.base_seed = seed;
+            for branch in &replicate.report.branch_reports {
+                let mut oracle = world_at_checkpoint(&oracle_plan);
+                assert!(!oracle.archive().unwrap().is_empty());
+                assert!(!oracle.novelty_state().unwrap().scores.is_empty());
+                assert_eq!(
+                    oracle.world_digest_v1().unwrap().overall,
+                    replicate.report.pre_intervention_digest
+                );
+                for _ in 0..oracle_plan.horizon_ticks {
+                    if branch.branch_id != "control" && oracle.tick().0 == due {
+                        oracle.enqueue_intervention(intervention.clone()).unwrap();
+                    }
+                    oracle.step().unwrap();
+                }
+                assert_eq!(branch.final_digest, oracle.world_digest_v1().unwrap().overall);
+                assert_eq!(branch.terminal_sample.tick, report.endpoint_tick);
+                assert!(run_ids.insert(exported_run_id(branch)));
+                if branch.branch_id == "control" {
+                    assert!(branch.command_applied_tick.is_none());
+                } else {
+                    assert_eq!(branch.command_applied_tick, Some(due));
+                    assert_eq!(branch.first_divergence.as_ref().unwrap().tick, due + 1);
+                }
+            }
+        }
+        assert_eq!(run_ids.len(), plan.seeds.len() * plan.study.branches.len());
+        for effect in report.endpoint_effects["resource_shock"].values() {
+            assert_eq!(effect.n_samples, plan.seeds.len());
+            assert_eq!(
+                effect.analysis_basis,
+                BranchAnalysisBasis::IndependentPairedReplicates { pairs: 2 }
+            );
+        }
     }
 
     #[test]
