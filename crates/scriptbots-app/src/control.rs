@@ -2051,6 +2051,10 @@ struct CheckpointBranchDefinitionV1 {
 struct NativeArchiveAdmissionV1 {
     source: scriptbots_runtime::lab_workflows::LabCheckpoint,
     selection: scriptbots_runtime::lab_workflows::LabArchiveSelection,
+    /// Remote clients retain the entire observed descriptor for exact retries,
+    /// including after the original checkpoint has left the source catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_metadata: Option<CheckpointMetadataDto>,
 }
 
 pub(crate) fn native_archive_intervention(
@@ -2075,6 +2079,17 @@ impl NativeArchiveAdmissionV1 {
             && request.intervention_delay_ticks == 0
             && request.intervention.as_ref() == Some(&native_archive_intervention(self.selection))
             && (self.source.agent_count as u64) < crate::branch_study::MAX_STUDY_POPULATION
+            && self.source_metadata.as_ref().is_none_or(|metadata| {
+                metadata.checkpoint_id == self.source.checkpoint_id
+                    && metadata.tick == self.source.tick
+                    && metadata.agent_count == self.source.agent_count
+                    && metadata.byte_size == self.source.byte_size
+                    && metadata.world_digest_v1 == self.source.world_digest
+                    && metadata.schema == scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA
+                    && metadata.checksum_blake3 == self.selection.source_checksum_hex()
+                    && valid_branch_digest(&metadata.checksum_sha256)
+                    && metadata.description.as_ref().is_none_or(|text| text.len() <= 4096)
+            })
     }
 }
 
@@ -5430,6 +5445,8 @@ impl ControlHandle {
                 "/api/v1/experiments/{experiment_id}/retry-failed".into(),
                 "/api/v1/checkpoints".into(),
                 "/api/v1/checkpoints/{checkpoint_id}".into(),
+                "/api/v1/checkpoints/{checkpoint_id}/archive".into(),
+                "/api/v1/checkpoints/branches/archive".into(),
                 "/api/v1/checkpoints/branches".into(),
                 "/api/v1/checkpoints/branches/{branch_id}".into(),
                 "/api/v1/checkpoints/branches/{branch_id}/artifacts".into(),
@@ -5492,6 +5509,8 @@ impl ControlHandle {
                 "checkpoint_create".into(),
                 "checkpoint_list".into(),
                 "checkpoint_status".into(),
+                "checkpoint_archive".into(),
+                "checkpoint_branch_archive_create".into(),
                 "checkpoint_branch_create".into(),
                 "checkpoint_branch_list".into(),
                 "checkpoint_branch_status".into(),
@@ -5517,6 +5536,12 @@ impl ControlHandle {
                 "ScenarioInterventionV1".into(),
                 "CheckpointCreateRequest".into(),
                 "CheckpointMetadataDto".into(),
+                "CheckpointArchiveResponse".into(),
+                "CheckpointArchiveMetadata".into(),
+                "CheckpointArchiveElite".into(),
+                "CheckpointArchiveSelection".into(),
+                "CheckpointArchiveSource".into(),
+                "CheckpointArchiveBranchRequest".into(),
                 "CheckpointBranchRequest".into(),
                 "CheckpointBranchStatusDto".into(),
                 "PaginatedCheckpointBranchesResponse".into(),
@@ -7012,7 +7037,36 @@ impl ControlHandle {
     ) -> Result<CheckpointBranchStatusDto, ControlError> {
         self.create_checkpoint_branch_with_archive(
             request,
-            Some(NativeArchiveAdmissionV1 { source, selection }),
+            Some(NativeArchiveAdmissionV1 {
+                source,
+                selection,
+                source_metadata: None,
+            }),
+        )
+    }
+
+    /// Admit a remotely inspected elite with the complete original source descriptor.
+    /// The retained admission, rather than a later catalog read, owns exact retries.
+    pub(crate) fn create_checkpoint_branch_from_archive_metadata(
+        &self,
+        request: CheckpointBranchRequest,
+        metadata: CheckpointMetadataDto,
+        selection: scriptbots_runtime::lab_workflows::LabArchiveSelection,
+    ) -> Result<CheckpointBranchStatusDto, ControlError> {
+        let source = scriptbots_runtime::lab_workflows::LabCheckpoint {
+            checkpoint_id: metadata.checkpoint_id.clone(),
+            tick: metadata.tick,
+            agent_count: metadata.agent_count,
+            byte_size: metadata.byte_size,
+            world_digest: metadata.world_digest_v1.clone(),
+        };
+        self.create_checkpoint_branch_with_archive(
+            request,
+            Some(NativeArchiveAdmissionV1 {
+                source,
+                selection,
+                source_metadata: Some(metadata),
+            }),
         )
     }
 
@@ -7062,6 +7116,16 @@ impl ControlHandle {
             return Err(ControlError::ExperimentCapacity(format!(
                 "retained checkpoint branches reached {MAX_RETAINED_CHECKPOINT_BRANCHES}; existing identities and artifacts are preserved"
             )));
+        }
+        if let Some(metadata) = native_archive_admission
+            .as_ref()
+            .and_then(|admission| admission.source_metadata.as_ref())
+        {
+            if self.get_checkpoint(&request.checkpoint_id)? != *metadata {
+                return Err(ControlError::Conflict(
+                    "the inspected archive descriptor changed before admission".into(),
+                ));
+            }
         }
         let checkpoint = self.verified_canvas_source(&request.checkpoint_id)?;
         let science = checkpoint.science();
@@ -7631,9 +7695,26 @@ impl ControlHandle {
         expected: &scriptbots_runtime::lab_workflows::LabCheckpoint,
         cursor: Option<&str>,
     ) -> Result<scriptbots_runtime::lab_workflows::LabCheckpointArchive, ControlError> {
+        let (_, page) = self.checkpoint_archive_bounded(&expected.checkpoint_id, cursor)?;
+        if page.checkpoint != *expected {
+            return Err(ControlError::Conflict(
+                "saved archive discovery no longer matches the selected checkpoint".into(),
+            ));
+        }
+        Ok(page)
+    }
+
+    /// Verify one size-bounded saved payload before constructing its archive reader.
+    /// Descriptor and payload verification share the existing retained-directory lease;
+    /// reconstruction then consumes only those verified bytes.
+    pub(crate) fn checkpoint_archive_bounded(
+        &self,
+        checkpoint_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<(CheckpointMetadataDto, scriptbots_runtime::lab_workflows::LabCheckpointArchive), ControlError> {
         use scriptbots_runtime::lab_workflows::{
             LAB_ARCHIVE_PAGE_SIZE, LabArchiveAvailability, LabArchiveElite, LabArchiveMetadata,
-            LabCheckpointArchive,
+            LabCheckpoint, LabCheckpointArchive,
         };
 
         let offset = match cursor {
@@ -7650,19 +7731,14 @@ impl ControlHandle {
                 offset
             }
         };
-        let metadata = self.get_checkpoint(&expected.checkpoint_id)?;
-        if metadata.checkpoint_id != expected.checkpoint_id
-            || metadata.tick != expected.tick
-            || metadata.agent_count != expected.agent_count
-            || metadata.byte_size != expected.byte_size
-            || metadata.world_digest_v1 != expected.world_digest
-        {
-            return Err(ControlError::Conflict(
-                "saved archive discovery no longer matches the selected checkpoint".into(),
-            ));
-        }
-        let (artifact, bytes) = self.read_artifact_bytes(&expected.checkpoint_id)?;
-        let checkpoint = Self::decode_canvas_checkpoint(&metadata, &artifact, &bytes)?;
+        let (metadata, checkpoint, _, bytes) = self.read_bounded_canvas_checkpoint(checkpoint_id)?;
+        let expected = LabCheckpoint {
+            checkpoint_id: metadata.checkpoint_id.clone(),
+            tick: metadata.tick,
+            agent_count: metadata.agent_count,
+            byte_size: metadata.byte_size,
+            world_digest: metadata.world_digest_v1.clone(),
+        };
         let maximum = usize::try_from(crate::branch_study::MAX_STUDY_POPULATION)
             .map_err(|error| ControlError::BadRequest(error.to_string()))?;
         let mut page = LabCheckpointArchive {
@@ -7714,7 +7790,7 @@ impl ControlHandle {
         if offset > 0 && offset >= total {
             return Err(ControlError::BadRequest("saved archive page lies beyond the occupied cells".into()));
         }
-        Ok(page)
+        Ok((metadata, page))
     }
 
     fn restore_catalog_world(checkpoint: &CatalogCheckpoint) -> Result<WorldState, ControlError> {

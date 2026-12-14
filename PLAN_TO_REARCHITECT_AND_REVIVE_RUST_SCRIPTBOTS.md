@@ -2,6 +2,29 @@
 
 **Status:** [Currently In Progress — Codex, 2026-07-11]
 
+**Inspected archive studies across terminal, REST, MCP and browser (2026-12-14):**
+[Currently In Progress — Codex; contributions to `bd-2z0.12.2`,
+`bd-2z0.12.3.3` and `bd-16g.6.3`; native qualification remains open]
+
+The native service now exposes six-cell saved-archive pages through REST and MCP,
+with exact source checksums, cell/organism/genome identities, the saved quality
+metric and remaining population headroom. Discovery uses the existing bounded
+checkpoint reader before constructing an independent world. The selected-cell
+admission endpoint derives an immediate one-agent treatment and unchanged control,
+preserving full-width identity and placement-seed strings at the transport boundary.
+
+The managed admission retains the complete remote source descriptor alongside
+the selected material, so exact retries survive original-source eviction and cold
+reopening; changed metadata or selected material cannot reuse the old key.
+Ordinary requests and prior native admission records keep their serialized shape.
+New regression source covers strict nested decoding, real REST/MCP discovery and
+admission, source loss, altered cold retries and unchanged live-owner science.
+
+Terminal and browser consumers are being integrated into this same path. Execution
+host resets and GitHub API throttling interrupted validation/publication; no native
+compilation, formatter result or executed new native test is claimed by this entry.
+Original parent-bead acceptance remains open.
+
 **Scheduled recorded islands and portable continuation (2026-12-14):**
 [Source implemented — Codex; contributions to `bd-16g.5` and `bd-2z0.11.9`;
 native qualification remains open]

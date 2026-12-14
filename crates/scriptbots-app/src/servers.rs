@@ -1778,6 +1778,8 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
         post_v1_checkpoints,
         get_v1_checkpoints,
         get_v1_checkpoint_by_id,
+        get_v1_checkpoint_archive,
+        post_v1_checkpoint_archive_branch,
         get_v1_checkpoint_canvas,
         get_v1_checkpoint_replay,
         get_v1_checkpoint_replay_package,
@@ -1860,6 +1862,12 @@ impl utoipa::Modify for FillEmptyResponseDescriptions {
             ExperimentSummaryDto,
             CheckpointCreateRequest,
             CheckpointMetadataDto,
+            CheckpointArchiveResponse,
+            CheckpointArchiveMetadata,
+            CheckpointArchiveElite,
+            CheckpointArchiveSelection,
+            CheckpointArchiveSource,
+            CheckpointArchiveBranchRequest,
             CheckpointCanvasResponse,
             CheckpointReplayResponse,
             CheckpointReplayVerification,
@@ -5383,6 +5391,338 @@ fn checkpoint_query_decimal(value: &str, field: &str) -> Result<u64, AppError> {
         })
 }
 
+/// Bounded saved-archive discovery; integer identities remain decimal strings.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckpointArchiveResponse {
+    schema: String,
+    session_id: String,
+    checkpoint: CheckpointMetadataDto,
+    source_checksum: String,
+    archive: Option<CheckpointArchiveMetadata>,
+    availability: String,
+    population_headroom: usize,
+    items: Vec<CheckpointArchiveElite>,
+    offset: usize,
+    next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckpointArchiveMetadata {
+    space_version: u16,
+    quality_metric: String,
+    total_cells: String,
+    occupied_cells: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckpointArchiveElite {
+    cell_id: String,
+    agent_uid: String,
+    inserted_tick: String,
+    generation: u32,
+    quality: f32,
+    brain_family: String,
+    genome_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckpointArchiveSelection {
+    cell_id: String,
+    agent_uid: String,
+    genome_hash: String,
+    source_checksum: String,
+    placement_seed: String,
+}
+
+/// The admission source has the same fields as a saved descriptor, with strict
+/// nested decoding so an unrecognized input cannot disappear from retry identity.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckpointArchiveSource {
+    checkpoint_id: String,
+    tick: u64,
+    agent_count: usize,
+    world_digest_v1: String,
+    byte_size: u64,
+    checksum_blake3: String,
+    checksum_sha256: String,
+    schema: String,
+    created_at_utc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+impl From<CheckpointArchiveSource> for CheckpointMetadataDto {
+    fn from(source: CheckpointArchiveSource) -> Self {
+        Self {
+            checkpoint_id: source.checkpoint_id,
+            tick: source.tick,
+            agent_count: source.agent_count,
+            world_digest_v1: source.world_digest_v1,
+            byte_size: source.byte_size,
+            checksum_blake3: source.checksum_blake3,
+            checksum_sha256: source.checksum_sha256,
+            schema: source.schema,
+            created_at_utc: source.created_at_utc,
+            description: source.description,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct CheckpointArchiveBranchRequest {
+    session_id: String,
+    checkpoint: CheckpointArchiveSource,
+    branch_name: String,
+    ticks: u64,
+    archive_selection: CheckpointArchiveSelection,
+    idempotency_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointArchiveQuery {
+    session_id: String,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpCheckpointArchiveRequest {
+    checkpoint_id: String,
+    session_id: String,
+    cursor: Option<String>,
+}
+
+fn archive_decimal(value: &str, field: &str) -> Result<u64, ControlError> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|parsed| value.len() <= 20 && parsed.to_string() == value)
+        .ok_or_else(|| {
+            ControlError::BadRequest(format!("{field} must be a canonical u64 decimal string"))
+        })
+}
+
+fn archive_session(
+    handle: &ControlHandle,
+    value: &str,
+) -> Result<scriptbots_runtime::HostSessionId, ControlError> {
+    let expected = scriptbots_runtime::HostSessionId::new(archive_decimal(value, "session_id")?);
+    if handle.session_id() != expected {
+        return Err(ControlError::Conflict(
+            "saved archive belongs to another owner session; reconnect before using it".into(),
+        ));
+    }
+    Ok(expected)
+}
+
+fn archive_hash(value: &str, field: &str) -> Result<[u8; 32], ControlError> {
+    if value.len() != 64
+        || !value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ControlError::BadRequest(format!(
+            "{field} must contain exactly 64 lowercase hexadecimal digits"
+        )));
+    }
+    let mut hash = [0; 32];
+    for (index, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|error| ControlError::BadRequest(format!("{field}: {error}")))?;
+    }
+    Ok(hash)
+}
+
+fn archive_hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+impl CheckpointArchiveSelection {
+    fn decode(&self) -> Result<scriptbots_runtime::lab_workflows::LabArchiveSelection, ControlError> {
+        Ok(scriptbots_runtime::lab_workflows::LabArchiveSelection {
+            cell_id: archive_decimal(&self.cell_id, "cell_id")?,
+            agent_uid: archive_decimal(&self.agent_uid, "agent_uid")?,
+            genome_hash: archive_hash(&self.genome_hash, "genome_hash")?,
+            source_checksum: archive_hash(&self.source_checksum, "source_checksum")?,
+            placement_seed: archive_decimal(&self.placement_seed, "placement_seed")?,
+        })
+    }
+}
+
+fn checkpoint_archive_response(
+    handle: &ControlHandle,
+    checkpoint_id: &str,
+    session_id: &str,
+    cursor: Option<&str>,
+) -> Result<CheckpointArchiveResponse, ControlError> {
+    use scriptbots_runtime::lab_workflows::{
+        LabArchiveAvailability, LabBranchCapabilities, LabCheckpoint,
+    };
+
+    let expected_session = archive_session(handle, session_id)?;
+    let (checkpoint, page) = handle.checkpoint_archive_bounded(checkpoint_id, cursor)?;
+    let expected = LabCheckpoint {
+        checkpoint_id: checkpoint.checkpoint_id.clone(),
+        tick: checkpoint.tick,
+        agent_count: checkpoint.agent_count,
+        byte_size: checkpoint.byte_size,
+        world_digest: checkpoint.world_digest_v1.clone(),
+    };
+    let capabilities = LabBranchCapabilities {
+        max_ticks: MAX_CHECKPOINT_BRANCH_TICKS,
+        max_population: usize::try_from(crate::branch_study::MAX_STUDY_POPULATION)
+            .map_err(|error| ControlError::Serialization(error.to_string()))?,
+    };
+    if !page.is_valid(&capabilities)
+        || page.checkpoint != expected
+        || archive_hex(&page.source_checksum) != checkpoint.checksum_blake3
+        || handle.session_id() != expected_session
+    {
+        return Err(ControlError::Conflict(
+            "saved archive page differs from its exact selected source".into(),
+        ));
+    }
+    let response = CheckpointArchiveResponse {
+        schema: "scriptbots.checkpoint-archive.v1".into(),
+        session_id: expected_session.get().to_string(),
+        checkpoint,
+        source_checksum: archive_hex(&page.source_checksum),
+        archive: page.archive.map(|archive| CheckpointArchiveMetadata {
+            space_version: archive.space_version,
+            quality_metric: archive.quality_metric,
+            total_cells: archive.total_cells.to_string(),
+            occupied_cells: archive.occupied_cells,
+        }),
+        availability: match page.availability {
+            LabArchiveAvailability::Available => "available",
+            LabArchiveAvailability::RawCheckpoint => "raw_checkpoint",
+            LabArchiveAvailability::Disabled => "disabled",
+            LabArchiveAvailability::Empty => "empty",
+            LabArchiveAvailability::PopulationLimit => "population_limit",
+        }.into(),
+        population_headroom: page.population_headroom,
+        items: page.items.into_iter().map(|elite| CheckpointArchiveElite {
+            cell_id: elite.cell_id.to_string(),
+            agent_uid: elite.agent_uid.to_string(),
+            inserted_tick: elite.inserted_tick.to_string(),
+            generation: elite.generation,
+            quality: elite.quality,
+            brain_family: elite.brain_family,
+            genome_hash: archive_hex(&elite.genome_hash),
+        }).collect(),
+        offset: page.offset,
+        next_cursor: page.next_cursor,
+    };
+    if serde_json::to_vec(&response).map_err(|error| ControlError::Serialization(error.to_string()))?.len()
+        > MAX_CHECKPOINT_BRANCH_REQUEST_BYTES
+    {
+        return Err(ControlError::PayloadTooLarge(
+            "saved archive page exceeds its 16 KiB transport bound".into(),
+        ));
+    }
+    Ok(response)
+}
+
+fn checkpoint_archive_branch(
+    handle: &ControlHandle,
+    body: CheckpointArchiveBranchRequest,
+) -> Result<CheckpointBranchStatusDto, ControlError> {
+    archive_session(handle, &body.session_id)?;
+    let selection = body.archive_selection.decode()?;
+    let checkpoint: CheckpointMetadataDto = body.checkpoint.into();
+    let request = CheckpointBranchRequest {
+        checkpoint_id: checkpoint.checkpoint_id.clone(),
+        branch_name: body.branch_name,
+        ticks: body.ticks,
+        intervention: Some(crate::control::native_archive_intervention(selection)),
+        intervention_delay_ticks: 0,
+        idempotency_key: body.idempotency_key,
+    };
+    // The canonical admission stores the full source descriptor and selection
+    // before execution. An exact retry can use that record after source eviction.
+    handle.create_checkpoint_branch_from_archive_metadata(request, checkpoint, selection)
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/checkpoints/{checkpoint_id}/archive",
+    tag = "checkpoints",
+    params(
+        ("checkpoint_id" = String, Path, description = "Exact saved source"),
+        ("session_id" = String, Query, description = "Canonical decimal native owner session"),
+        ("cursor" = Option<String>, Query, description = "Observed next cursor; pages contain at most six occupied cells")
+    ),
+    responses(
+        (status = 200, description = "Verified saved archive and population headroom; the live owner is unchanged", body = CheckpointArchiveResponse),
+        (status = 400, description = "Invalid identity or cursor"),
+        (status = 404, description = "Saved source unavailable"),
+        (status = 409, description = "Source or session changed"),
+        (status = 503, description = "Reconstruction capacity unavailable")
+    )
+)]
+async fn get_v1_checkpoint_archive(
+    State(state): State<ApiState>,
+    axum::extract::Path(checkpoint_id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CheckpointArchiveQuery>,
+) -> Result<Response, AppError> {
+    archive_session(&state.handle, &query.session_id)?;
+    reconstruct_checkpoint_canvas(move || {
+        checkpoint_archive_response(
+            &state.handle, &checkpoint_id, &query.session_id, query.cursor.as_deref(),
+        ).map_err(AppError::from)
+    }).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/checkpoints/branches/archive",
+    tag = "checkpoints",
+    request_body = CheckpointArchiveBranchRequest,
+    responses(
+        (status = 202, description = "Independent one-elite treatment and unchanged control admitted; poll the retained branch receipt", body = CheckpointBranchStatusDto),
+        (status = 400, description = "Invalid or unrecognized source, selection or request"),
+        (status = 404, description = "Initial source unavailable"),
+        (status = 409, description = "Source, elite, session or retry identity changed"),
+        (status = 413, description = "Request exceeds 16 KiB"),
+        (status = 503, description = "Study execution capacity unavailable")
+    )
+)]
+async fn post_v1_checkpoint_archive_branch(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<(StatusCode, Json<CheckpointBranchStatusDto>), AppError> {
+    require_json_content_type(&headers, &bytes)?;
+    if bytes.len() > MAX_CHECKPOINT_BRANCH_REQUEST_BYTES {
+        return Err(AppError::payload_too_large(
+            "archive study request exceeds its 16 KiB transport bound",
+        ));
+    }
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(AppError::bad_request("archive study request must be a JSON object"));
+    }
+    let body: CheckpointArchiveBranchRequest = serde_json::from_slice(&bytes)
+        .map_err(|error| AppError::bad_request(format!("invalid archive study request: {error}")))?;
+    let keys = headers.get_all("Idempotency-Key");
+    let mut keys = keys.iter();
+    if let Some(key) = keys.next() {
+        if keys.next().is_some() || key.to_str().ok() != Some(body.idempotency_key.as_str()) {
+            return Err(AppError::bad_request(
+                "archive study requires one Idempotency-Key header matching its original request",
+            ));
+        }
+    }
+    let status = run_control(ControlWorkLane::Work, move || {
+        checkpoint_archive_branch(&state.handle, body)
+    }).await?;
+    Ok((StatusCode::ACCEPTED, Json(status)))
+}
+
 /// A verified saved scientific cut, distinct from a live owner publication.
 /// The binary payload retains exact integer identities through the existing
 /// browser decoder; its environment and agents share the saved boundary.
@@ -6098,6 +6438,15 @@ fn prepare_rest_server(
         .route(
             "/api/v1/checkpoints/{checkpoint_id}",
             get(get_v1_checkpoint_by_id),
+        )
+        .route(
+            "/api/v1/checkpoints/{checkpoint_id}/archive",
+            get(get_v1_checkpoint_archive),
+        )
+        .route(
+            "/api/v1/checkpoints/branches/archive",
+            post(post_v1_checkpoint_archive_branch)
+                .layer(DefaultBodyLimit::max(MAX_CHECKPOINT_BRANCH_REQUEST_BYTES)),
         )
         .route(
             "/api/v1/checkpoints/{checkpoint_id}/canvas",
@@ -7243,6 +7592,75 @@ fn register_control_tools(builder: ServerBuilder, handle: ControlHandle) -> Serv
 
     builder = register_tool(
         builder,
+        "checkpoint_archive",
+        "Inspect up to six occupied cells in one exact saved behavioral archive, including quality metric, original UID, genome hash and population headroom. This read does not advance the live owner. Reuse the returned next_cursor to page the same source.",
+        json!({
+            "type": "object",
+            "properties": {
+                "checkpoint_id": {"type": "string", "minLength": 1, "maxLength": MAX_CHECKPOINT_BRANCH_ID_BYTES},
+                "session_id": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+                "cursor": {"type": "string", "maxLength": 20}
+            },
+            "required": ["checkpoint_id", "session_id"],
+            "additionalProperties": false
+        }),
+        ControlToolKind::CheckpointArchive,
+        handle.clone(),
+    );
+
+    builder = register_tool(
+        builder,
+        "checkpoint_branch_archive_create",
+        "Compare one inspected archived brain with an unchanged control from the same saved checkpoint. Immediate one-agent whole-world seeded injection uses fresh evaluator state, a new body and diet tendency 0.5; historical body, age and energy are not restored. Retain the exact full source descriptor, selection and idempotency key for uncertain retries. Admission does not prove completion.",
+        json!({
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+                "checkpoint": {
+                    "type": "object",
+                    "properties": {
+                        "checkpoint_id": {"type": "string", "minLength": 1, "maxLength": MAX_CHECKPOINT_BRANCH_ID_BYTES},
+                        "tick": {"type": "integer", "minimum": 0},
+                        "agent_count": {"type": "integer", "minimum": 0},
+                        "world_digest_v1": {"type": "string"},
+                        "byte_size": {"type": "integer", "minimum": 1},
+                        "checksum_blake3": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "checksum_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "schema": {"type": "string"},
+                        "created_at_utc": {"type": "string"},
+                        "description": {"type": ["string", "null"], "maxLength": 4096}
+                    },
+                    "required": ["checkpoint_id", "tick", "agent_count", "world_digest_v1", "byte_size",
+                        "checksum_blake3", "checksum_sha256", "schema", "created_at_utc"],
+                    "additionalProperties": false
+                },
+                "branch_name": {"type": "string", "minLength": 1, "maxLength": MAX_CHECKPOINT_BRANCH_NAME_BYTES,
+                    "pattern": "^[A-Za-z0-9_-]+$"},
+                "ticks": {"type": "integer", "minimum": 1, "maximum": MAX_CHECKPOINT_BRANCH_TICKS},
+                "archive_selection": {
+                    "type": "object",
+                    "properties": {
+                        "cell_id": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+                        "agent_uid": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+                        "genome_hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "source_checksum": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "placement_seed": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"}
+                    },
+                    "required": ["cell_id", "agent_uid", "genome_hash", "source_checksum", "placement_seed"],
+                    "additionalProperties": false
+                },
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": MAX_CHECKPOINT_BRANCH_KEY_BYTES}
+            },
+            "required": ["session_id", "checkpoint", "branch_name", "ticks", "archive_selection", "idempotency_key"],
+            "additionalProperties": false,
+            "description": format!("The entire serialized request must fit {MAX_CHECKPOINT_BRANCH_REQUEST_BYTES} bytes; unknown source and selection fields are refused.")
+        }),
+        ControlToolKind::CheckpointArchiveBranchCreate,
+        handle.clone(),
+    );
+
+    builder = register_tool(
+        builder,
         "checkpoint_branch_list",
         "Discover admitted checkpoint studies, including recovered completed and stopped receipts, with bounded pagination. Reading history never resumes science or reconstructs a treatment request; download artifacts separately to verify retained bytes.",
         json!({
@@ -7720,6 +8138,8 @@ enum ControlToolKind {
     CheckpointCreate,
     CheckpointList,
     CheckpointStatus,
+    CheckpointArchive,
+    CheckpointArchiveBranchCreate,
     CheckpointBranchCreate,
     CheckpointBranchList,
     CheckpointBranchStatus,
@@ -7781,6 +8201,8 @@ impl ControlToolKind {
             "checkpoint_create" => Self::CheckpointCreate,
             "checkpoint_list" => Self::CheckpointList,
             "checkpoint_status" => Self::CheckpointStatus,
+            "checkpoint_archive" => Self::CheckpointArchive,
+            "checkpoint_branch_archive_create" => Self::CheckpointArchiveBranchCreate,
             "checkpoint_branch_create" => Self::CheckpointBranchCreate,
             "checkpoint_branch_list" => Self::CheckpointBranchList,
             "checkpoint_branch_status" => Self::CheckpointBranchStatus,
@@ -7844,6 +8266,8 @@ impl ControlToolKind {
             | Self::CheckpointCreate
             | Self::CheckpointList
             | Self::CheckpointStatus
+            | Self::CheckpointArchive
+            | Self::CheckpointArchiveBranchCreate
             | Self::CheckpointBranchCreate
             | Self::CheckpointBranchList
             | Self::CheckpointBranchStatus
@@ -7911,6 +8335,8 @@ impl ToolHandler for ControlTool {
                 | ControlToolKind::ExperimentRunArtifacts
                 | ControlToolKind::ExperimentCompare
                 | ControlToolKind::ExperimentRetryFailed
+                | ControlToolKind::CheckpointArchive
+                | ControlToolKind::CheckpointArchiveBranchCreate
                 | ControlToolKind::CheckpointBranchCreate
                 | ControlToolKind::CheckpointBranchList
                 | ControlToolKind::CheckpointBranchStatus
@@ -8498,6 +8924,36 @@ impl ToolHandler for ControlTool {
                     handle.list_checkpoint_branches(request.limit, request.cursor.as_deref())
                 })?;
                 make_tool_result(page)
+            }
+            ControlToolKind::CheckpointArchive => {
+                let request: McpCheckpointArchiveRequest =
+                    serde_json::from_value(Value::Object(arguments)).map_err(|error| {
+                        McpError::new(McpErrorCode::InvalidParams, format!("invalid saved archive query: {error}"))
+                    })?;
+                let handle = self.handle.clone();
+                let page = run_control_mcp_sync(move || {
+                    let _permit = CHECKPOINT_CANVAS_SLOTS.try_acquire().map_err(|_| {
+                        ControlError::ExperimentCapacity("saved-source reconstruction is busy; retry later".into())
+                    })?;
+                    checkpoint_archive_response(
+                        &handle, &request.checkpoint_id, &request.session_id, request.cursor.as_deref(),
+                    )
+                })?;
+                make_tool_result(page)
+            }
+            ControlToolKind::CheckpointArchiveBranchCreate => {
+                let bytes = serde_json::to_vec(&arguments).map_err(|error| {
+                    McpError::new(McpErrorCode::InvalidParams, format!("invalid archive study: {error}"))
+                })?;
+                if bytes.len() > MAX_CHECKPOINT_BRANCH_REQUEST_BYTES {
+                    return Err(McpError::new(McpErrorCode::InvalidParams, "archive study request exceeds 16 KiB"));
+                }
+                let request: CheckpointArchiveBranchRequest = serde_json::from_slice(&bytes).map_err(|error| {
+                    McpError::new(McpErrorCode::InvalidParams, format!("invalid archive study: {error}"))
+                })?;
+                let handle = self.handle.clone();
+                let status = run_control_mcp_sync(move || checkpoint_archive_branch(&handle, request))?;
+                make_tool_result(status)
             }
             ControlToolKind::CheckpointBranchCreate => {
                 let request: CheckpointBranchRequest =
@@ -10494,6 +10950,11 @@ mod tests {
                 reqwest::Method::GET,
                 "/api/v1/checkpoints/missing/replay?session_id=0&target_tick=0",
             ),
+            (
+                reqwest::Method::GET,
+                "/api/v1/checkpoints/missing/archive?session_id=0",
+            ),
+            (reqwest::Method::POST, "/api/v1/checkpoints/branches/archive"),
             (reqwest::Method::POST, "/api/v1/checkpoints/branches"),
             (
                 reqwest::Method::GET,
@@ -11966,6 +12427,209 @@ mod tests {
         }
     }
 
+    #[test]
+    fn archive_study_transport_refuses_ambiguous_fields_and_preserves_u64_identities() {
+        let selection = CheckpointArchiveSelection {
+            cell_id: u64::MAX.to_string(),
+            agent_uid: (u64::MAX - 1).to_string(),
+            genome_hash: "ab".repeat(32),
+            source_checksum: "cd".repeat(32),
+            placement_seed: u64::MAX.to_string(),
+        };
+        let decoded = selection.decode().unwrap();
+        assert_eq!(decoded.cell_id, u64::MAX);
+        assert_eq!(decoded.agent_uid, u64::MAX - 1);
+        assert_eq!(decoded.placement_seed, u64::MAX);
+        assert_eq!(decoded.genome_hash, [0xab; 32]);
+        for bad in ["", "01", "+1", "-1", "1.0", "1e3", "18446744073709551616"] {
+            let mut changed = selection.clone();
+            changed.placement_seed = bad.into();
+            assert!(changed.decode().is_err(), "{bad}");
+        }
+        for bad in ["A".repeat(64), "0".repeat(63), "z".repeat(64), "é".repeat(32)] {
+            let mut changed = selection.clone();
+            changed.genome_hash = bad;
+            assert!(changed.decode().is_err());
+        }
+        let mut input = json!({
+            "session_id": "17",
+            "checkpoint": {
+                "checkpoint_id": "saved-t2", "tick": 2, "agent_count": 1,
+                "world_digest_v1": "01".repeat(32), "byte_size": 128,
+                "checksum_blake3": "cd".repeat(32), "checksum_sha256": "ef".repeat(32),
+                "schema": scriptbots_runtime::HOST_CHECKPOINT_V1_SCHEMA, "created_at_utc": "1"
+            },
+            "branch_name": "selected-elite", "ticks": 1,
+            "archive_selection": selection, "idempotency_key": "exact"
+        });
+        assert!(serde_json::from_value::<CheckpointArchiveBranchRequest>(input.clone()).is_ok());
+        input["checkpoint"]["unknown_authority"] = json!(true);
+        assert!(serde_json::from_value::<CheckpointArchiveBranchRequest>(input.clone()).is_err());
+        input["checkpoint"].as_object_mut().unwrap().remove("unknown_authority");
+        input["archive_selection"]["cell_id"] = json!(1);
+        assert!(serde_json::from_value::<CheckpointArchiveBranchRequest>(input.clone()).is_err());
+        input["archive_selection"]["cell_id"] = json!("1");
+        input["intervention_delay_ticks"] = json!(1);
+        assert!(serde_json::from_value::<CheckpointArchiveBranchRequest>(input).is_err());
+    }
+
+    #[tokio::test]
+    #[serial(checkpoint_canvas)]
+    #[allow(clippy::too_many_lines, reason = "real saved archive, both transports and cold retry share one source identity")]
+    async fn saved_archive_rest_mcp_and_cold_retry_preserve_the_exact_selected_brain() {
+        struct StopExperiments(ControlHandle);
+        impl Drop for StopExperiments {
+            fn drop(&mut self) {
+                let _ = self.0.data_services().shutdown_experiments();
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let artifacts_root = temp.path().join("artifacts");
+        let mut world = WorldState::new(ScriptBotsConfig {
+            rng_seed: Some(739),
+            world_width: 120,
+            world_height: 120,
+            food_cell_size: 20,
+            population_minimum: 0,
+            population_spawn_interval: 0,
+            persistence_interval: 0,
+            closed: true,
+            topography_enabled: false,
+            metabolism_drain: 0.0,
+            movement_drain: 0.0,
+            temperature_discomfort_rate: 0.0,
+            aging_health_decay_rate: 0.0,
+            reproduction_energy_threshold: f32::MAX,
+            archive_enabled: true,
+            archive_interval: 1,
+            archive_min_lifetime_ticks: 1,
+            ..ScriptBotsConfig::default()
+        }).unwrap();
+        let brains = crate::brains::install_brains(&mut world, crate::BrainPreset::Mlp).unwrap();
+        let agent = world.try_spawn_agent(scriptbots_core::AgentData::default()).unwrap();
+        assert!(world.bind_agent_brain(agent, brains.population()[0]).unwrap());
+        world.step().unwrap();
+        world.step().unwrap();
+        assert!(world.archive().unwrap().coverage_count() > 0);
+        let host = crate::control::tests::TestHost::spawn(world);
+        let handle = host.handle().with_artifacts_dir(artifacts_root.clone()).unwrap();
+        let _stop = StopExperiments(handle.clone());
+        let saved = handle.create_checkpoint(CheckpointCreateRequest {
+            description: Some("inspected source".into()), idempotency_key: None,
+        }).unwrap();
+        host.wait_applied(&handle.apply_patch(json!({"archive_enabled": false})).unwrap());
+        host.wait_applied(&handle.step().unwrap());
+        let unchanged = host.port.scientific_digest_v1().unwrap();
+        let publication = handle.read_snapshot().unwrap();
+        let state = ApiState {
+            handle: handle.clone(), scenario: None, presented_frame: empty_presented_frame(),
+        };
+        let session = handle.session_id().get().to_string();
+        let response = get_v1_checkpoint_archive(
+            State(state.clone()), axum::extract::Path(saved.checkpoint_id.clone()),
+            axum::extract::Query(CheckpointArchiveQuery { session_id: session.clone(), cursor: None }),
+        ).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_CHECKPOINT_BRANCH_REQUEST_BYTES).await.unwrap();
+        let page: CheckpointArchiveResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page.checkpoint, saved);
+        assert_eq!(page.availability, "available");
+        assert_eq!(page.source_checksum, saved.checksum_blake3);
+        assert_eq!(page.archive.as_ref().unwrap().quality_metric, "lifetime_intake");
+        assert!(!page.items.is_empty());
+        assert!(page.items.len() <= scriptbots_runtime::lab_workflows::LAB_ARCHIVE_PAGE_SIZE);
+        let elite = &page.items[0];
+        let input = json!({
+            "session_id": session, "checkpoint": saved, "branch_name": "inspected-elite", "ticks": 1,
+            "archive_selection": {
+                "cell_id": elite.cell_id, "agent_uid": elite.agent_uid,
+                "genome_hash": elite.genome_hash, "source_checksum": page.source_checksum,
+                "placement_seed": u64::MAX.to_string()
+            }, "idempotency_key": "archive-transport-retry"
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("Content-Type", "application/json".parse().unwrap());
+        headers.insert("Idempotency-Key", "archive-transport-retry".parse().unwrap());
+        for changed in [
+            { let mut value = input.clone(); value["archive_selection"]["genome_hash"] = json!("00".repeat(32)); value },
+            { let mut value = input.clone(); value["checkpoint"]["description"] = json!("forged source"); value },
+            { let mut value = input.clone(); value["session_id"] = json!((handle.session_id().get() ^ 1).to_string()); value },
+        ] {
+            let error = post_v1_checkpoint_archive_branch(
+                State(state.clone()), headers.clone(), serde_json::to_vec(&changed).unwrap().into(),
+            ).await.unwrap_err();
+            assert_eq!(error.status, StatusCode::CONFLICT, "{error:?}");
+        }
+        assert_eq!(handle.list_checkpoint_branches(None, None).unwrap().total, 0);
+
+        let mcp = mcp_http_test_state(handle.clone(), ServerBuilder::new("archive-test", "0"));
+        let initialized = map_policy_mcp_request(&mcp, json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                "clientInfo": {"name": "archive-test", "version": "0"}}
+        })).await;
+        assert!(initialized.get("error").is_none(), "{initialized}");
+        let discovered = map_policy_mcp_request(&mcp, json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "checkpoint_archive", "arguments": {
+                "checkpoint_id": saved.checkpoint_id, "session_id": session
+            }}
+        })).await;
+        assert!(discovered.get("error").is_none(), "{discovered}");
+        let via_mcp: Value = serde_json::from_str(discovered["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(via_mcp, serde_json::to_value(&page).unwrap());
+        let (status, Json(admitted)) = post_v1_checkpoint_archive_branch(
+            State(state.clone()), headers.clone(), serde_json::to_vec(&input).unwrap().into(),
+        ).await.unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let retry = map_policy_mcp_request(&mcp, json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "checkpoint_branch_archive_create", "arguments": input}
+        })).await;
+        assert!(retry.get("error").is_none(), "{retry}");
+        let retried: CheckpointBranchStatusDto = serde_json::from_str(retry["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(retried.branch_id, admitted.branch_id);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let completed = loop {
+            let status = handle.get_checkpoint_branch(&admitted.branch_id).unwrap();
+            if !matches!(status.status.as_str(), "running" | "cancelling") { break status; }
+            assert!(tokio::time::Instant::now() < deadline, "archive study timed out");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        assert_eq!(completed.status, "completed", "{:?}", completed.error_reason);
+        let (_, report_bytes) = handle.read_artifact_bytes(completed.artifact_id.as_deref().unwrap()).unwrap();
+        let report: crate::branch_study::BranchStudyReport = serde_json::from_slice(&report_bytes).unwrap();
+        let treatment = report.branch_reports.iter().find(|arm| arm.branch_id == "treatment").unwrap();
+        let control = report.branch_reports.iter().find(|arm| arm.branch_id == "control").unwrap();
+        assert_eq!(treatment.terminal_sample.population, control.terminal_sample.population + 1);
+        assert_eq!(treatment.command_applied_tick, Some(saved.tick));
+
+        let artifact = handle.get_artifact(&saved.checkpoint_id).unwrap();
+        let source_path = artifacts_root.join(&artifact.relative_path);
+        std::fs::rename(&source_path, source_path.with_extension("preserved-source")).unwrap();
+        handle.data_services().shutdown_experiments().unwrap();
+        let cold = host.handle().with_artifacts_dir(artifacts_root).unwrap();
+        let reopened = checkpoint_archive_branch(
+            &cold, serde_json::from_value(input.clone()).unwrap(),
+        ).unwrap();
+        assert_eq!(reopened.branch_id, admitted.branch_id);
+        assert_eq!(reopened.status, "completed");
+        for (field, value) in [
+            ("description", json!("changed after eviction")),
+            ("created_at_utc", json!("999")),
+            ("checksum_sha256", json!("12".repeat(32))),
+        ] {
+            let mut changed = input.clone();
+            changed["checkpoint"][field] = value;
+            let error = checkpoint_archive_branch(&cold, serde_json::from_value(changed).unwrap()).unwrap_err();
+            assert!(matches!(error, ControlError::Conflict(_)), "{error:?}");
+        }
+        assert_eq!(cold.list_checkpoint_branches(None, None).unwrap().total, 1);
+        assert_eq!(host.port.scientific_digest_v1().unwrap(), unchanged);
+        assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &publication));
+    }
+
     #[tokio::test]
     async fn checkpoint_branch_rest_rejects_ambiguous_and_unbounded_requests_before_admission() {
         let temp = tempfile::tempdir().unwrap();
@@ -12186,6 +12850,8 @@ mod tests {
             "#/components/schemas/PaginatedCheckpointBranchesResponse"
         );
         for (path, method) in [
+            ("/api/v1/checkpoints/{checkpoint_id}/archive", "get"),
+            ("/api/v1/checkpoints/branches/archive", "post"),
             ("/api/v1/checkpoints/branches", "get"),
             ("/api/v1/checkpoints/branches/{branch_id}", "get"),
             ("/api/v1/checkpoints/branches/{branch_id}/cancel", "post"),
@@ -15851,6 +16517,8 @@ mod tests {
             "checkpoint_create",
             "checkpoint_list",
             "checkpoint_status",
+            "checkpoint_archive",
+            "checkpoint_branch_archive_create",
             "checkpoint_branch_create",
             "checkpoint_branch_list",
             "checkpoint_branch_status",
