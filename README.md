@@ -1079,16 +1079,25 @@ This bounded mode accepts a paused owner and supported serial **applied** comman
 including explicit steps and persistence flushes. Successful scheduled configuration patches
 can run inside the suffix: recovery submits the triggering command at its original admission
 boundary, then lets the owner's normal schedule barriers apply each saved statement before
-science advances. Same-tick actions retain their exact order, and later actions remain queued
+the command runs. Same-tick actions retain their exact order, and later actions remain queued
 for continued execution. Recovery checks every scheduled outcome, boundary and canonical batch.
 A missing, reordered, changed or orphaned scheduled action cannot authorize writable recovery.
 
-Automatic playback, concurrent or rejected command histories, migration, shutdown, failed
-scheduled actions, partial commitment and truncated or oversized suffixes remain refused.
-The clean-build, executable-brain and restored RNG checks still apply. Native acceptance for
-this recovery candidate remains open under `bd-2z0.5.13`; source regressions include repeated
-recovery versus ordinary continuation, scheduled barriers with deferred persistence cadence,
-and byte-preserving refusal of a corrupt archived suffix.
+Deterministic command rejections can also be reconstructed. Protocol validation failures are
+replayed before admission without consuming an admission sequence. Admitted commands rejected
+by a control, scientific or configuration revision guard retain their original admission
+sequence, including when due scheduled patches changed the guarded revision. Recovery submits
+the original request through the real owner and requires the same rejection reason, terminal
+boundary and canonical audit record. These requests retain their durable command identity and
+retry status; they are not silently discarded from history.
+
+Automatic playback, concurrent admissions, overload or stopping rejections, migration, shutdown,
+failed commands or scheduled actions, partial commitment and truncated or oversized suffixes
+remain refused. The clean-build, executable-brain and restored RNG checks still apply. Native
+acceptance for this recovery candidate remains open under `bd-2z0.5.13`; source regressions
+include repeated recovery versus ordinary continuation, scheduled barriers with deferred
+persistence cadence, deterministic rejection and audit-cursor continuity, and byte-preserving
+refusal of changed evidence.
 
 Full-owner artifacts retain the successful scientific-command observations used by
 historical event review, including their original application boundaries. Continuation

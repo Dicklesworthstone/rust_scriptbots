@@ -32880,10 +32880,11 @@ mod tests {
         Velocity, WorldState, rng_domains::AgentRngCountersV1,
     };
     use scriptbots_runtime::{
-        CommandAuthorityLookupFailure, CommandEnvelope, CommandId, CommandStatus, HostAccessError,
+        CommandAuthorityLookupFailure, CommandEnvelope, CommandId, CommandLifecycleEvidence,
+        CommandLifecycleTransition, CommandStatus, ControlRevision, HostAccessError,
         HostCheckpointTailRecordV1, HostCommand, HostCore, HostCoreOptions, HostLifecycle,
         HostSessionId, JournalState, LocalHostPort, ManualInstant, NullFrontend,
-        NullFrontendSubmissionError, PlaybackSnapshot, ScheduledConfigPatch,
+        NullFrontendSubmissionError, PlaybackSnapshot, RejectionReason, ScheduledConfigPatch,
     };
     use std::{
         cell::RefCell,
@@ -48603,6 +48604,7 @@ mod tests {
         Empty,
         Commands,
         Scheduled,
+        Rejected,
     }
 
     fn resolve_host_recovery_patch(
@@ -48655,6 +48657,35 @@ mod tests {
             &checkpoint,
             &json!({"scope": "retained source"}),
         )?;
+        if matches!(suffix, HostRecoverySuffix::Rejected) {
+            let digest = owner.scientific_digest_v1()?;
+            for (index, envelope) in [
+                CommandEnvelope::new(
+                    CommandId::from_client_sequence(session.get(), 100),
+                    HostCommand::SetSpeed(-1.0),
+                ),
+                CommandEnvelope::new(
+                    CommandId::from_client_sequence(session.get(), 101),
+                    HostCommand::Step,
+                )
+                .expecting_control_revision(ControlRevision::new(u64::MAX)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                submit_fault_envelope(&mut frontend, &mut owner, &envelope, &mut clock);
+                let status = drive_journal_command_to_terminal(
+                    &mut frontend,
+                    &mut owner,
+                    envelope.command_id,
+                    &mut clock,
+                );
+                assert!(matches!(status.application(), ApplicationState::Rejected(_)));
+                assert_eq!(status.admission_sequence().is_none(), index == 0);
+                assert_eq!(status.journal(), &JournalState::Durable);
+                assert_eq!(owner.scientific_digest_v1()?, digest);
+            }
+        }
         if !matches!(suffix, HostRecoverySuffix::Empty) {
             for (index, command) in [
                 HostCommand::SetSpeed(2.0),
@@ -49074,6 +49105,175 @@ mod tests {
             assert_eq!(fs::read(&fixture.path)?, before_bytes, "{mutation}");
         }
         reader.close()?;
+        Ok(())
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "real rejection recovery binds exact receipts, admission order, immutable history, and subsequent writable science"
+    )]
+    fn durable_host_recovery_preserves_rejection_authority_and_continues_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = host_recovery_file_fixture(
+            "host-recovery-rejected-suffix",
+            HostRecoverySuffix::Rejected,
+        )?;
+        let before = journal_database_snapshot(&fixture.path);
+        let before_bytes = fs::read(&fixture.path)?;
+        let reader =
+            StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
+
+        // A structurally valid edited rejection must not replace the actual owner outcome.
+        let mut changed = reader.host_checkpoint_recovery(
+            &fixture.source.record,
+            16,
+            MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+        )?;
+        let invalid = changed.records[0].command_lifecycle.as_ref().unwrap();
+        let false_outcome = CommandLifecycleEvidence::try_new(
+            invalid.envelope().clone(),
+            None,
+            vec![CommandLifecycleTransition::new(
+                0,
+                invalid.terminal().unwrap().boundary(),
+                ApplicationState::Rejected(RejectionReason::Validation {
+                    message: "altered retained validation outcome".to_owned(),
+                }),
+            )],
+        )?;
+        changed.records[0].command_lifecycle = Some(false_outcome);
+        assert!(replay_host_recovery_fixture(&changed).is_err());
+        assert!(changed.ensure_verified().is_err());
+        assert!(StoragePipeline::recover_verified_host(&fixture.path, &changed).is_err());
+        assert_eq!(fs::read(&fixture.path)?, before_bytes);
+
+        let recovery = reader.host_checkpoint_recovery(
+            &fixture.source.record,
+            16,
+            MAX_HOST_JOURNAL_ARCHIVE_BYTES,
+        )?;
+        assert_eq!(recovery.records.len(), 7);
+        let invalid = recovery.records[0].command_lifecycle.as_ref().unwrap();
+        assert_eq!(invalid.admission_sequence(), None);
+        assert!(matches!(
+            invalid.terminal().unwrap().application(),
+            ApplicationState::Rejected(RejectionReason::Validation { .. })
+        ));
+        let conflict = recovery.records[1].command_lifecycle.as_ref().unwrap();
+        assert!(matches!(
+            conflict.terminal().unwrap().application(),
+            ApplicationState::Rejected(RejectionReason::ControlRevisionConflict { expected, .. })
+                if expected.get() == u64::MAX
+        ));
+        assert_eq!(invalid.terminal().unwrap().boundary(), conflict.transitions()[0].boundary());
+        assert_eq!(conflict.transitions()[0].boundary(), conflict.terminal().unwrap().boundary());
+        let next = recovery.records[2].command_lifecycle.as_ref().unwrap();
+        assert_eq!(
+            next.admission_sequence().unwrap().get(),
+            conflict.admission_sequence().unwrap().get() + 1
+        );
+        let expected_receipts = recovery.records.iter().map(|record| {
+            let evidence = record.command_lifecycle.as_ref().unwrap();
+            CommandStatus::try_new(
+                evidence.envelope().command_id,
+                evidence.admission_sequence(),
+                evidence.terminal().unwrap().application().clone(),
+                JournalState::Durable,
+            )
+        }).collect::<Result<Vec<_>, _>>()?;
+        let last_admission = expected_receipts.last().unwrap().admission_sequence().unwrap();
+        let rebuilt = replay_host_recovery_fixture(&recovery)?;
+        assert_eq!(
+            rebuilt.world_checkpoint().encode()?,
+            fixture.head.world_checkpoint().encode()?
+        );
+        assert_eq!(rebuilt.journal_cut(), fixture.head.journal_cut());
+        assert_eq!(rebuilt.step_traces(), fixture.head.step_traces());
+        assert_eq!(rebuilt.config_revision(), fixture.head.config_revision());
+        assert_eq!(rebuilt.scientific_revision(), fixture.head.scientific_revision());
+        assert_eq!(rebuilt.playback(), fixture.head.playback());
+        assert_eq!(rebuilt.persistence_last_admitted_tick(), Some(Tick(3)));
+        assert_eq!(reader.load_checkpoints()?, vec![fixture.source.record.clone()]);
+        assert_eq!(journal_database_snapshot(&fixture.path), before);
+        assert_eq!(
+            fs::read(&fixture.path)?,
+            before_bytes,
+            "replaying rejected commands must not rewrite the source or any journal/science row"
+        );
+        reader.close()?;
+
+        let mut pipeline = StoragePipeline::recover_verified_host(&fixture.path, &recovery)?;
+        let receipt = pipeline.checkpoint_writer().record_recovered_host(
+            &recovery,
+            "recovered-rejection-head",
+            &rebuilt,
+            &json!({"scope": "verified rejection suffix"}),
+        )?;
+        let journal = pipeline.continue_journal_port(&receipt.record, Default::default())?;
+        assert_eq!(journal.continuation_cut(), Some(rebuilt.journal_cut()));
+        assert_eq!(journal_database_snapshot(&fixture.path), before);
+        let world = rebuilt.restore_world(host_checkpoint_brain_registry())?;
+        let persistence = world.bind_persistence(Box::new(pipeline.sink()))?;
+        let mut owner = HostCore::restore_host_checkpoint_v1(
+            &rebuilt,
+            world,
+            persistence,
+            Box::new(journal),
+            None,
+            ManualInstant::from_nanos(0),
+        )?;
+        let mut frontend = NullFrontend::new(owner.local_port(), 0xc0de);
+        let before_retry = owner.scientific_digest_v1()?;
+        for (record, expected) in recovery.records.iter().zip(&expected_receipts) {
+            let evidence = record.command_lifecycle.as_ref().unwrap();
+            assert_eq!(
+                frontend.command_status(evidence.envelope().command_id)?,
+                Some(expected.clone())
+            );
+            assert_eq!(
+                frontend.submit_envelope(evidence.envelope().clone())?,
+                *expected,
+                "an exact retry must preserve rejection/application and admission truth"
+            );
+        }
+        assert_eq!(owner.scientific_digest_v1()?, before_retry);
+        assert_eq!(journal_database_snapshot(&fixture.path), before);
+
+        let mut clock = 0;
+        let stepped = apply_host_checkpoint_command(
+            &mut frontend,
+            &mut owner,
+            &CommandEnvelope::new(
+                CommandId::from_client_sequence(0xc05f, 6),
+                HostCommand::Step,
+            ),
+            &mut clock,
+        );
+        assert_eq!(stepped.admission_sequence().unwrap().get(), last_admission.get() + 1);
+        assert_eq!(owner.world_tick(), Tick(4));
+        apply_host_recovery_flush(&mut frontend, &mut owner, &mut clock);
+        let continued = settled_file_host_checkpoint(&mut frontend, &mut owner, &mut clock);
+        assert_eq!(continued.persistence_last_admitted_tick(), Some(Tick(4)));
+        assert_eq!(
+            continued.journal_cut().last_journal_sequence,
+            rebuilt.journal_cut().last_journal_sequence + 2
+        );
+        assert_eq!(
+            continued.journal_cut().last_scientific_event_sequence,
+            rebuilt.journal_cut().last_scientific_event_sequence + 1
+        );
+        drop(frontend);
+        drop(owner);
+        pipeline.shutdown()?;
+        let reader =
+            StorageReader::open_finished_for_run(&fixture.path, fixture.source.run_id)?;
+        assert_eq!(reader.load_checkpoints()?, vec![fixture.source.record, receipt.record]);
+        reader.close()?;
+        let after = journal_database_snapshot(&fixture.path);
+        assert_eq!(after.tick_count, before.tick_count + 1);
+        assert_eq!(after.archive_count, before.archive_count + 2);
+        assert_eq!(after.durable_journal, continued.journal_cut().last_journal_sequence);
         Ok(())
     }
 

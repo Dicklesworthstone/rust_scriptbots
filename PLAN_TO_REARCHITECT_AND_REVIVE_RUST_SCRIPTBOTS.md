@@ -9860,9 +9860,24 @@ These become separate implementation beads for terrain, camera/input, HUD, and c
 
 #### 4.1 command/event journal and product checkpoint integration
 
-[Currently In Progress — Codex, 2026-12-14, `bd-2z0.5.13`: extend the verified
-paused-owner recovery path to deterministic rejected-command histories whose
-validation or revision guards can be reproduced through the real owner.]
+[Source implemented and independently reviewed; pinned Rust syntax checks passed —
+Codex, 2026-12-14, `bd-2z0.5.13`: paused-owner tail recovery now replays deterministic
+protocol validation rejections and admitted control/scientific/config revision
+conflicts through the real ingress, audit and journal paths. Pre-admission failures
+consume only their original audit order; admitted conflicts preserve admission
+sequence and last-applied state. Due scheduled actions remain ordered before an
+admitted Step's revision guard, while an invalid step request cannot consume them.
+Recovery requires the exact original rejection, boundary and canonical archive.
+Overload/stopping outcomes, failed commands, concurrent admissions and the existing
+running/migration/shutdown exclusions remain refused. Runtime and real-file storage
+regression source covers rejected/valid command sequences, audit and admission
+continuity, durable retry identity, and altered rejection evidence.
+Genuine DSR receipt `20261214T134826-Ax0lFnxg` verified the exact runtime/storage
+candidate blobs, parsed them with pinned `nightly-2026-08-31`, and passed scoped
+diff whitespace checks with unchanged source hashes after executor recovery.
+This is syntax and whitespace evidence, not type checking or executed native
+runtime/storage acceptance; full formatting and broader qualification remain open
+under `bd-2z0.5.13`.]
 
 [Source implemented and independently reviewed; pinned Rust syntax checks passed —
 Codex, 2026-12-14, `bd-2z0.5.13`: paused-owner tail recovery now accepts successful
