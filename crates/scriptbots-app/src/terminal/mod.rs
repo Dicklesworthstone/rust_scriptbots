@@ -56,8 +56,8 @@ use scriptbots_runtime::{
     channel::ChannelHostPort,
     lab_guide::{LabGuideSource, LabGuideStep},
     lab_workflows::{
-        COMPARISONS_PER_PAGE, LabAction, LabCheckpoint, LabCheckpointSave, LabCheckpointSaveState,
-        LabCheckpointView,
+        COMPARISONS_PER_PAGE, LabAction, LabArchiveSelection, LabCheckpoint, LabCheckpointArchive,
+        LabCheckpointSave, LabCheckpointSaveState, LabCheckpointView,
         LabExperiment, LabExperimentCreationState, LabExperimentDesign, LabExperimentDraft,
         LabMetric, LabPanel, LabReplaySummary, LabReplayVerification, LabWorkflowRequest,
         LabWorkflowResponse, LabWorkflowSubmit, LabWorkflows,
@@ -1584,6 +1584,11 @@ enum LiveTerminalMessage {
         admission: bool,
         result: std::result::Result<crate::control::CheckpointBranchStatusDto, String>,
     },
+    CheckpointArchive {
+        request: u64,
+        session_id: HostSessionId,
+        result: std::result::Result<LabCheckpointArchive, String>,
+    },
     CheckpointCanvas {
         request: u64,
         target: CanvasReviewTarget,
@@ -1615,6 +1620,7 @@ struct LiveTerminalModel<'a> {
     service_in_flight: Option<(frankentui_shell::ShellRoute, u64)>,
     cancelled_service_route: Option<frankentui_shell::ShellRoute>,
     checkpoint_in_flight: bool,
+    checkpoint_archive_in_flight: Option<(u64, HostSessionId)>,
     checkpoint_review_in_flight: Option<(u64, CanvasReviewTarget)>,
     checkpoint_review_generation: u64,
     checkpoint_review_cancelled: bool,
@@ -1638,6 +1644,7 @@ struct LiveTerminalModel<'a> {
 struct TerminalBranchStudy {
     request_id: String,
     request: crate::control::CheckpointBranchRequest,
+    archive: Option<(LabCheckpoint, LabArchiveSelection)>,
     branch_id: Option<String>,
     /// Written before the admission task checks cancellation, so closing while
     /// its result is queued still reaches the admitted worker.
@@ -1658,6 +1665,9 @@ impl TerminalBranchStudy {
                 .as_ref()
                 .is_none_or(|id| *id == status.branch_id)
             && status.target_tick.checked_sub(status.source_tick) == Some(self.request.ticks)
+            && self.archive.as_ref().is_none_or(|(source, _)| {
+                status.source_tick == source.tick && status.world_digest_v1 == source.world_digest
+            })
             && matches!(
                 status.status.as_str(),
                 "running" | "cancelling" | "completed" | "cancelled" | "failed"
@@ -1764,6 +1774,7 @@ impl<'a> LiveTerminalModel<'a> {
             service_in_flight: None,
             cancelled_service_route: None,
             checkpoint_in_flight: false,
+            checkpoint_archive_in_flight: None,
             checkpoint_review_in_flight: None,
             checkpoint_review_generation: 0,
             checkpoint_review_cancelled: false,
@@ -2083,6 +2094,20 @@ impl Model for LiveTerminalModel<'_> {
                 LiveTerminalMessage::Checkpoint { request_id, result } => {
                     self.checkpoint_in_flight = false;
                     app.record_checkpoint_result(request_id, result);
+                    Ok(false)
+                }
+                LiveTerminalMessage::CheckpointArchive { request, session_id, result } => {
+                    if self.checkpoint_archive_in_flight == Some((request, session_id)) {
+                        self.checkpoint_archive_in_flight = None;
+                        let result = if app.client.session_id() == session_id {
+                            result
+                        } else {
+                            Err("The archive inspection belongs to a previous owner session.".into())
+                        };
+                        app.frankentui.update(
+                            frankentui_shell::ShellMessage::CheckpointArchive { request, result },
+                        );
+                    }
                     Ok(false)
                 }
                 LiveTerminalMessage::CheckpointBranch { request_id, admission, result } => {
@@ -2676,6 +2701,38 @@ impl LiveTerminalModel<'_> {
                         self.pending_checkpoints.borrow_mut().push_back(request_id);
                     }
                 }
+                ShellEffect::InspectCheckpointArchive {
+                    request,
+                    checkpoint,
+                    cursor,
+                } => {
+                    if !app.frankentui.archive_request_is_current(request, &checkpoint) {
+                        app.frankentui.update(ShellMessage::CheckpointArchive {
+                            request,
+                            result: Err("Saved archive inspection was cancelled before it started.".into()),
+                        });
+                    } else if self.checkpoint_archive_in_flight.is_some() {
+                        app.frankentui.update(ShellMessage::CheckpointArchive {
+                            request,
+                            result: Err("A prior archive inspection is still running; R retries when it finishes.".into()),
+                        });
+                    } else if let Some(handle) = app.control.control_handle() {
+                        let session_id = app.client.session_id();
+                        self.checkpoint_archive_in_flight = Some((request, session_id));
+                        commands.push(Cmd::task(move || LiveTerminalMessage::CheckpointArchive {
+                            request,
+                            session_id,
+                            result: handle
+                                .inspect_checkpoint_archive(&checkpoint, cursor.as_deref())
+                                .map_err(|error| error.to_string()),
+                        }));
+                    } else {
+                        app.frankentui.update(ShellMessage::CheckpointArchive {
+                            request,
+                            result: Err("Control data services are disabled.".into()),
+                        });
+                    }
+                }
                 effect @ (ShellEffect::ReviewCheckpoint { .. }
                 | ShellEffect::ReviewNarrative { .. }) => {
                     let target = match effect {
@@ -2737,6 +2794,7 @@ impl LiveTerminalModel<'_> {
                     ticks,
                     intervention,
                     intervention_delay_ticks,
+                    archive,
                 } => {
                     if self
                         .branch_study
@@ -2760,6 +2818,7 @@ impl LiveTerminalModel<'_> {
                                 intervention_delay_ticks,
                                 idempotency_key,
                             },
+                            archive,
                             branch_id: None,
                             admitted_id: Arc::new(std::sync::Mutex::new(None)),
                             cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2910,11 +2969,15 @@ impl LiveTerminalModel<'_> {
                     study.operation_in_flight = true;
                     let request_id = study.request_id.clone();
                     let request = study.request.clone();
+                    let archive = study.archive.clone();
                     let cancelled = Arc::clone(&study.cancelled);
                     let admitted_id = Arc::clone(&study.admitted_id);
                     commands.push(Cmd::task(move || {
-                        let result = handle
-                            .create_checkpoint_branch(request)
+                        let result = match archive {
+                            Some((source, selection)) => handle
+                                .create_checkpoint_branch_from_archive(request, source, selection),
+                            None => handle.create_checkpoint_branch(request),
+                        }
                             .map(|status| {
                                 *admitted_id
                                     .lock()
@@ -20259,7 +20322,17 @@ for case in ('panic', 'subscription', 'renderer'):
         crate::control::CheckpointMetadataDto,
         PathBuf,
     ) {
-        let mut world = WorldState::new(ScriptBotsConfig {
+        checkpoint_branch_terminal_fixture_with_archive(false)
+    }
+
+    fn checkpoint_branch_terminal_fixture_with_archive(with_archive: bool) -> (
+        TerminalTestHost,
+        ControlRuntime,
+        crate::control::ControlHandle,
+        crate::control::CheckpointMetadataDto,
+        PathBuf,
+    ) {
+        let mut config = ScriptBotsConfig {
             world_width: 120,
             world_height: 120,
             food_cell_size: 20,
@@ -20271,8 +20344,17 @@ for case in ('panic', 'subscription', 'renderer'):
             population_spawn_interval: 0,
             reproduction_energy_threshold: f32::MAX,
             ..ScriptBotsConfig::default()
-        })
-        .unwrap();
+        };
+        if with_archive {
+            config.archive_enabled = true;
+            config.archive_interval = 1;
+            config.archive_min_lifetime_ticks = 1;
+            config.metabolism_drain = 0.0;
+            config.movement_drain = 0.0;
+            config.temperature_discomfort_rate = 0.0;
+            config.aging_health_decay_rate = 0.0;
+        }
+        let mut world = WorldState::new(config).unwrap();
         let installed = crate::install_brains(&mut world, crate::BrainPreset::Mlp).unwrap();
         for _ in 0..2 {
             let id = world
@@ -20283,6 +20365,11 @@ for case in ('panic', 'subscription', 'renderer'):
                     .bind_agent_brain(id, installed.population()[0])
                     .unwrap()
             );
+        }
+        if with_archive {
+            world.step().unwrap();
+            world.step().unwrap();
+            assert!(world.archive().unwrap().coverage_count() > 0);
         }
         let host = TerminalTestHost::take(Arc::new(std::sync::Mutex::new(world)));
         let (runtime, _) = ControlRuntime::launch(
@@ -20333,6 +20420,146 @@ for case in ('panic', 'subscription', 'renderer'):
             }
             _ => panic!("expected the actual branch admission or status task"),
         }
+    }
+
+    #[test]
+    fn live_terminal_archive_selection_uses_saved_source_and_presented_managed_admission() {
+        use frankentui_shell::ShellRoute;
+        use ftui::core::event::{KeyCode as K, Modifiers as M};
+        use scriptbots_runtime::lab_workflows::LabArchiveAvailability;
+
+        let (host, runtime, handle, checkpoint, artifacts) =
+            checkpoint_branch_terminal_fixture_with_archive(true);
+        let (_, source_bytes) = handle.read_artifact_bytes(&checkpoint.checkpoint_id).unwrap();
+        let renderer = TerminalRenderer::default();
+        let mut app = TerminalApp::new(&renderer, host.context(&runtime));
+        // The live owner has a different population from the selected saved cut.
+        app.submit_and_wait(ControlCommand::SpawnAgent { herbivore_tendency: 0.9 }).unwrap();
+        app.navigate_route(ShellRoute::Replay);
+        let before = host.port().scientific_digest_v1().unwrap();
+        let retained = host.port().snapshot_hub().latest();
+        assert_eq!(retained.world.agents.len(), checkpoint.agent_count + 1);
+        let mut model = LiveTerminalModel::new(app).unwrap();
+        finish_terminal_replay_read(&mut model);
+        let mut simulator = ftui::runtime::ProgramSimulator::new(model);
+
+        let _ = simulator.model_mut().update(checkpoint_branch_terminal_key(K::Char('N'), M::SHIFT));
+        let stale = checkpoint_branch_terminal_task(
+            simulator.model_mut().update(checkpoint_branch_terminal_key(K::Char('A'), M::SHIFT)),
+        );
+        assert!(simulator.model().checkpoint_archive_in_flight.is_some());
+        let waiting = frankentui_shell::buffer_to_string(simulator.capture_frame(120, 36));
+        assert!(waiting.contains("Inspecting the saved artifact"));
+        for code in [K::Char('X'), K::Char('N'), K::Char('A')] {
+            let _ = simulator.model_mut().update(checkpoint_branch_terminal_key(code, M::SHIFT));
+        }
+        assert!(simulator.model().checkpoint_archive_in_flight.is_some());
+        assert!(simulator.model().app.borrow().frankentui
+            .status_message.as_deref().unwrap().contains("prior archive inspection"));
+        let stale_result = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024).spawn(stale).unwrap().join().unwrap();
+        let _ = simulator.model_mut().update(stale_result);
+        let after_stale = frankentui_shell::buffer_to_string(simulator.capture_frame(120, 36));
+        assert!(after_stale.contains("No verified archive page is loaded"));
+
+        let inspect = checkpoint_branch_terminal_task(
+            simulator.model_mut().update(checkpoint_branch_terminal_key(K::Char('R'), M::SHIFT)),
+        );
+        let inspected = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024).spawn(inspect).unwrap().join().unwrap();
+        let LiveTerminalMessage::CheckpointArchive { result: Ok(page), .. } = &inspected else {
+            panic!("actual saved archive inspection must succeed");
+        };
+        assert_eq!(page.availability, LabArchiveAvailability::Available);
+        assert_eq!(page.checkpoint.agent_count, checkpoint.agent_count);
+        assert_eq!(page.source_checksum, *blake3::hash(&source_bytes).as_bytes());
+        let source = page.checkpoint.clone();
+        let selection = page.select(page.items[0].cell_id, 137).unwrap();
+        let _ = simulator.model_mut().update(inspected);
+        let visible = frankentui_shell::buffer_to_string(simulator.capture_frame(120, 40));
+        assert!(visible.contains(&selection.genome_hex()));
+        assert!(visible.contains(&format!("Selected archived UID {}", selection.agent_uid)));
+        assert!(!artifacts.join("branches").exists());
+        for code in [
+            K::Enter, K::Char('S'), K::Home, K::Char('1'), K::Char('3'),
+            K::Char('7'), K::Enter, K::Down, K::Down, K::Enter,
+        ] {
+            let _ = simulator.model_mut().update(checkpoint_branch_terminal_key(code, M::NONE));
+        }
+        let study = simulator.model().branch_study.as_ref().unwrap();
+        let request_id = study.request_id.clone();
+        let frozen_request = study.request.clone();
+        assert_eq!(study.archive, Some((source.clone(), selection)));
+        assert_eq!(study.request.ticks, 1);
+        assert_eq!(study.request.intervention_delay_ticks, 0);
+        assert_eq!(study.request.intervention.as_ref(),
+            Some(&crate::control::native_archive_intervention(selection)));
+        assert!(!study.started);
+        assert!(!artifacts.join("branches").exists());
+
+        let pending = frankentui_shell::buffer_to_string(simulator.capture_frame(120, 36));
+        assert!(pending.contains(&format!("[PENDING] id={request_id}")));
+        simulator_presentation_callback(simulator.model(), 1);
+        let admission = checkpoint_branch_terminal_task(
+            simulator.model_mut().update(LiveTerminalMessage::Refresh),
+        );
+        let message = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024).spawn(admission).unwrap().join().unwrap();
+        let LiveTerminalMessage::CheckpointBranch { result: Ok(admitted), .. } = &message else {
+            panic!("actual inspected archive study admission must succeed");
+        };
+        let branch_id = admitted.branch_id.clone();
+        let mut next = Some(simulator.model_mut().update(message));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !simulator.model().branch_study.as_ref().unwrap().finished {
+            assert!(Instant::now() < deadline, "archive study did not finish");
+            let command = next.take().unwrap_or_else(|| {
+                simulator.model_mut().branch_study.as_mut().unwrap().last_poll = None;
+                simulator.model_mut().service_commands()
+            });
+            let observed = checkpoint_branch_terminal_task(command)();
+            let queued = simulator.model_mut().update(observed);
+            if simulator.model().branch_study.as_ref().unwrap().operation_in_flight {
+                next = Some(queued);
+            }
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        let completed = simulator.model().app.borrow().frankentui.checkpoint_branch.clone().unwrap();
+        assert_eq!(completed.status, "completed", "{:?}", completed.error_reason);
+        let (_, report_bytes) = handle
+            .read_artifact_bytes(completed.artifact_id.as_deref().unwrap()).unwrap();
+        let report: crate::branch_study::BranchStudyReport =
+            serde_json::from_slice(&report_bytes).unwrap();
+        let treatment = report.branch_reports.iter().find(|arm| arm.branch_id == "treatment").unwrap();
+        let control = report.branch_reports.iter().find(|arm| arm.branch_id == "control").unwrap();
+        assert_eq!(report.branch_reports.len(), 2);
+        assert!(report.pre_intervention_digest_verified_for_all_branches);
+        assert_eq!(treatment.command_applied_tick, Some(checkpoint.tick));
+        assert_eq!(treatment.terminal_sample.population, control.terminal_sample.population + 1);
+
+        let owner = scriptbots_runtime::HostCheckpointV1::decode(&source_bytes).unwrap();
+        let registry = crate::brains::create_brain_registry_for_checkpoint(owner.world_checkpoint()).unwrap();
+        let mut oracle = owner.restore_science_projection(registry).unwrap();
+        let crate::branch_study::StudyIntervention::Core(intervention) =
+            crate::control::native_archive_intervention(selection)
+        else {
+            panic!("archive treatment must use the canonical core intervention");
+        };
+        oracle.enqueue_intervention(intervention).unwrap();
+        oracle.step().unwrap();
+        assert_eq!(treatment.final_digest, oracle.world_digest_v1().unwrap().overall);
+        let retry = handle.create_checkpoint_branch_from_archive(
+            frozen_request.clone(), source.clone(), selection,
+        ).unwrap();
+        assert_eq!(retry.branch_id, branch_id);
+        let mut changed = selection;
+        changed.genome_hash[0] ^= 1;
+        assert!(handle.create_checkpoint_branch_from_archive(frozen_request, source, changed).is_err());
+        assert_eq!(handle.list_checkpoint_branches(None, None).unwrap().total, 1);
+        assert_eq!(handle.read_artifact_bytes(&checkpoint.checkpoint_id).unwrap().1, source_bytes);
+        assert_eq!(host.port().scientific_digest_v1().unwrap(), before);
+        assert!(Arc::ptr_eq(&host.port().snapshot_hub().latest(), &retained));
+        handle.data_services().shutdown_experiments().unwrap();
     }
 
     #[test]
@@ -20656,6 +20883,7 @@ for case in ('panic', 'subscription', 'renderer'):
                 ticks: crate::control::MAX_CHECKPOINT_BRANCH_TICKS,
                 intervention: None,
                 intervention_delay_ticks: 0,
+                archive: None,
             });
             let mut model = LiveTerminalModel::new(app).unwrap();
             model.cancelled_service_route = Some(ShellRoute::Replay);

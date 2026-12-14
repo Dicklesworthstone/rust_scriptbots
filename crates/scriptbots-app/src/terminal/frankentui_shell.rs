@@ -19,7 +19,9 @@ use scriptbots_core::ControlCommand;
 use scriptbots_runtime::{
     ApplicationState, CommandId, CommandStatus, HostSessionId, JournalState, RejectionReason,
     lab_guide::{LabGuide, LabGuideStep},
-    lab_workflows::LabMetric,
+    lab_workflows::{
+        LabArchiveSelection, LabBranchCapabilities, LabCheckpoint, LabCheckpointArchive, LabMetric,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -55,6 +57,11 @@ pub enum ShellEffect {
     ReviewCheckpoint {
         checkpoint_id: String,
     },
+    InspectCheckpointArchive {
+        request: u64,
+        checkpoint: LabCheckpoint,
+        cursor: Option<String>,
+    },
     ReviewNarrative {
         route: ShellRoute,
         event: scriptbots_core::narrative::EventRecord,
@@ -66,6 +73,7 @@ pub enum ShellEffect {
         ticks: u64,
         intervention: Option<crate::branch_study::StudyIntervention>,
         intervention_delay_ticks: u64,
+        archive: Option<(LabCheckpoint, LabArchiveSelection)>,
     },
     CancelCheckpointBranch,
     CompareExperiments {
@@ -413,6 +421,11 @@ pub enum ShellMessage {
     ReviewNarrativeEvent(scriptbots_core::narrative::EventRecord),
     /// Configure an independent future from the selected saved checkpoint.
     ConfigureCheckpointBranch,
+    /// Observed saved archive page from the bounded application worker.
+    CheckpointArchive {
+        request: u64,
+        result: Result<LabCheckpointArchive, String>,
+    },
     /// Run an independent scientific future, preserving the live owner.
     BranchCheckpoint {
         checkpoint_id: String,
@@ -420,6 +433,7 @@ pub enum ShellMessage {
         ticks: u64,
         intervention: Option<crate::branch_study::StudyIntervention>,
         intervention_delay_ticks: u64,
+        archive: Option<(LabCheckpoint, LabArchiveSelection)>,
     },
     /// Run statistical comparison between two experiment arms.
     CompareExperiments {
@@ -500,6 +514,7 @@ pub struct FrankenTuiModel {
     pub brain_grid: BrainActivationGridData,
     pub watermark_status: WatermarkStatusData,
     pub(super) branch_draft: Option<CheckpointBranchDraft>,
+    archive_query_counter: u64,
     pub(super) branch_request_pending: bool,
     pub(super) checkpoint_branch: Option<crate::control::CheckpointBranchStatusDto>,
 }
@@ -513,6 +528,13 @@ pub(super) struct CheckpointBranchDraft {
     pub ticks: u64,
     pub intervention_delay_ticks: u64,
     treatment: BranchTreatment,
+    saved_source: Option<LabCheckpoint>,
+    archive: Option<LabCheckpointArchive>,
+    archive_request: Option<(u64, usize)>,
+    archive_visible: bool,
+    archive_selected_index: usize,
+    archive_scroll: std::cell::Cell<usize>,
+    archive_seed_text: Option<String>,
 }
 
 impl CheckpointBranchDraft {
@@ -522,11 +544,31 @@ impl CheckpointBranchDraft {
         } else if self.intervention_delay_ticks != 0 && self.treatment == BranchTreatment::Unchanged
         {
             Some("Choose a treatment or reset the delay to zero for an unchanged future.")
+        } else if matches!(self.treatment, BranchTreatment::ArchiveElite(_))
+            && self.intervention_delay_ticks != 0
+        {
+            Some("An inspected archived brain must be injected immediately; reset the delay to zero.")
+        } else if matches!(self.treatment, BranchTreatment::ArchiveElite(_))
+            && self.archive_admission().is_none()
+        {
+            Some("Inspect the saved archive and select its current displayed elite before admission.")
         } else if self.source_tick.checked_add(self.ticks).is_none() {
             Some("Saved tick plus study horizon exceeds the tick counter.")
         } else {
             None
         }
+    }
+
+    fn archive_admission(&self) -> Option<(LabCheckpoint, LabArchiveSelection)> {
+        let BranchTreatment::ArchiveElite(selection) = self.treatment else {
+            return None;
+        };
+        let source = self.saved_source.as_ref()?;
+        let page = self.archive.as_ref()?;
+        (self.archive_request.is_none()
+            && page.checkpoint == *source
+            && page.select(selection.cell_id, selection.placement_seed) == Some(selection))
+        .then(|| (source.clone(), selection))
     }
 }
 
@@ -538,6 +580,7 @@ enum BranchTreatment {
     ClosedWorld,
     TemperatureStress,
     Cooperation,
+    ArchiveElite(LabArchiveSelection),
 }
 
 impl BranchTreatment {
@@ -549,6 +592,8 @@ impl BranchTreatment {
             (Self::ClosedWorld, true) | (Self::Cooperation, false) => Self::TemperatureStress,
             (Self::TemperatureStress, true) | (Self::Unchanged, false) => Self::Cooperation,
             (Self::Cooperation, true) | (Self::Drought, false) => Self::Unchanged,
+            (Self::ArchiveElite(_), true) => Self::Unchanged,
+            (Self::ArchiveElite(_), false) => Self::Cooperation,
         }
     }
 
@@ -560,6 +605,7 @@ impl BranchTreatment {
             Self::ClosedWorld => "Close world (disable restocking) + control",
             Self::TemperatureStress => "Temperature discomfort + control",
             Self::Cooperation => "Cooperation (sharing limits) + control",
+            Self::ArchiveElite(_) => "One inspected archived brain + control",
         }
     }
 
@@ -574,6 +620,11 @@ impl BranchTreatment {
                 "Uses current donor energy, recipient capacity and giving intent >0.5.",
                 "Sets distance 40 world units, capped by saved sharing radius.",
                 "Keeps the saved crossover partner chance.",
+            ],
+            Self::ArchiveElite(_) => &[
+                "Immediately inject one brain genome with fresh evaluator state and a new body.",
+                "Seeded whole-world placement; diet tendency 0.5.",
+                "Historical body, age, energy and evaluator state are not restored.",
             ],
             Self::Unchanged | Self::Drought | Self::FoodBloom | Self::ClosedWorld => &[],
         }
@@ -604,6 +655,9 @@ impl BranchTreatment {
                 food_sharing_distance: 40.0,
                 reproduction_partner_chance: None,
             })),
+            Self::ArchiveElite(selection) => {
+                Some(crate::control::native_archive_intervention(selection))
+            }
         }
     }
 }
@@ -644,6 +698,7 @@ impl Default for FrankenTuiModel {
             brain_grid: BrainActivationGridData::default(),
             watermark_status: WatermarkStatusData::default(),
             branch_draft: None,
+            archive_query_counter: 0,
             branch_request_pending: false,
             checkpoint_branch: None,
         }
@@ -660,6 +715,227 @@ impl FrankenTuiModel {
             route,
             ..Self::default()
         }
+    }
+
+    pub(super) fn archive_request_is_current(
+        &self,
+        request: u64,
+        checkpoint: &LabCheckpoint,
+    ) -> bool {
+        self.route == ShellRoute::Replay
+            && self.branch_draft.as_ref().is_some_and(|draft| {
+                draft.archive_visible
+                    && draft.saved_source.as_ref() == Some(checkpoint)
+                    && draft.archive_request.is_some_and(|(pending, _)| pending == request)
+            })
+    }
+
+    fn inspect_branch_archive(&mut self, cursor: Option<String>) {
+        let Some(draft) = &mut self.branch_draft else {
+            return;
+        };
+        draft.archive_visible = true;
+        if draft.archive_request.is_some() {
+            self.status_message = Some("Saved archive inspection is still running.".into());
+            return;
+        }
+        let Some(checkpoint) = draft.saved_source.clone() else {
+            self.status_message = Some(
+                "Archive unavailable: select a saved checkpoint with population and scientific digest metadata."
+                    .into(),
+            );
+            return;
+        };
+        let offset = match cursor.as_deref() {
+            None => 0,
+            Some(value) => {
+                let Ok(offset) = value.parse::<usize>() else {
+                    self.status_message = Some("Invalid saved archive page cursor.".into());
+                    return;
+                };
+                if offset == 0
+                    || !offset.is_multiple_of(
+                        scriptbots_runtime::lab_workflows::LAB_ARCHIVE_PAGE_SIZE,
+                    )
+                    || offset.to_string() != value
+                {
+                    self.status_message = Some("Invalid saved archive page cursor.".into());
+                    return;
+                }
+                offset
+            }
+        };
+        let Some(request) = self.archive_query_counter.checked_add(1) else {
+            self.status_message = Some("Saved archive request identities exhausted.".into());
+            return;
+        };
+        if !self.enqueue_effect(ShellEffect::InspectCheckpointArchive {
+            request,
+            checkpoint,
+            cursor,
+        }) {
+            return;
+        }
+        self.archive_query_counter = request;
+        if let Some(draft) = &mut self.branch_draft {
+            draft.archive_request = Some((request, offset));
+            draft.archive = None;
+            draft.archive_selected_index = 0;
+            draft.archive_scroll.set(0);
+        }
+        self.status_message = Some("Inspecting the selected saved archive; live owner unchanged.".into());
+    }
+
+    fn handle_archive_key(&mut self, key: KeyCode) -> bool {
+        if !self
+            .branch_draft
+            .as_ref()
+            .is_some_and(|draft| draft.archive_visible)
+        {
+            return false;
+        }
+        match key {
+            KeyCode::Escape | KeyCode::Left => {
+                if let Some(draft) = &mut self.branch_draft {
+                    draft.archive_visible = false;
+                    draft.archive_scroll.set(0);
+                    // Closing a pending view invalidates its result without
+                    // releasing the adapter's still-occupied worker slot.
+                    draft.archive_request = None;
+                }
+                self.status_message = Some("Returned to the study choices; no work submitted.".into());
+            }
+            KeyCode::Char('x' | 'X' | 'q' | 'Q') => {
+                self.branch_draft = None;
+                self.status_message = Some("Branch draft cancelled; no work submitted".into());
+            }
+            KeyCode::Char('[') => self.inspect_branch_archive(None),
+            KeyCode::Char(']') => {
+                let cursor = self
+                    .branch_draft
+                    .as_ref()
+                    .and_then(|draft| draft.archive.as_ref())
+                    .and_then(|page| page.next_cursor.clone());
+                if let Some(cursor) = cursor {
+                    self.inspect_branch_archive(Some(cursor));
+                } else {
+                    self.status_message = Some("No next occupied archive page is available.".into());
+                }
+            }
+            KeyCode::Char('r' | 'R') => {
+                let cursor = self
+                    .branch_draft
+                    .as_ref()
+                    .and_then(|draft| draft.archive.as_ref())
+                    .filter(|page| page.offset != 0)
+                    .map(|page| page.offset.to_string());
+                self.inspect_branch_archive(cursor);
+            }
+            KeyCode::Up | KeyCode::Down => {
+                if let Some(draft) = &mut self.branch_draft {
+                    let count = draft.archive.as_ref().map_or(0, |page| page.items.len());
+                    draft.archive_selected_index = if key == KeyCode::Down {
+                        draft
+                            .archive_selected_index
+                            .saturating_add(1)
+                            .min(count.saturating_sub(1))
+                    } else {
+                        draft.archive_selected_index.saturating_sub(1)
+                    };
+                }
+            }
+            KeyCode::PageUp | KeyCode::PageDown => {
+                if let Some(draft) = &self.branch_draft {
+                    let scroll = draft.archive_scroll.get();
+                    draft.archive_scroll.set(if key == KeyCode::PageDown {
+                        scroll.saturating_add(6)
+                    } else {
+                        scroll.saturating_sub(6)
+                    });
+                }
+            }
+            KeyCode::Enter => {
+                let Some(draft) = &mut self.branch_draft else {
+                    return true;
+                };
+                let selection = draft.archive.as_ref().and_then(|page| {
+                    if draft.archive_request.is_some()
+                        || draft.saved_source.as_ref() != Some(&page.checkpoint)
+                    {
+                        return None;
+                    }
+                    let elite = page.items.get(draft.archive_selected_index)?;
+                    let seed = match draft.treatment {
+                        BranchTreatment::ArchiveElite(selected) => selected.placement_seed,
+                        _ => 0,
+                    };
+                    page.select(elite.cell_id, seed)
+                });
+                if let Some(selection) = selection {
+                    draft.treatment = BranchTreatment::ArchiveElite(selection);
+                    draft.intervention_delay_ticks = 0;
+                    draft.archive_visible = false;
+                    draft.archive_scroll.set(0);
+                    draft.archive_seed_text = None;
+                    self.status_message = Some(
+                        "Selected the inspected brain. S edits placement seed; Enter admits the immediate study."
+                            .into(),
+                    );
+                } else {
+                    self.status_message = Some(
+                        draft.archive.as_ref().map_or(
+                            "Wait for a verified saved archive page before choosing an elite.",
+                            |page| page.availability.description(),
+                        ).into(),
+                    );
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_archive_seed_key(&mut self, key: KeyCode) -> bool {
+        let Some(draft) = &mut self.branch_draft else {
+            return false;
+        };
+        let Some(text) = &mut draft.archive_seed_text else {
+            return false;
+        };
+        match key {
+            KeyCode::Escape => {
+                draft.archive_seed_text = None;
+                self.status_message = Some("Placement seed edit cancelled.".into());
+            }
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Home => text.clear(),
+            KeyCode::Char(digit @ '0'..='9') => {
+                // Retain one excess digit so overlong input is visibly invalid,
+                // rather than silently accepting its truncated prefix.
+                if text.len() < 21 {
+                    text.push(digit);
+                }
+            }
+            KeyCode::Enter => {
+                let seed = text.parse::<u64>().ok().filter(|seed| seed.to_string() == *text);
+                if let Some(seed) = seed
+                    && let BranchTreatment::ArchiveElite(selection) = &mut draft.treatment
+                {
+                    selection.placement_seed = seed;
+                    draft.archive_seed_text = None;
+                    self.status_message = Some("Placement seed updated; no study submitted.".into());
+                } else {
+                    self.status_message = Some(
+                        "Enter a whole placement seed from 0 through 18446744073709551615, without leading zeroes."
+                            .into(),
+                    );
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
     /// Guide navigation is presentation-only. Actions are performed with the
@@ -1049,6 +1325,8 @@ impl Model for FrankenTuiModel {
     fn update(&mut self, msg: Self::Message) -> Cmd<Self::Message> {
         match msg {
             ShellMessage::Event(Event::Key(key)) if self.handle_guide_key(key.code) => Cmd::none(),
+            ShellMessage::Event(Event::Key(key)) if self.handle_archive_seed_key(key.code) => Cmd::none(),
+            ShellMessage::Event(Event::Key(key)) if self.handle_archive_key(key.code) => Cmd::none(),
             ShellMessage::Event(Event::Key(key)) if self.branch_draft.is_some() => {
                 match key.code {
                     KeyCode::Escape | KeyCode::Char('x' | 'X' | 'q' | 'Q') => {
@@ -1066,6 +1344,7 @@ impl Model for FrankenTuiModel {
                             return Cmd::none();
                         }
                         let draft = self.branch_draft.take().expect("guarded branch draft");
+                        let archive = draft.archive_admission();
                         return self.update(ShellMessage::BranchCheckpoint {
                             checkpoint_id: draft.checkpoint_id,
                             branch_name: draft.branch_name,
@@ -1074,7 +1353,28 @@ impl Model for FrankenTuiModel {
                                 .treatment
                                 .intervention(draft.ticks - draft.intervention_delay_ticks),
                             intervention_delay_ticks: draft.intervention_delay_ticks,
+                            archive,
                         });
+                    }
+                    KeyCode::Char('a' | 'A') => {
+                        let draft = self.branch_draft.as_mut().expect("guarded branch draft");
+                        if draft.archive.is_some() {
+                            draft.archive_visible = true;
+                            draft.archive_scroll.set(0);
+                        } else {
+                            self.inspect_branch_archive(None);
+                        }
+                    }
+                    KeyCode::Char('s' | 'S') => {
+                        let draft = self.branch_draft.as_mut().expect("guarded branch draft");
+                        if let BranchTreatment::ArchiveElite(selection) = draft.treatment {
+                            draft.archive_seed_text = Some(selection.placement_seed.to_string());
+                            draft.archive_scroll.set(0);
+                            self.status_message = Some(
+                                "Placement seed: Home clears, digits edit, Enter accepts, Esc cancels."
+                                    .into(),
+                            );
+                        }
                     }
                     KeyCode::Left | KeyCode::Right => {
                         let draft = self.branch_draft.as_mut().expect("guarded branch draft");
@@ -1090,6 +1390,15 @@ impl Model for FrankenTuiModel {
                     KeyCode::Char('-') | KeyCode::Down => {
                         let draft = self.branch_draft.as_mut().expect("guarded branch draft");
                         draft.ticks = draft.ticks.saturating_sub(120).max(1);
+                    }
+                    KeyCode::PageUp | KeyCode::PageDown => {
+                        let draft = self.branch_draft.as_ref().expect("guarded branch draft");
+                        let scroll = draft.archive_scroll.get();
+                        draft.archive_scroll.set(if key.code == KeyCode::PageDown {
+                            scroll.saturating_add(6)
+                        } else {
+                            scroll.saturating_sub(6)
+                        });
                     }
                     KeyCode::Char('[' | '{') => {
                         let draft = self.branch_draft.as_mut().expect("guarded branch draft");
@@ -1544,12 +1853,72 @@ impl Model for FrankenTuiModel {
                         ticks: 240,
                         intervention_delay_ticks: 0,
                         treatment: BranchTreatment::Unchanged,
+                        saved_source: checkpoint.agent_count.zip(checkpoint.digest.as_ref()).map(
+                            |(agent_count, digest)| LabCheckpoint {
+                                checkpoint_id: checkpoint.checkpoint_id.clone(),
+                                tick: checkpoint.tick,
+                                agent_count,
+                                byte_size: checkpoint.file_size_bytes,
+                                world_digest: digest.clone(),
+                            },
+                        ),
+                        archive: None,
+                        archive_request: None,
+                        archive_visible: false,
+                        archive_selected_index: 0,
+                        archive_scroll: std::cell::Cell::new(0),
+                        archive_seed_text: None,
                     });
                     self.status_message =
-                        Some("Choose a horizon and treatment; Enter starts the study".into());
+                        Some("Choose a horizon and treatment; A inspects saved brains; Enter starts the study".into());
                 } else {
                     self.status_message =
                         Some("Branch unavailable: select a saved checkpoint in Replay".into());
+                }
+                Cmd::none()
+            }
+            ShellMessage::CheckpointArchive { request, result } => {
+                let Some(draft) = &mut self.branch_draft else {
+                    return Cmd::none();
+                };
+                let Some((pending, offset)) = draft.archive_request else {
+                    return Cmd::none();
+                };
+                if request != pending || !draft.archive_visible {
+                    return Cmd::none();
+                }
+                draft.archive_request = None;
+                let capabilities = usize::try_from(crate::branch_study::MAX_STUDY_POPULATION)
+                    .ok()
+                    .map(|max_population| LabBranchCapabilities {
+                        max_ticks: crate::control::MAX_CHECKPOINT_BRANCH_TICKS,
+                        max_population,
+                    });
+                match result {
+                    Ok(page)
+                        if draft.saved_source.as_ref() == Some(&page.checkpoint)
+                            && page.offset == offset
+                            && capabilities.as_ref().is_some_and(|caps| page.is_valid(caps)) =>
+                    {
+                        self.status_message = Some(page.availability.description().into());
+                        draft.archive = Some(page);
+                        draft.archive_selected_index = 0;
+                        draft.archive_scroll.set(0);
+                    }
+                    Ok(_) => {
+                        draft.archive = None;
+                        self.status_message = Some(
+                            "Saved archive response did not match the requested source, page or bounded evidence."
+                                .into(),
+                        );
+                    }
+                    Err(error) => {
+                        draft.archive = None;
+                        self.status_message = Some(format!(
+                            "Saved archive unavailable: {}",
+                            error.chars().take(240).collect::<String>(),
+                        ));
+                    }
                 }
                 Cmd::none()
             }
@@ -1559,14 +1928,23 @@ impl Model for FrankenTuiModel {
                 ticks,
                 intervention,
                 intervention_delay_ticks,
+                archive,
             } => {
                 if ticks == 0
                     || ticks > crate::control::MAX_CHECKPOINT_BRANCH_TICKS
                     || intervention_delay_ticks >= ticks
                     || (intervention_delay_ticks != 0 && intervention.is_none())
+                    || archive.as_ref().is_some_and(|(source, selection)| {
+                        source.checkpoint_id != checkpoint_id
+                            || intervention_delay_ticks != 0
+                            || intervention.as_ref()
+                                != Some(&crate::control::native_archive_intervention(*selection))
+                            || source.tick.checked_add(ticks).is_none()
+                            || source.agent_count as u64 >= crate::branch_study::MAX_STUDY_POPULATION
+                    })
                 {
                     self.status_message =
-                        Some("Branch not requested: invalid horizon or treatment delay".into());
+                        Some("Branch not requested: invalid horizon, treatment delay or archive selection".into());
                     return Cmd::none();
                 }
                 if self.branch_request_pending
@@ -1592,6 +1970,7 @@ impl Model for FrankenTuiModel {
                     ticks,
                     intervention,
                     intervention_delay_ticks,
+                    archive,
                 }) {
                     return Cmd::none();
                 }
@@ -1967,50 +2346,81 @@ impl Model for FrankenTuiModel {
                 print_to_frame(frame, 4, 22, "  [Q]      Quit application");
             }
         } else if let Some(draft) = &self.branch_draft {
-            let mut rows = vec![
-                "CHECKPOINT BRANCH STUDY".to_owned(),
-                format!("Source: {}", draft.checkpoint_id),
-                format!("Name: {}", draft.branch_name),
-                format!("Horizon: {} ticks after the saved boundary", draft.ticks),
-                format!("Treatment: {}", draft.treatment.label()),
-                if draft.treatment == BranchTreatment::Unchanged {
-                    format!(
-                        "Treatment delay: {} ticks (unchanged requires zero)",
-                        draft.intervention_delay_ticks
-                    )
-                } else if let Some(tick) = draft
-                    .source_tick
-                    .checked_add(draft.intervention_delay_ticks)
-                {
-                    format!(
-                        "Apply after {} ticks, at saved-world tick {tick}",
-                        draft.intervention_delay_ticks
-                    )
-                } else {
-                    "Treatment boundary exceeds the tick counter".into()
-                },
-            ];
-            rows.extend(
-                draft
-                    .treatment
-                    .details()
-                    .iter()
-                    .map(|line| (*line).to_owned()),
-            );
-            rows.extend([
-                "Left/Right: treatment    +/- or Up/Down: horizon".into(),
-                "[/]: delay -/+1 tick    {/}: delay -/+120 ticks".into(),
-                "Enter: start    Esc/X: discard draft".into(),
-                draft.timing_error().unwrap_or("").into(),
-                "Runs an independent scientific future; the live run stays attached.".into(),
-                "Treatments include an unchanged control from the same saved state.".into(),
-                "Reports compare trajectories; one source is not independent replication.".into(),
-            ]);
-            for (row, text) in rows.iter().enumerate() {
-                let y = 3 + row as u16;
-                if y < height.saturating_sub(SHELL_FOOTER_ROWS) {
-                    print_to_frame(frame, 2, y, text);
+            let rows = if draft.archive_visible {
+                science_screens::terminal_checkpoint_archive_lines(
+                    draft.saved_source.as_ref(),
+                    draft.archive.as_ref(),
+                    draft.archive_selected_index,
+                    draft.archive_request.is_some(),
+                )
+            } else if let Some(text) = &draft.archive_seed_text {
+                vec![
+                    "ARCHIVED BRAIN PLACEMENT SEED".to_owned(),
+                    format!("Source: {}", draft.checkpoint_id),
+                    format!("Seed: {text}_"),
+                    "Digits edit; Backspace removes; Home clears.".into(),
+                    "Enter accepts the seed; Esc discards this edit.".into(),
+                    "Range: 0 through 18446744073709551615, without leading zeroes.".into(),
+                    "Placement covers the whole world. No study is submitted while editing.".into(),
+                ]
+            } else {
+                let mut rows = vec![
+                    "CHECKPOINT BRANCH STUDY".to_owned(),
+                    format!("Source: {}", draft.checkpoint_id),
+                    format!("Name: {}", draft.branch_name),
+                    format!("Horizon: {} ticks after the saved boundary", draft.ticks),
+                    format!("Treatment: {}", draft.treatment.label()),
+                    if draft.treatment == BranchTreatment::Unchanged {
+                        format!(
+                            "Treatment delay: {} ticks (unchanged requires zero)",
+                            draft.intervention_delay_ticks
+                        )
+                    } else if let Some(tick) = draft
+                        .source_tick
+                        .checked_add(draft.intervention_delay_ticks)
+                    {
+                        format!(
+                            "Apply after {} ticks, at saved-world tick {tick}",
+                            draft.intervention_delay_ticks
+                        )
+                    } else {
+                        "Treatment boundary exceeds the tick counter".into()
+                    },
+                ];
+                if let BranchTreatment::ArchiveElite(selection) = draft.treatment {
+                    rows.extend([
+                        format!(
+                            "Cell {} / archived UID {} / placement seed {}",
+                            selection.cell_id, selection.agent_uid, selection.placement_seed,
+                        ),
+                        format!("Genome: {}", selection.genome_hex()),
+                        format!("Source: {}", selection.source_checksum_hex()),
+                    ]);
                 }
+                rows.extend(
+                    draft
+                        .treatment
+                        .details()
+                        .iter()
+                        .map(|line| (*line).to_owned()),
+                );
+                rows.extend([
+                    "Left/Right: treatment    +/- or Up/Down: horizon".into(),
+                    "[/]: delay -/+1 tick    {/}: delay -/+120 ticks".into(),
+                    "A: inspect saved brains    S: edit selected brain placement seed".into(),
+                    "Enter: start    Esc/X: discard draft    PgUp/PgDn: details".into(),
+                    draft.timing_error().unwrap_or("").into(),
+                    "Runs an independent scientific future; the live run stays attached.".into(),
+                    "Treatments include an unchanged control from the same saved state.".into(),
+                    "Reports compare trajectories; one source is not independent replication.".into(),
+                ]);
+                rows
+            };
+            let visible = usize::from(height.saturating_sub(3 + SHELL_FOOTER_ROWS));
+            let offset = draft.archive_scroll.get().min(rows.len().saturating_sub(visible));
+            draft.archive_scroll.set(offset);
+            for (row, text) in rows.iter().skip(offset).take(visible).enumerate() {
+                print_to_frame(frame, 2, 3 + row as u16, text);
             }
         } else {
             match self.route {
@@ -2438,6 +2848,267 @@ mod tests {
         harness
     }
 
+    fn archive_branch_harness() -> (FrankenTuiSimulatorHarness, LabCheckpoint) {
+        let mut harness = checkpoint_branch_harness();
+        let source = LabCheckpoint {
+            checkpoint_id: "saved-source".into(),
+            tick: 12,
+            agent_count: 2,
+            byte_size: 1024,
+            world_digest: "0123456789abcdef".into(),
+        };
+        harness.dispatch(ShellMessage::SetReplayData(ScreenDataState::Data(
+            ReplayViewData {
+                checkpoints: vec![CheckpointViewEntry {
+                    checkpoint_id: source.checkpoint_id.clone(),
+                    tick: source.tick,
+                    agent_count: Some(source.agent_count),
+                    digest: Some(source.world_digest.clone()),
+                    file_size_bytes: source.byte_size,
+                }],
+                ..ReplayViewData::default()
+            },
+        )));
+        harness.inject_key(KeyCode::Char('N'));
+        (harness, source)
+    }
+
+    fn archive_branch_page(source: LabCheckpoint, offset: usize) -> LabCheckpointArchive {
+        use scriptbots_runtime::lab_workflows::{
+            LAB_ARCHIVE_PAGE_SIZE, LabArchiveAvailability, LabArchiveElite, LabArchiveMetadata,
+        };
+        let total = LAB_ARCHIVE_PAGE_SIZE + 1;
+        let end = (offset + LAB_ARCHIVE_PAGE_SIZE).min(total);
+        LabCheckpointArchive {
+            population_headroom: usize::try_from(crate::branch_study::MAX_STUDY_POPULATION)
+                .unwrap() - source.agent_count,
+            checkpoint: source,
+            source_checksum: [0x42; 32],
+            archive: Some(LabArchiveMetadata {
+                space_version: 1,
+                quality_metric: "lifetime_intake".into(),
+                total_cells: 128,
+                occupied_cells: total,
+            }),
+            availability: LabArchiveAvailability::Available,
+            items: (offset..end).map(|index| {
+                let number = u8::try_from(index + 1).unwrap();
+                LabArchiveElite {
+                    cell_id: u64::from(number) * 2 - 1,
+                    agent_uid: u64::from(number) + 100,
+                    inserted_tick: 2,
+                    generation: 3,
+                    quality: f32::from(number),
+                    brain_family: "mlp.stable".into(),
+                    genome_hash: [number; 32],
+                }
+            }).collect(),
+            offset,
+            next_cursor: (end < total).then(|| end.to_string()),
+        }
+    }
+
+    fn take_archive_request(
+        harness: &mut FrankenTuiSimulatorHarness,
+    ) -> (u64, LabCheckpoint, Option<String>) {
+        let effects: Vec<_> = harness.model_mut().drain_effects().collect();
+        let [ShellEffect::InspectCheckpointArchive { request, checkpoint, cursor }] =
+            effects.as_slice()
+        else {
+            panic!("one bounded saved archive inspection expected: {effects:?}");
+        };
+        (*request, checkpoint.clone(), cursor.clone())
+    }
+
+    #[test]
+    fn terminal_archive_pages_select_exact_saved_material_and_disclose_seeded_study() {
+        use scriptbots_runtime::lab_workflows::LAB_ARCHIVE_PAGE_SIZE;
+        let (mut harness, source) = archive_branch_harness();
+        harness.inject_key(KeyCode::Char('A'));
+        let (request, inspected, cursor) = take_archive_request(&mut harness);
+        assert_eq!(inspected, source);
+        assert!(cursor.is_none());
+        assert_eq!(harness.model().command_counter, 0);
+        assert!(harness.model().receipts.is_empty());
+        let page = archive_branch_page(source.clone(), 0);
+        let expected_checksum = page.source_checksum;
+        harness.dispatch(ShellMessage::CheckpointArchive { request, result: Ok(page) });
+        let displayed = harness.capture_frame_str(120, 40);
+        assert!(displayed.contains("SAVED ARCHIVED BRAINS"));
+        assert!(displayed.contains("Quality: lifetime_intake"));
+        assert!(displayed.contains("Selected archived UID 101 / generation 3"));
+        assert!(displayed.contains("Inserted at tick 2 / family mlp.stable"));
+        assert!(displayed.contains(&"01".repeat(32)));
+        assert!(displayed.contains(&"42".repeat(32)));
+
+        harness.inject_key(KeyCode::Char(']'));
+        let (request, inspected, cursor) = take_archive_request(&mut harness);
+        assert_eq!(inspected, source);
+        assert_eq!(cursor, Some(LAB_ARCHIVE_PAGE_SIZE.to_string()));
+        let final_page = archive_branch_page(source.clone(), LAB_ARCHIVE_PAGE_SIZE);
+        let expected = final_page.select(final_page.items[0].cell_id, u64::MAX).unwrap();
+        harness.dispatch(ShellMessage::CheckpointArchive { request, result: Ok(final_page) });
+        harness.inject_key(KeyCode::Enter);
+        assert_eq!(harness.model().command_counter, 0, "selection is not admission");
+        assert!(harness.model_mut().drain_effects().next().is_none());
+        assert_eq!(harness.model().branch_draft.as_ref().unwrap().intervention_delay_ticks, 0);
+        harness.inject_key(KeyCode::Char('S'));
+        harness.inject_key(KeyCode::Home);
+        for digit in u64::MAX.to_string().chars() {
+            harness.inject_key(KeyCode::Char(digit));
+        }
+        harness.inject_key(KeyCode::Enter);
+        let choice = harness.capture_frame_str(120, 40);
+        assert!(choice.contains("placement seed 18446744073709551615"));
+        assert!(choice.contains("fresh evaluator state and a new body"));
+        assert!(choice.contains("Historical body, age, energy and evaluator state are not restored."));
+        assert!(choice.contains("unchanged control"));
+        for _ in 0..2 {
+            harness.inject_key(KeyCode::Down);
+        }
+        harness.inject_key(KeyCode::Char(']'));
+        harness.inject_key(KeyCode::Enter);
+        assert!(harness.model().branch_draft.is_some());
+        assert_eq!(harness.model().command_counter, 0);
+        harness.inject_key(KeyCode::Char('['));
+        harness.inject_key(KeyCode::Enter);
+        let effects: Vec<_> = harness.model_mut().drain_effects().collect();
+        let [ShellEffect::BranchCheckpoint {
+            checkpoint_id, ticks, intervention_delay_ticks, intervention, archive, ..
+        }] = effects.as_slice() else { panic!("expected one source-bound archived study"); };
+        assert_eq!(checkpoint_id, &source.checkpoint_id);
+        assert_eq!(*ticks, 1);
+        assert_eq!(*intervention_delay_ticks, 0);
+        assert_eq!(archive, &Some((source, expected)));
+        assert_eq!(expected.source_checksum, expected_checksum);
+        assert_eq!(intervention.as_ref(), Some(&crate::control::native_archive_intervention(expected)));
+        assert!(harness.model().branch_request_pending);
+    }
+
+    #[test]
+    fn terminal_archive_results_are_bound_to_request_source_page_and_valid_evidence() {
+        for mismatch in 0..6 {
+            let (mut harness, source) = archive_branch_harness();
+            harness.inject_key(KeyCode::Char('A'));
+            let (request, _, _) = take_archive_request(&mut harness);
+            let mut page = archive_branch_page(source, 0);
+            match mismatch {
+                0 => page.checkpoint.tick += 1,
+                1 => page.checkpoint.world_digest = "fedcba9876543210".into(),
+                2 => page.offset += 1,
+                3 => page.items.reverse(),
+                4 => page.items[0].quality = f32::NAN,
+                _ => page.population_headroom += 1,
+            }
+            harness.dispatch(ShellMessage::CheckpointArchive { request, result: Ok(page) });
+            assert!(harness.model().branch_draft.as_ref().unwrap().archive.is_none());
+            harness.inject_key(KeyCode::Enter);
+            assert!(harness.model().branch_draft.as_ref().unwrap().archive_visible);
+            assert!(harness.model_mut().drain_effects().next().is_none());
+            assert!(harness.model().receipts.is_empty());
+        }
+
+        let (mut harness, source) = archive_branch_harness();
+        harness.inject_key(KeyCode::Char('A'));
+        let (old, _, _) = take_archive_request(&mut harness);
+        harness.inject_key(KeyCode::Char('X'));
+        harness.inject_key(KeyCode::Char('N'));
+        harness.inject_key(KeyCode::Char('A'));
+        let (current, _, _) = take_archive_request(&mut harness);
+        assert!(current > old);
+        harness.dispatch(ShellMessage::CheckpointArchive {
+            request: old, result: Ok(archive_branch_page(source.clone(), 0)),
+        });
+        assert!(harness.model().branch_draft.as_ref().unwrap().archive.is_none());
+        assert_eq!(harness.model().branch_draft.as_ref().unwrap().archive_request, Some((current, 0)));
+        harness.dispatch(ShellMessage::CheckpointArchive {
+            request: current, result: Ok(archive_branch_page(source, 0)),
+        });
+        assert!(harness.model().branch_draft.as_ref().unwrap().archive.is_some());
+        harness.inject_key(KeyCode::Char(']'));
+        let (next, _, _) = take_archive_request(&mut harness);
+        harness.inject_key(KeyCode::Escape);
+        harness.dispatch(ShellMessage::CheckpointArchive {
+            request: next, result: Err("late cancelled read".into()),
+        });
+        assert!(!harness.model().status_message.as_deref().unwrap().contains("late cancelled read"));
+        assert!(harness.model().receipts.is_empty());
+    }
+
+    #[test]
+    fn terminal_archive_unavailable_sources_and_invalid_seed_never_submit_science() {
+        use scriptbots_runtime::lab_workflows::LabArchiveAvailability;
+        for availability in [
+            LabArchiveAvailability::RawCheckpoint,
+            LabArchiveAvailability::Disabled,
+            LabArchiveAvailability::Empty,
+            LabArchiveAvailability::PopulationLimit,
+        ] {
+            let (mut harness, source) = archive_branch_harness();
+            let mut page = archive_branch_page(source, 0);
+            page.availability = availability;
+            match availability {
+                LabArchiveAvailability::RawCheckpoint | LabArchiveAvailability::Disabled => {
+                    page.archive = None;
+                    page.items.clear();
+                    page.next_cursor = None;
+                }
+                LabArchiveAvailability::Empty => {
+                    page.archive.as_mut().unwrap().occupied_cells = 0;
+                    page.items.clear();
+                    page.next_cursor = None;
+                }
+                LabArchiveAvailability::PopulationLimit => {
+                    page.checkpoint.agent_count =
+                        usize::try_from(crate::branch_study::MAX_STUDY_POPULATION).unwrap();
+                    page.population_headroom = 0;
+                }
+                LabArchiveAvailability::Available => unreachable!(),
+            }
+            harness.model_mut().branch_draft.as_mut().unwrap().saved_source =
+                Some(page.checkpoint.clone());
+            harness.inject_key(KeyCode::Char('A'));
+            let (request, _, _) = take_archive_request(&mut harness);
+            harness.dispatch(ShellMessage::CheckpointArchive { request, result: Ok(page) });
+            assert!(harness.model().branch_draft.as_ref().unwrap().archive.is_some());
+            harness.inject_key(KeyCode::Enter);
+            assert!(harness.model().branch_draft.as_ref().unwrap().archive_visible);
+            assert_eq!(harness.model().command_counter, 0);
+            assert!(harness.model().receipts.is_empty());
+        }
+
+        let (mut harness, source) = archive_branch_harness();
+        harness.inject_key(KeyCode::Char('A'));
+        let (request, _, _) = take_archive_request(&mut harness);
+        harness.dispatch(ShellMessage::CheckpointArchive {
+            request, result: Ok(archive_branch_page(source, 0)),
+        });
+        harness.inject_key(KeyCode::Enter);
+        harness.inject_key(KeyCode::Char('S'));
+        harness.inject_key(KeyCode::Home);
+        for digit in "184467440737095516150".chars() {
+            harness.inject_key(KeyCode::Char(digit));
+        }
+        harness.inject_key(KeyCode::Enter);
+        assert!(harness.model().branch_draft.as_ref().unwrap().archive_seed_text.is_some());
+        assert_eq!(harness.model().command_counter, 0);
+        harness.inject_key(KeyCode::Home);
+        for digit in "137".chars() {
+            harness.inject_key(KeyCode::Char(digit));
+        }
+        harness.inject_key(KeyCode::Enter);
+        let draft = harness.model().branch_draft.as_ref().unwrap();
+        assert!(draft.archive_seed_text.is_none());
+        let BranchTreatment::ArchiveElite(selection) = draft.treatment else {
+            panic!("selected archived material must be retained through seed editing");
+        };
+        assert_eq!(selection.placement_seed, 137);
+        assert!(harness.model_mut().drain_effects().next().is_none());
+        for (width, height) in [(0, 0), (1, 1), (80, 24)] {
+            let _ = harness.capture_frame_str(width, height);
+        }
+    }
+
     #[test]
     fn checkpoint_branch_draft_cancellation_never_spends_a_request_or_creates_work() {
         let mut harness = checkpoint_branch_harness();
@@ -2562,6 +3233,7 @@ mod tests {
                 ticks,
                 intervention,
                 intervention_delay_ticks: delay,
+                archive: None,
             });
             assert_eq!(harness.model().command_counter, 0);
             assert!(harness.model().receipts.is_empty());
@@ -2750,6 +3422,7 @@ mod tests {
                     ticks,
                     intervention_delay_ticks,
                     intervention,
+                    archive,
                 },
             ] = effects.as_slice()
             else {
@@ -2761,6 +3434,7 @@ mod tests {
             assert_eq!(*ticks, 120);
             assert_eq!(*intervention_delay_ticks, 119);
             assert_eq!(intervention.as_ref(), Some(&expected));
+            assert!(archive.is_none());
             assert_eq!(harness.model().tick, live_tick);
             assert!(harness.model().branch_request_pending);
             assert!(harness.model().branch_draft.is_none());

@@ -1172,6 +1172,77 @@ pub fn render_experiments_screen(
     }
 }
 
+/// Saved-source evidence for terminal archive discovery; no live archive is sampled.
+pub(super) fn terminal_checkpoint_archive_lines(
+    source: Option<&scriptbots_runtime::lab_workflows::LabCheckpoint>,
+    page: Option<&scriptbots_runtime::lab_workflows::LabCheckpointArchive>,
+    selected_index: usize,
+    pending: bool,
+) -> Vec<String> {
+    let mut lines = vec![
+        "SAVED ARCHIVED BRAINS".into(),
+        "Up/Down: elite    Enter: select    Esc/Left: study choices".into(),
+        "[ first page / ] next page    R: inspect again    PgUp/PgDn: details".into(),
+    ];
+    let Some(source) = source else {
+        lines.push("Unavailable: the selected checkpoint lacks complete source metadata.".into());
+        return lines;
+    };
+    lines.push(format!("Checkpoint: {}", source.checkpoint_id));
+    lines.push(format!(
+        "Saved tick {} / population {} / science {}",
+        source.tick, source.agent_count, source.world_digest,
+    ));
+    if pending {
+        lines.push("Inspecting the saved artifact; the live owner is unchanged.".into());
+        return lines;
+    }
+    let Some(page) = page else {
+        lines.push("No verified archive page is loaded. R retries inspection.".into());
+        return lines;
+    };
+    lines.push(page.availability.description().into());
+    if let Some(archive) = &page.archive {
+        lines.extend([
+            format!(
+                "Quality: {} / behavior space v{}",
+                archive.quality_metric, archive.space_version,
+            ),
+            format!(
+                "Occupied {} / {} cells / population headroom {}",
+                archive.occupied_cells, archive.total_cells, page.population_headroom,
+            ),
+            format!(
+                "Occupied page {}..{} of {}",
+                page.offset, page.offset + page.items.len(), archive.occupied_cells,
+            ),
+        ]);
+    }
+    for (index, elite) in page.items.iter().enumerate() {
+        lines.push(format!(
+            "{} Cell {} / quality {:.6} / {}",
+            if index == selected_index { ">" } else { " " },
+            elite.cell_id, elite.quality, elite.brain_family,
+        ));
+    }
+    if let Some(elite) = page.items.get(selected_index) {
+        lines.extend([
+            format!("Selected archived UID {} / generation {}", elite.agent_uid, elite.generation),
+            format!("Inserted at tick {} / family {}", elite.inserted_tick, elite.brain_family),
+            format!(
+                "Genome: {}",
+                elite.genome_hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            ),
+        ]);
+    }
+    lines.push(format!(
+        "Source: {}",
+        page.source_checksum.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+    ));
+    lines.push("Selection stages one new agent with this brain; Enter here submits no study.".into());
+    lines
+}
+
 /// Render saved checkpoints and verified study outcomes from the shared Lab.
 /// The terminal's existing branch composer and mutation receipts stay separate.
 pub(super) fn render_live_replay_screen(
