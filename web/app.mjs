@@ -43,6 +43,12 @@ const desktopDisplay = matchMedia("(min-width: 960px) and (pointer: fine)");
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const replay = recentReplay(document.querySelector(".dock"), {
   onChange: replayChanged,
+  onLocate(position, uid) {
+    select(uid ?? null);
+    if (uid == null) cameraControls.visit(...position, { event: true });
+    clearPreset();
+    viewRevision++;
+  },
   seekCheckpoint: (sourceId, tick) => reviewRequest("seek-checkpoint", { sourceId, tick }),
   closeCheckpoint,
   closeNativeReview: () => desk.closeNativeReview(),
@@ -403,6 +409,7 @@ let pauseRulesSource;
 let nativeRuleDraft = null;
 let nativeRulesEdited = false;
 let pendingPauseRules = null;
+let appliedLocalRules;
 
 function syncPlaybackControls() {
   const native = replay.native;
@@ -435,6 +442,13 @@ function syncPlaybackControls() {
   const revision = native ? draft?.configRevision : latest?.identity.configRevision;
   const staleDraft = source === pauseRulesSource && nativeRulesEdited && draft && revision !== pauseRulesRevision;
   if (source !== pauseRulesSource || (rules && revision !== pauseRulesRevision && !staleDraft)) {
+    // The worker reply and presentation of its new revision are independent.
+    // A matching local publication must not erase its own acknowledgement.
+    if (native || source !== pauseRulesSource || !rules || !appliedLocalRules
+        || !Object.entries(appliedLocalRules).every(([key, value]) => (rules[key] ?? null) === value)) {
+      appliedLocalRules = undefined;
+      byId("pause-rules-result").textContent = "";
+    }
     nativeRulesEdited = false;
     pauseRulesSource = source;
     pauseRulesRevision = revision;
@@ -442,7 +456,6 @@ function syncPlaybackControls() {
     byId("pause-spike").checked = rules?.auto_pause_on_spike_hit ?? false;
     byId("pause-age").value = rules?.auto_pause_age_above ?? "";
     byId("pause-population").value = rules?.auto_pause_population_below ?? "";
-    byId("pause-rules-result").textContent = "";
   }
   byId("reload-native-pause-rules").hidden = !staleDraft;
   if (staleDraft) byId("pause-rules-result").textContent = "The native configuration changed while you were editing. Reload its current rules to continue.";
@@ -622,6 +635,7 @@ function replayChanged(changedSource = false) {
     } else select(null);
   }
   if (!replay.current && worldVisible && !fastForward) {
+    if (!following) cameraControls?.stopFollowing();
     censusAt = -Infinity;
     showDietMix(performance.now());
   }
@@ -922,9 +936,21 @@ async function start(frame, initialLink) {
   await renderer.setAnimationLoop(animateScene);
 }
 
-new ResizeObserver(([size]) => {
-  field.style.setProperty("--dock-reserved", size.target.getBoundingClientRect().height + "px");
-}).observe(document.querySelector(".dock"));
+const dock = document.querySelector(".dock");
+const hudObserver = new ResizeObserver((entries) => {
+  if (entries.some(({ target }) => target === dock)) {
+    field.style.setProperty("--dock-reserved", dock.getBoundingClientRect().height + "px");
+  }
+  // Reframe only on layout changes, never measure the HUD in the render loop.
+  if (!cameraControls) return;
+  let covered = 0;
+  if (replay.current && !replay.checkpoint && field.clientWidth <= 620) {
+    const edge = specimen.hidden ? dock : specimen;
+    covered = Math.max(0, canvas.getBoundingClientRect().bottom - edge.getBoundingClientRect().top);
+  }
+  if (cameraControls.reserveReplaySpace(covered)) layout = dirty = true;
+});
+for (const element of [dock, specimen, field]) hudObserver.observe(element);
 
 async function openAddressLink() {
   const link = linkFromHash();
@@ -960,6 +986,10 @@ function bindControls() {
   });
   byId("pause-rules").addEventListener("input", () => {
     if (replay.native?.mode === "live" && nativeRuleDraft) nativeRulesEdited = true;
+    if (!replay.native) {
+      appliedLocalRules = undefined;
+      byId("pause-rules-result").textContent = "";
+    }
   });
   byId("reload-native-pause-rules").addEventListener("click", () => {
     if (replay.native?.mode !== "live" || !desk.livePlayback()?.ruleSource) return;
@@ -989,11 +1019,16 @@ function bindControls() {
     }
     if (!latest?.pauseRules || pendingPauseRules === worldId) return;
     pendingPauseRules = worldId;
-    byId("apply-pause-rules").disabled = true;
+    appliedLocalRules = undefined;
+    syncPlaybackControls();
     const result = byId("pause-rules-result");
+    result.textContent = "";
     try {
       await request("pauseRules", { rules }, [], worldId);
-      if (!replay.native && latest.world.id === worldId) result.textContent = "Pause rules applied.";
+      if (!replay.native && latest.world.id === worldId) {
+        appliedLocalRules = rules;
+        result.textContent = "Pause rules applied.";
+      }
     } catch (error) {
       if (!replay.native && latest.world.id === worldId) result.textContent = error.message;
     } finally {

@@ -5,6 +5,57 @@ const SAMPLE_INTERVAL = 500;
 const MAX_FRAMES = 96;
 const MAX_AGENTS = 18_000;
 
+// The projected UID names the victim for a hit or combat death, and the
+// recipient for a meal. There is no attacker or carcass identity to join on.
+const topics = new Map([
+  ["kill", "Combat death"], ["hit", "Hit"], ["carcass", "Carcass meal"], ["graze", "Grazing"],
+]);
+
+/** Index one frozen local window. Keep references to cues, never extra copies of agent rosters. */
+export function replayHighlights(frames) {
+  const groups = new Map([...topics.keys()].map((kind) => [kind, []]));
+  const samples = frames.map(({ identity, snapshot }, index) => {
+    const living = snapshot.agents.length;
+    return { tick: BigInt(identity.tick), living, activity: 0,
+      change: index ? living - frames[index - 1].snapshot.agents.length : null };
+  });
+  const seen = new Set();
+  let swing = null;
+  for (const [index, sample] of samples.entries()) {
+    if (sample.change && (swing === null || Math.abs(sample.change) >= Math.abs(samples[swing].change))) {
+      swing = index;
+    }
+    // The owner re-publishes separate capped queues. Their iteration order
+    // is neither event time nor evidence of multiple independent meals.
+    for (const event of frames[index].creatureCues?.events ?? []) {
+      const group = groups.get(event?.kind);
+      if (!group || !Number.isSafeInteger(event.ordinal) || event.ordinal < 0 || event.ordinal > 0xffffffff
+          || !Array.isArray(event.position) || event.position.length !== 2
+          || !event.position.every(Number.isFinite)) continue;
+      let tick;
+      try {
+        tick = BigInt(exactIdentity(event.tick));
+        exactIdentity(event.uid);
+      } catch {
+        continue;
+      }
+      if (tick < samples[0].tick || tick > sample.tick) continue;
+      const key = event.tick + "/" + event.ordinal;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      // Locate the bracketing captures, even when first delivery was late.
+      let after = index;
+      while (after > 0 && samples[after - 1].tick >= tick) after--;
+      samples[after].activity++;
+      group.push({ event, tick, after });
+    }
+  }
+  for (const group of groups.values()) {
+    group.sort((a, b) => a.tick === b.tick ? a.event.ordinal - b.event.ordinal : a.tick < b.tick ? -1 : 1);
+  }
+  return { groups, samples, swing };
+}
+
 /** Project an already reconstructed native cut for drawing, without owning a simulation. */
 export function nativeReviewFrame(preview) {
   const source = { sessionId: preview?.sourceSessionId, checkpoint: preview?.checkpoint };
@@ -78,7 +129,7 @@ function projectNativeFrame(frame, cachedTerrain = null) {
   };
 }
 
-export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
+export function recentReplay(dock, { onChange, onLocate, seekCheckpoint, closeCheckpoint,
   closeNativeReview, closeNativeLive, openNativeLab }) {
   const trigger = document.createElement("button");
   trigger.type = "button";
@@ -98,10 +149,28 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
     + '<button type="button" aria-label="Previous captured state">←</button>'
     + '<input type="range" min="0" step="1" aria-label="Captured world state">'
     + '<button type="button" aria-label="Next captured state">→</button>'
-    + '<button type="button" aria-label="Return to live field">Live</button>';
+    + '<button type="button" aria-label="Return to live field">Live</button>'
+    + '<div class="replay-overview"><span id="replay-census"></span>'
+    + '<div id="replay-trace" role="img"></div>'
+    + '<button type="button" id="replay-highlights" aria-expanded="false" aria-controls="replay-moments">Highlights</button></div>'
+    + '<div id="replay-moments"><div class="replay-filter">'
+    + '<select aria-label="Highlight type"></select>'
+    + '<input type="range" min="1" step="1" aria-label="Event in this category">'
+    + '<button type="button" aria-label="Previous highlight">←</button>'
+    + '<button type="button" aria-label="Next highlight">→</button></div>'
+    + '<p role="status"></p><div class="replay-jumps">'
+    + '<button type="button">Before</button><button type="button">After</button>'
+    + '<button type="button">Inspect</button></div></div>';
   dock.prepend(strip);
   const [, previous, slider, next, live] = strip.children;
   const caption = strip.querySelector("#replay-tick");
+  const census = strip.querySelector("#replay-census");
+  const trace = strip.querySelector("#replay-trace");
+  const highlights = strip.querySelector("#replay-highlights");
+  const moments = strip.querySelector("#replay-moments");
+  const [category, position, earlier, later] = moments.querySelector(".replay-filter").children;
+  const detail = moments.querySelector("p");
+  const [before, after, inspect] = moments.querySelector(".replay-jumps").children;
   const savedStrip = document.createElement("section");
   savedStrip.className = "replay-strip checkpoint-review floating";
   savedStrip.hidden = true;
@@ -146,6 +215,8 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
   let creatureRows = 0;
   let capturedAt = -Infinity;
   let index = -1;
+  let report;
+  let choice = -1;
   let saved;
   let native;
 
@@ -234,19 +305,125 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
   nextTick.addEventListener("click", () => void goTo(BigInt(saved.frame.identity.tick) + 1n));
   closeSavedButton.addEventListener("click", () => exit());
 
+  function indexWindow() {
+    report = replayHighlights(frames);
+    const counts = report.samples.map((s) => s.living);
+    const low = Math.min(...counts), high = Math.max(...counts);
+    trace.setAttribute("aria-label", "Living population from " + low + " to " + high
+      + " across " + counts.length + " captures. Gold marks observed activity.");
+    trace.replaceChildren(...report.samples.map(({ living, activity }) => {
+      const bar = document.createElement("i");
+      bar.style.height = (low === high ? 60 : 12 + 88 * (living - low) / (high - low)) + "%";
+      if (activity) bar.dataset.busy = "true";
+      return bar;
+    }));
+    category.replaceChildren();
+    if (report.swing !== null) report.groups.set("swing", [{ after: report.swing }]);
+    for (const [kind, entries] of report.groups) {
+      if (!entries.length) continue;
+      const option = document.createElement("option");
+      option.value = kind;
+      option.textContent = kind === "swing" ? "Largest change" : topics.get(kind) + " · " + entries.length;
+      category.append(option);
+    }
+    highlights.disabled = !category.children.length;
+    highlights.textContent = highlights.disabled ? "Quiet window" : "Highlights";
+    if (!highlights.disabled) category.value = category.children[0].value;
+    moments.hidden = true;
+    choice = -1;
+  }
+
+  const signed = (value) => (value > 0 ? "+" : "") + value;
+  const member = (at, uid) => frames[at]?.snapshot.agents.find((agent) => agent.uid === uid);
+  const moment = () => moments.hidden ? undefined : report?.groups.get(category.value)?.[choice];
+
+  function describe() {
+    const selected = moment();
+    if (!selected) return;
+    const { event, tick, after: end } = selected;
+    const length = report.groups.get(category.value).length;
+    earlier.disabled = choice === 0;
+    later.disabled = choice === length - 1;
+    position.disabled = length === 1;
+    position.max = String(length);
+    position.value = String(choice + 1);
+    position.setAttribute("aria-valuetext", (choice + 1) + " of " + length);
+    before.disabled = !end;
+    before.setAttribute("aria-pressed", String(index === end - 1));
+    after.setAttribute("aria-pressed", String(index === end));
+    const sample = report.samples[end];
+    inspect.hidden = !event;
+    if (!event) {
+      detail.textContent = "Living " + report.samples[end - 1].living + " → " + sample.living
+        + " (" + signed(sample.change) + ") between ticks " + ticks.format(report.samples[end - 1].tick)
+        + " and " + ticks.format(sample.tick) + ".";
+      return;
+    }
+    const victim = event.kind === "kill" || event.kind === "hit";
+    const left = member(end - 1, event.uid), right = member(end, event.uid);
+    const subject = right ?? left;
+    inspect.disabled = !(index === end ? right : index === end - 1 ? left : null);
+    const health = Number.isFinite(left?.health) && Number.isFinite(right?.health)
+      ? " · Health " + left.health.toFixed(2) + " → " + right.health.toFixed(2) : "";
+    detail.textContent = (choice + 1) + "/" + length + " · " + (victim ? "Victim" : "Eater") + " #" + event.uid
+      + (subject ? " · Gen " + subject.generation : " · Outside captures") + health
+      + " · Event " + ticks.format(tick) + " · Captured " + ticks.format(sample.tick)
+      + (!end ? " · No earlier capture" : left && !right ? " · Only visible before" : "");
+  }
+
   function seek(target) {
-    if (target === index || !frames[target]) return;
+    if (!report || !frames[target]) return;
+    if (target === index) return describe();
+    if (index >= 0) delete trace.children[index].dataset.current;
     index = target;
+    trace.children[index].dataset.current = "true";
+    const { living, change, activity } = report.samples[index];
+    census.textContent = living + " living" + (change === null ? "" : " (" + signed(change) + ")")
+      + " · " + activity + (activity === 1 ? " cue" : " cues");
     const text = "Tick " + ticks.format(BigInt(frames[index].identity.tick));
     caption.textContent = text;
     slider.value = String(index);
     slider.setAttribute("aria-valuetext", text);
     previous.disabled = index === 0;
     next.disabled = index === frames.length - 1;
+    describe();
     onChange();
   }
 
+  function jump(offset) {
+    const selected = moment();
+    if (!selected || selected.after + offset < 0) return;
+    seek(selected.after + offset);
+    if (selected.event) onLocate?.(selected.event.position);
+  }
+
+  function choose(at) {
+    if (moments.hidden || !report?.groups.get(category.value)?.[at]) return;
+    choice = at;
+    jump(0);
+  }
+
+  highlights.addEventListener("click", () => {
+    if (!report || highlights.disabled) return;
+    moments.hidden = !moments.hidden;
+    highlights.setAttribute("aria-expanded", String(!moments.hidden));
+    if (!moments.hidden) choose(report.groups.get(category.value).length - 1);
+  });
+  category.addEventListener("change", () => choose(report?.groups.get(category.value)?.length - 1));
+  position.addEventListener("input", () => choose(position.valueAsNumber - 1));
+  earlier.addEventListener("click", () => choose(choice - 1));
+  later.addEventListener("click", () => choose(choice + 1));
+  before.addEventListener("click", () => jump(-1));
+  after.addEventListener("click", () => jump(0));
+  inspect.addEventListener("click", () => {
+    const event = moment()?.event;
+    if (event && !inspect.disabled && member(index, event.uid)) onLocate?.(event.position, event.uid);
+  });
+
   function hide() {
+    report = undefined;
+    moments.hidden = true;
+    highlights.setAttribute("aria-expanded", "false");
     index = -1;
     strip.hidden = true;
     trigger.setAttribute("aria-expanded", "false");
@@ -292,6 +469,7 @@ export function recentReplay(dock, { onChange, seekCheckpoint, closeCheckpoint,
 
   trigger.addEventListener("click", () => {
     if (exit() || frames.length < 2) return;
+    indexWindow();
     slider.max = String(frames.length - 1);
     strip.hidden = false;
     trigger.setAttribute("aria-expanded", "true");

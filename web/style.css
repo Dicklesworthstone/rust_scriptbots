@@ -303,6 +303,31 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
 .replay-caption { margin: 0; padding-inline: 4px 7px; color: var(--muted); white-space: nowrap; font-size: .8rem; }
 .replay-caption strong { color: var(--ink); font-variant-numeric: tabular-nums; }
 .replay-strip input { width: 100%; min-width: 0; min-height: 32px; margin: 0; accent-color: #9cd1f1; }
+#replay-strip { max-height: 45dvh; overflow-y: auto; overscroll-behavior: contain; font-variant-numeric: tabular-nums; }
+.replay-overview, #replay-moments {
+  grid-column: 1 / -1; display: grid; gap: 7px; align-items: center; min-width: 0;
+  font-size: .78rem; color: var(--muted);
+}
+.replay-overview { grid-template-columns: auto minmax(0, 1fr) auto; }
+#replay-census { color: var(--ink); }
+#replay-trace {
+  display: flex; gap: 1px; height: 32px; align-items: end; padding: 6px 2px 2px;
+  background: #0d1e21; border-radius: 4px; overflow: hidden;
+}
+#replay-trace i { flex: 1; position: relative; background: #42787a; border-radius: 1px; }
+#replay-trace i[data-busy]::before {
+  content: ""; position: absolute; inset: -4px 0 auto; height: 2px; background: var(--warm);
+}
+#replay-trace i[data-current] { background: #a3f3cf; box-shadow: 0 0 0 1px #d7ffec; z-index: 1; }
+#replay-moments { border-top: 1px solid #345056; padding-top: 7px; }
+#replay-moments p { margin: 0; line-height: 1.45; color: var(--ink); overflow-wrap: anywhere; }
+.replay-filter, .replay-jumps { display: flex; gap: 6px; align-items: center; }
+.replay-filter select, .replay-jumps button { flex: 1; min-width: 0; }
+.replay-filter input { flex: 1; accent-color: var(--warm); }
+.replay-filter input:disabled { opacity: .4; }
+#replay-highlights[aria-expanded="true"], .replay-jumps [aria-pressed="true"] {
+  background: #214649; border-color: #609f99; color: #dcffef;
+}
 .replay-strip.checkpoint-review { grid-template-columns: minmax(0, 1fr); }
 .checkpoint-heading { display: flex; align-items: baseline; gap: 6px 10px; font-size: .83rem; }
 .checkpoint-heading strong { white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -581,6 +606,23 @@ meter::-webkit-meter-optimum-value { background: var(--green); border-radius: 4p
   }
   .replay-caption { grid-column: 1 / -1; }
   .replay-strip button { min-width: 42px; }
+  #replay-strip { max-height: min(44dvh, 320px); }
+  /* In local review, leave room for the field above the historical vitals.
+     Live returns to the full console. Keep Run, Step and camera access. */
+  #replay-strip:not([hidden]) ~ .dock-end,
+  #replay-strip:not([hidden]) ~ .playback :is(.speed, #fast-forward, #reset),
+  #replay-strip:not([hidden]) ~ .dock-world .telemetry > div:nth-child(n+2) { display: none; }
+  #replay-strip:not([hidden]) ~ .dock-world { flex: 1 1 125px; }
+  #replay-strip:not([hidden]) ~ .dock-world .dock-title h2 { font-size: .78rem; }
+  #replay-strip:not([hidden]) ~ .playback { width: auto; }
+  .field:has(#replay-strip:not([hidden])) .specimen { padding-block: 5px; }
+  .field:has(#replay-strip:not([hidden])) .specimen-place { display: none; }
+  .field:has(#replay-strip:not([hidden])) .vital-grid { margin-top: 4px; }
+  .field:has(#replay-strip:not([hidden])) .vital-grid > div { padding-block: 3px; }
+  .replay-overview { font-size: .72rem; }
+  #replay-census { max-width: 35vw; }
+  #replay-trace { gap: 0; }
+  .replay-filter select { flex: 1.55; }
   .site-back { font-size: .69rem; }
   .field-badge { display: none; }
   .expand { width: 40px; padding: 0; justify-content: center; }

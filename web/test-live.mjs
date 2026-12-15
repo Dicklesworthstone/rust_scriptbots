@@ -211,7 +211,14 @@ try {
   assert.deepEqual(evolved.grid, startupGrid);
   assert(distance(evolved.terrain, startupTerrain) < 1e-9, "The opening Meadow must use the full default map");
   assert(evolved.visible.length >= 3, "The opening camera must frame several evolved creatures");
+  const apps = page.locator("#native-apps");
+  assert.deepEqual(await apps.locator("a").evaluateAll((links) => links.map((a) => a.getAttribute("href"))), [
+    "https://apps.apple.com/us/app/scriptbots-artificial-life/id6843899969?mt=12",
+    "https://downloads.scriptbots.org/ScriptBots-0.1.0-arm64.dmg",
+    "./play/",
+  ]);
   await save("scriptbots-site-desktop.png");
+  await save("scriptbots-apps-desktop.png", "#native-apps");
   await page.locator("#plate-image").evaluate((image) => image.decode());
   await page.getByRole("button", { name: "Creatures", exact: true }).click();
   await waitRead(() => document.querySelector("#plate-image").currentSrc.endsWith("/creatures.webp"));
@@ -230,6 +237,8 @@ try {
   assert(layout.hero < layout.title, "The live field needs to be first on a phone");
   await page.evaluate(() => window.scrollTo(0, 0));
   await save("scriptbots-site-mobile.png");
+  await save("scriptbots-apps-mobile.png", "#native-apps");
+  await page.evaluate(() => window.scrollTo(0, 0));
   await page.setViewportSize({ width: 1440, height: 1000 });
   await waitRead(() => {
     const { scenarioAssets, presets } = document.getElementById("field").dataset;
@@ -254,7 +263,48 @@ try {
   assert.equal(await replayTick(), nextReplayTick, "A camera gesture replaced the replayed tick");
   assert.equal(await page.locator(".field-badge").isVisible(), false, "The live viewport badge showed over the replay");
   await save("workbench-replay.png", "#field");
+  const highlights = page.locator("#replay-highlights");
+  const moments = page.locator("#replay-moments");
+  assert(await highlights.isEnabled(), "The running Meadow did not record highlights");
+  const priorFocus = (await observe()).focus;
+  await highlights.click();
+  await moments.getByRole("combobox").selectOption("graze");
+  const eventSlider = moments.getByRole("slider", { name: "Event in this category" });
+  await eventSlider.press("Home");
+  assert.match(await moments.getByRole("status").textContent(), /^1\//);
+  await eventSlider.press("End");
+  const detail = await moments.getByRole("status").textContent();
+  const eater = detail.match(/Eater #(\d+)/)?.[1];
+  const eventTick = BigInt(detail.match(/Event ([\d,]+)/)[1].replaceAll(",", ""));
+  assert(eater, detail);
+  const afterTick = await replayTick();
+  assert(afterTick >= eventTick, detail);
+  assert(distance((await observe()).focus, priorFocus) > 0.001, "The event site did not move the camera");
+  await save("meadow-highlight-site.png", "#field");
+  await moments.getByRole("button", { name: "Before" }).click();
+  assert(await replayTick() < eventTick, "Before must be strictly earlier than the event");
+  await moments.getByRole("button", { name: "After" }).click();
+  assert.equal(await replayTick(), afterTick);
+  await moments.getByRole("button", { name: "Inspect" }).click();
+  const inspected = await waitRead(async ({ entry, eater }) => {
+    const state = (await import(entry)).observeMeadow();
+    return state.selection === eater && state.following && state.visible.some((point) => point.uid === eater) && state;
+  }, { entry, eater });
+  assert.equal(inspected.presentedTick, String(afterTick));
+  await save("meadow-highlights.png", "#field");
+  await page.setViewportSize({ width: 440, height: 763 });
+  await save("meadow-highlights-mobile.png", "#field");
+  assert(await moments.evaluate((el) => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().bottom <= innerHeight));
+  const visibleEater = (await observe()).visible.find((point) => point.uid === eater);
+  assert(visibleEater && await page.evaluate(({ x, y }) => [-48, 0, 60].every((dy) =>
+    document.elementFromPoint(x, y + dy)?.id === "scene"), visibleEater),
+  "Phone replay covers the followed creature");
+  assert.equal(await replayTick(), afterTick);
+  assert(await tick() > liveDuringReplay, "The live owner stopped while inspecting an event");
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  console.log("Offline highlight", detail, "inspected at", afterTick, "live tick", await tick());
   await page.getByRole("button", { name: "Return to live field" }).click();
+  assert(await moments.isHidden());
   await replaySlider.waitFor({ state: "hidden" });
   await page.getByRole("button", { name: "Pause", exact: true }).click();
   await page.getByRole("button", { name: "Run", exact: true }).waitFor();
@@ -276,9 +326,14 @@ try {
   await waitRead(() => document.getElementById("field").dataset.tick === "0"
     && document.getElementById("field-title").textContent === "Evolution Meadow");
   // A deterministic, always-active threshold exercises the owner at a real 32× boundary.
+  const beforeRules = await page.locator("#field").getAttribute("data-publication");
   await page.locator("#pause-population").fill("4294967295");
   await page.getByRole("button", { name: "Apply pause rules" }).click();
-  await waitRead(() => document.getElementById("pause-rules-result").textContent === "Pause rules applied.");
+  await waitRead((previous) => document.getElementById("field").dataset.publication !== previous
+    && document.getElementById("pause-rules-result").textContent === "Pause rules applied.", beforeRules);
+  await page.locator("#pause-population").fill("0");
+  assert.equal(await page.locator("#pause-rules-result").textContent(), "", "An edit retained stale confirmation");
+  await page.locator("#pause-population").fill("4294967295");
   await page.getByRole("button", { name: "Fast-forward", exact: true }).click();
   await waitRead(() => document.getElementById("field").dataset.tick === "1"
     && document.getElementById("run").textContent === "Run"

@@ -3464,6 +3464,7 @@ test("native World display refusal preserves the inline canvas and retries its a
 // Parse the module's actual static markup. This fixture supplies DOM mechanics;
 // source ownership, validation, request ordering and presentation stay in replay.mjs.
 class ReplayElementFixture extends NativeElementFixture {
+  style = {};
   get firstChild() { return this._leadingText ?? this.children[0] ?? null; }
   set innerHTML(markup) {
     this.replaceChildren();
@@ -3518,6 +3519,36 @@ class ReplayElementFixture extends NativeElementFixture {
   contains(node) { return node === this || this.children.some((child) => child.contains(node)); }
 }
 
+test("replay groups distinct observed events by exact tick, bracketing delayed cues and retaining one event per ordinal", async () => {
+  const { replayHighlights } = await loadModule("web/lib/replay.mjs", environment());
+  const origin = 9007199254740992n;
+  const cue = (n, ordinal, kind) => ({ tick: String(origin + BigInt(n)), ordinal, kind,
+    uid: "9007199254740995", position: [13, 27] });
+  const frame = (n, living, ...events) => ({ identity: { tick: String(origin + BigInt(n)) },
+    snapshot: { agents: Array(living) }, creatureCues: { events } });
+  const hit = cue(1, 4, "hit");
+  const report = replayHighlights([
+    frame(0, 8, cue(-1, 0, "hit"), cue(0, 1, "graze")),
+    frame(4, 11, cue(4, 4, "hit"), hit, cue(1, 1, "hit"), cue(9, 1, "kill")),
+    frame(8, 8, { ...hit }, cue(3, 2, "carcass"), cue(7, 1, "kill"), null,
+      cue(4, -1, "hit"), { ...hit, tick: "broken" }, cue(7, 3, "unknown"),
+      { ...cue(8, 7, "graze"), position: [Infinity, 5] },
+      { ...cue(8, 8, "kill"), uid: "18446744073709551616" }, cue(8, 4294967296, "kill")),
+  ]);
+  assert.deepEqual(Array.from(report.groups.get("hit"), ({ tick, event }) => [tick - origin, event.ordinal]),
+    [[1n, 1], [1n, 4], [4n, 4]]);
+  assert.equal(report.groups.get("carcass")[0].after, 1);
+  assert.equal(report.groups.get("kill")[0].after, 2);
+  assert.equal(report.groups.get("kill").length, 1);
+  assert.equal(report.groups.get("graze")[0].after, 0);
+  assert.deepEqual(Array.from(report.samples, (s) => [s.living, s.change, s.activity]),
+    [[8, null, 1], [11, 3, 4], [8, -3, 1]]);
+  assert.equal(report.swing, 2, "A tie for largest change should lead to the more recent pair");
+  assert.equal(replayHighlights([]).swing, null);
+  assert.equal(replayHighlights([frame(1, 0), frame(2, 0)]).swing, null);
+  assert.equal(replayHighlights([frame(1, 10), frame(2, 1), frame(3, 2)]).swing, 1);
+});
+
 async function createReplayHarness({ seekCheckpoint } = {}) {
   const document = { activeElement: null, createElement(tag) {
     const node = new ReplayElementFixture();
@@ -3531,9 +3562,10 @@ async function createReplayHarness({ seekCheckpoint } = {}) {
   back.className = "site-back";
   dock.append(world, back);
   const { recentReplay, nativeReviewFrame, nativeLiveFrame } = await loadModule("web/lib/replay.mjs", environment({ document }));
-  const changes = [], localCloses = [], localSeeks = [], liveCloses = [];
+  const changes = [], localCloses = [], localSeeks = [], liveCloses = [], locations = [];
   let nativeCloses = 0, labOpens = 0;
   const api = recentReplay(dock, {
+    onLocate: (...args) => locations.push(args),
     onChange: (sourceChanged) => changes.push(sourceChanged),
     seekCheckpoint: (...args) => { localSeeks.push(args); return seekCheckpoint?.(...args); },
     closeCheckpoint: (id) => localCloses.push(id),
@@ -3541,11 +3573,79 @@ async function createReplayHarness({ seekCheckpoint } = {}) {
     closeNativeLive: (sourceId) => { liveCloses.push(sourceId); api.closeNativeLive(sourceId); },
     openNativeLab: () => { labOpens++; },
   });
-  return { api, dock, document, nativeReviewFrame, nativeLiveFrame, changes, localCloses, localSeeks, liveCloses,
+  return { api, dock, document, nativeReviewFrame, nativeLiveFrame, changes, localCloses, localSeeks, liveCloses, locations,
     nativeCloses: () => nativeCloses, labOpens: () => labOpens,
     nativeStrip: dock.querySelector(".native-review"),
     savedStrip: dock.querySelector('[aria-label="Checkpoint review"]') };
 }
+
+test("field highlights locate exact subjects, survive same-frame jumps and expire across replay windows", async () => {
+  const { api, dock, locations } = await createReplayHarness();
+  const get = (id) => dock.querySelector("#" + id);
+  const capture = (tick, agents, ...events) => api.capture({
+    identity: { tick: String(tick) }, snapshot: { agents }, creatureCues: { events },
+  }, tick * 500);
+  const target = { uid: "9007199254740993", generation: 84, health: 1.25 };
+  const other = { ...target, uid: "9007199254740992" };
+  const hit = { uid: target.uid, tick: "13", kind: "hit", position: [4, 8], ordinal: 1 };
+  capture(10, [target, other], { ...hit, tick: "10", kind: "graze" });
+  capture(20, [{ ...target, health: 0.75 }, other], hit, { ...hit, ordinal: 2, position: [8, 5] });
+  capture(30, [other], { ...hit, tick: "22", kind: "kill" });
+  get("recent-replay").click();
+  const [category, counter, prev, next] = dock.querySelector(".replay-filter").children;
+  const [before, after, inspect] = dock.querySelector(".replay-jumps").children;
+  const text = () => get("replay-moments").querySelector("p").textContent;
+  assert.equal(locations.length, 0);
+  get("replay-highlights").click();
+  assert.equal(api.current.identity.tick, "30");
+  assert.match(text(), /Victim #9007199254740993.*Event 22.*Captured 30.*Only visible before/);
+  assert.equal(inspect.disabled, true);
+  before.click();
+  inspect.click();
+  assert.deepEqual(locations.at(-1), [[4, 8], target.uid]);
+  assert.equal(api.current.identity.tick, "20");
+  category.value = "hit";
+  category.emit("change");
+  assert.equal(counter.attributes["aria-valuetext"], "2 of 2");
+  assert.match(text(), /Gen 84.*Health 1.25 → 0.75/);
+  assert.deepEqual(locations.at(-1), [[8, 5]]);
+  prev.click();
+  assert.deepEqual(locations.at(-1), [[4, 8]]);
+  assert.equal(prev.disabled, true);
+  next.click();
+  assert.deepEqual(locations.at(-1), [[8, 5]]);
+  counter.value = "1";
+  counter.emit("input");
+  assert.deepEqual(locations.at(-1), [[4, 8]]);
+  assert.match(text(), /^1\/2 /);
+  const slider = get("replay-strip").querySelector("input");
+  slider.value = "2";
+  slider.emit("input");
+  assert.equal(inspect.disabled, true);
+  assert.equal(get("replay-trace").children[2].dataset.current, "true");
+  assert.match(get("replay-census").textContent, /1 living \(-1\)/);
+  category.value = "graze";
+  category.emit("change");
+  assert.equal(before.disabled, true);
+  assert.match(text(), /Eater.*No earlier capture/);
+  category.value = "swing";
+  category.emit("change");
+  assert.match(text(), /Living 2 → 1/);
+  assert.equal(inspect.hidden, true);
+  api.exit();
+  const visits = locations.length;
+  after.click();
+  slider.emit("input");
+  assert.equal(api.current, undefined);
+  assert.equal(locations.length, visits);
+  for (let n = 31; n <= 127; n++) capture(n, [other]);
+  get("recent-replay").click();
+  assert.equal(get("replay-highlights").disabled, true);
+  assert.equal(get("replay-trace").children.length, 96);
+  api.clear();
+  assert.equal(api.current, undefined);
+  assert.equal(get("recent-replay").disabled, true);
+});
 
 test("native drawing projection preserves source identity and validates sampled terrain before allocation", async () => {
   const { nativeReviewFrame } = await loadModule("web/lib/replay.mjs", environment());
@@ -3996,6 +4096,37 @@ test("the public pause editor preserves a native draft until the operator reload
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0].configRevision, "2");
   assert.deepEqual({ ...calls[0][1] }, { ...rules, auto_pause_age_above: null, auto_pause_population_below: 0 });
+
+  // Switch to the local owner. Its matching frame may arrive on either side
+  // of the reply, and the following edit must clear the acknowledgement.
+  replay.native = undefined;
+  Object.assign(context.latest, { identity: { configRevision: "1" }, pauseRules: rules,
+    playback: { paused: true } });
+  context.syncPlaybackControls();
+  const receipt = byId("pause-rules-result");
+  for (const frameFirst of [false, true]) {
+    age.value = frameFirst ? "28" : "14";
+    form.input();
+    assert.equal(receipt.textContent, "");
+    let publish;
+    context.request = async (action, data) => {
+      assert.equal(action, "pauseRules");
+      assert.equal(age.disabled, true);
+      publish = () => {
+        context.latest.identity.configRevision = frameFirst ? "3" : "2";
+        context.latest.pauseRules = data.rules;
+        context.syncPlaybackControls();
+      };
+      if (frameFirst) publish();
+    };
+    await form.submit({ preventDefault() {} });
+    if (!frameFirst) publish();
+    assert.equal(receipt.textContent, "Pause rules applied.");
+    assert.equal(age.disabled, false);
+  }
+  context.latest.world.id++;
+  context.syncPlaybackControls();
+  assert.equal(receipt.textContent, "");
 });
 
 test("World fences Lab commands and an earlier Watch until the original application is visible", async () => {
@@ -4583,21 +4714,21 @@ async function createInspectionWorkbenchHarness() {
           locusOffset: Number(url.searchParams.get("locus_offset")), deltaOffset: Number(url.searchParams.get("delta_offset")) }));
   };
   h.route(h.inspectionReply);
-  return Object.assign(h, {
-    desk, localReads,
-    nativeState: () => nativeState,
-    localFrame: () => localFrame,
-    localPublication(frame) { localFrame = frame; desk.frame(frame); },
-    async watch(frame = nativeLivePublication({ paused: true, speed: 1 })) {
-      desk.show("lab");
-      const control = await h.connect();
-      const observer = await openNativeWatch(h);
-      observer.frame(frame);
-      assert.equal(nativeState.mode, "live");
-      return { control, observer };
-    },
-    openGenome() { h.element("genome-details").open = true; h.element("genome-details").emit("toggle"); },
-  });
+  h.desk = desk;
+  h.localReads = localReads;
+  h.nativeState = () => nativeState;
+  h.localFrame = () => localFrame;
+  h.localPublication = (frame) => { localFrame = frame; desk.frame(frame); };
+  h.watch = async (frame = nativeLivePublication({ paused: true, speed: 1 })) => {
+    desk.show("lab");
+    const control = await h.connect();
+    const observer = await openNativeWatch(h);
+    observer.frame(frame);
+    assert.equal(nativeState.mode, "live");
+    return { control, observer };
+  };
+  h.openGenome = () => { h.element("genome-details").open = true; h.element("genome-details").emit("toggle"); };
+  return h;
 }
 
 test("public live inspection reads the native creature brain and genome through canonical bounded endpoints while Lab is hidden", async () => {
@@ -6814,8 +6945,11 @@ test("public native Lab negotiates read-only telemetry and displays verified stu
   assert.equal(h.downloads[1].name, "summary.csv");
   assert.equal(await h.downloads[1].file.text(), new TextDecoder().decode(h.fixture.contents.get("summary-treatment")));
   assert.ok(h.requests.every(({ options }) => (options.method ?? "GET") === "GET" && options.body === undefined));
-  assert.ok(h.requests.every(({ options }) => options.credentials === "omit"
-    && options.headers["X-ScriptBots-Session"] === NATIVE_SESSION));
+  assert.ok(h.requests.length > 0);
+  for (const { options } of h.requests) {
+    assert.equal(options.credentials, "omit");
+    assert.equal(options.headers["X-ScriptBots-Session"], NATIVE_SESSION);
+  }
   assert.ok(h.requests.filter(({ url }) => url.pathname.endsWith("/checkpoints")
     || url.pathname.endsWith("/branches") || url.pathname.endsWith("/artifacts"))
     .every(({ url }) => url.searchParams.get("limit") === "12"));
@@ -8313,9 +8447,15 @@ test("native experiment cancellation resume and failed-run retry require observe
   failed.status = "failed";
   failed.completed_runs = 3;
   failed.failed_runs = 1;
-  Object.assign(failed.runs[0], { state: "failed", total_ticks: 0, final_digest: null, bundle_path: null,
-    error_reason: "checkpoint publication failed",
-    checkpoint_progress: { state: "observed", tick: 5, checkpoint_digest: "b".repeat(64), source: "published" } });
+  const failedRun = failed.runs[0];
+  failedRun.state = "failed";
+  failedRun.total_ticks = 0;
+  failedRun.final_digest = null;
+  failedRun.bundle_path = null;
+  failedRun.error_reason = "checkpoint publication failed";
+  failedRun.checkpoint_progress = {
+    state: "observed", tick: 5, checkpoint_digest: "b".repeat(64), source: "published",
+  };
   h.fixture.experiment = failed;
   h.element("experiment-refresh").emit("click");
   await waitFor(() => !h.element("experiment-retry-failed").disabled, "The reported failed run must have its own explicit retry action");
@@ -8334,7 +8474,8 @@ test("native experiment cancellation resume and failed-run retry require observe
   resumed.status = "running";
   resumed.generation = 10;
   resumed.failed_runs = 0;
-  Object.assign(resumed.runs[0], { state: "running", error_reason: null });
+  resumed.runs[0].state = "running";
+  resumed.runs[0].error_reason = null;
   h.fixture.experiment = resumed;
   h.element("experiment-refresh").emit("click");
   await waitFor(() => /3\/4 complete · 0 failed · generation 10/.test(h.element("experiment-status").textContent),

@@ -27,6 +27,8 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
   const listeners = new AbortController();
   let drag = null;
   let followPosition = null;
+  let eventSite = false;
+  let replaySpace = 0;
   let framingDirection = null;
   let gesture = null;
   let touchUpdate = 0;
@@ -49,10 +51,11 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
     } else {
       const width = canvas.clientWidth;
       const height = canvas.clientHeight;
-      if (followPosition && width && height) {
-        const portrait = perspective.aspect < .82;
+      if ((followPosition || eventSite) && width && height) {
+        const portrait = perspective.aspect < .82 || replaySpace > 0;
+        const shift = replaySpace ? Math.min(replaySpace / 2, height * .36) : height * .25;
         perspective.setViewOffset(width, height, portrait ? 0 : -Math.round(width * .12),
-          portrait ? Math.round(height * .25) : 0, width, height);
+          portrait ? Math.round(shift) : 0, width, height);
       } else if (perspective.view?.enabled) {
         perspective.clearViewOffset();
       }
@@ -190,10 +193,12 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
       frameBounds(framingDirection);
     }
     followPosition = null;
+    eventSite = false;
     updateProjection();
   }
 
   function follow(x, y, z) {
+    eventSite = false;
     if (!followPosition) {
       framingDirection = null;
       followPosition = new THREE.Vector3(x, y, z);
@@ -221,6 +226,7 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
 
   function stopFollowing() {
     followPosition = null;
+    eventSite = false;
     updateProjection();
   }
 
@@ -346,13 +352,20 @@ export function meadowCamera(canvas, terrain, { pick, clear, moved }) {
 
   return {
     preset, follow, stopFollowing, focus,
+    reserveReplaySpace(pixels) {
+      if (pixels === replaySpace) return false;
+      replaySpace = pixels;
+      updateProjection();
+      return true;
+    },
     get camera() { return camera; },
-    visit(x, y) {
+    visit(x, y, { event = false } = {}) {
       const [groundX, groundZ] = terrain.point([x, y]);
       camera = perspective;
       camera.up.copy(UP);
       focus.set(groundX, terrain.surface(groundX, groundZ), groundZ);
-      offset.set(-.34, .83, .44).normalize().multiplyScalar(Math.min(35, terrain.sizeX * .54));
+      eventSite = event;
+      offset.set(-.34, .83, .44).normalize().multiplyScalar(Math.min(event ? 9 : 35, terrain.sizeX * .54));
       camera.position.copy(focus).add(offset);
       camera.position.y = Math.max(camera.position.y, terrain.surface(camera.position.x, camera.position.z) + 1.15);
       camera.lookAt(focus);

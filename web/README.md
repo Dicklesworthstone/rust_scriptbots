@@ -68,6 +68,16 @@ Run, Pause, Step, speed and Reset are available in all three views.
   owner's tick while the strip labels the captured tick. **Live** leaves
   the owner's playback as it is. **Run** returns to the live field and
   starts playback. This history is in memory and clears on world replacement.
+  **Highlights** locates recorded hits, combat deaths, grazing and carcass
+  meals. Drag the gold slider to scan a category, then use the adjacent
+  arrows for individual events. The trace spans the observed population range. Mint marks the
+  current capture and gold marks intervals with observed events. Counts
+  come from capped event queues and can miss activity between captures.
+  **Before** shows the last sample strictly before the event. **After**
+  shows the first sample at or after it. **Inspect** follows the victim or
+  eater when present in that sample. Health changes span the whole interval.
+  The largest population change compares adjacent captures, with ties going
+  to the most recent pair. A quiet window can still be scrubbed.
 - **Observatory.** The browser uses the native cohort and ecosystem reports.
   Compare diet, generation, and age groups against the rest of the roster,
   inspect a histogram bin and follow a living example. In History, choose
