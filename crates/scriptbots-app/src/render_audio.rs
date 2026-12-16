@@ -424,25 +424,18 @@ pub fn run_audio_impact_gate() -> Result<(), RenderAudioError> {
 mod tests {
     use super::*;
     use scriptbots_storage::Storage;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temp_test_dir(prefix: &str) -> PathBuf {
-        let mut path = std::env::temp_dir();
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time")
-            .as_nanos();
-        path.push(format!(
-            "scriptbots_{prefix}_{}_{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&path).expect("create temp dir");
-        path
+    fn temp_test_dir(prefix: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir()
+            .expect("create isolated audio test directory")
     }
 
     #[test]
     fn test_invalid_range_leaves_no_partial_files() {
-        let dir = temp_test_dir("audio_invalid_range");
+        let fixture = temp_test_dir("audio_invalid_range");
+        let dir = fixture.path();
         let db_path = dir.join("test.db");
         let wav_path = dir.join("out.wav");
         let csv_path = dir.join("out.csv");
@@ -471,10 +464,13 @@ mod tests {
 
     #[test]
     fn invalid_wav_rate_fails_before_creating_output_directories() {
-        let dir = temp_test_dir("audio_invalid_rate");
+        let fixture = temp_test_dir("audio_invalid_rate");
+        let dir = fixture.path();
         let output_dir = dir.join("uncreated");
         let args = RenderAudioArgs {
             run: dir.join("never-opened.db"),
+            run_id: None,
+            island_id: None,
             from: 0,
             to: 0,
             out: output_dir.join("out.wav"),
@@ -490,7 +486,8 @@ mod tests {
 
     #[test]
     fn audio_export_preserves_existing_input_and_distinct_destinations() {
-        let dir = temp_test_dir("audio_output_collision");
+        let fixture = temp_test_dir("audio_output_collision");
+        let dir = fixture.path();
         let database = dir.join("input.db");
         let sidecar = dir.join("input.db-wal");
         let wav = dir.join("output.wav");
@@ -504,6 +501,8 @@ mod tests {
         ] {
             let args = RenderAudioArgs {
                 run: database.clone(),
+                run_id: None,
+                island_id: None,
                 from: 0,
                 to: 0,
                 out,
@@ -525,7 +524,8 @@ mod tests {
     #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn audio_export_rejects_case_aliases_before_opening_storage() {
-        let dir = temp_test_dir("audio_case_alias");
+        let fixture = temp_test_dir("audio_case_alias");
+        let dir = fixture.path();
         let database = dir.join("input.db");
         let wav = dir.join("out.wav");
         fs::write(&database, b"input fixture").expect("write fixture");
@@ -536,6 +536,8 @@ mod tests {
         ] {
             let args = RenderAudioArgs {
                 run: database.clone(),
+                run_id: None,
+                island_id: None,
                 from: 0,
                 to: 0,
                 out,
@@ -555,7 +557,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn audio_export_keeps_a_symlinked_input_sidecar() {
-        let dir = temp_test_dir("audio_sidecar_symlink");
+        let fixture = temp_test_dir("audio_sidecar_symlink");
+        let dir = fixture.path();
         let database = dir.join("input.db");
         let sidecar = dir.join("input.db-wal");
         let sidecar_data = dir.join("sidecar-data");
@@ -564,6 +567,8 @@ mod tests {
         std::os::unix::fs::symlink(&sidecar_data, &sidecar).expect("link sidecar");
         let args = RenderAudioArgs {
             run: database,
+            run_id: None,
+            island_id: None,
             from: 0,
             to: 0,
             out: sidecar.clone(),
@@ -585,7 +590,8 @@ mod tests {
 
     #[test]
     fn test_missing_db_leaves_no_partial_files() {
-        let dir = temp_test_dir("audio_missing_db");
+        let fixture = temp_test_dir("audio_missing_db");
+        let dir = fixture.path();
         let db_path = dir.join("nonexistent.db");
         let wav_path = dir.join("out.wav");
         let csv_path = dir.join("out.csv");
@@ -616,7 +622,8 @@ mod tests {
 
     #[test]
     fn test_render_audio_subcommand_success() {
-        let dir = temp_test_dir("audio_render_success");
+        let fixture = temp_test_dir("audio_render_success");
+        let dir = fixture.path();
         let db_path = dir.join("test.db");
         let wav_path = dir.join("out.wav");
         let csv_path = dir.join("out.csv");

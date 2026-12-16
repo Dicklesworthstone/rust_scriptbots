@@ -6932,9 +6932,15 @@ pub mod renderer {
             assert_eq!(retry.branch_id, branch.branch_id);
             let mut wrong = selection;
             wrong.genome_hash[0] ^= 1;
-            let conflict = provider(create("native-selected-archive", LabBranchDraft {
-                treatment: LabBranchTreatment::ArchiveElite(wrong), ..draft.clone()
-            })).unwrap_err();
+            let Err(conflict) = provider(create(
+                "native-selected-archive",
+                LabBranchDraft {
+                    treatment: LabBranchTreatment::ArchiveElite(wrong),
+                    ..draft.clone()
+                },
+            )) else {
+                panic!("a retry with a different genome must be rejected");
+            };
             assert!(conflict.contains("different request"), "{conflict}");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             let completed = loop {
