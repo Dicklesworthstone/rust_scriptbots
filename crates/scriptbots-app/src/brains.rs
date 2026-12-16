@@ -146,6 +146,10 @@ pub fn validated_neuroflow_config(
 ///
 /// Returns an error if registration fails or if a requested non-default feature is missing.
 pub fn install_brains(world: &mut WorldState, preset: BrainPreset) -> Result<InstalledBrains> {
+    ensure!(
+        world.io_layout().bands == 1 || preset == BrainPreset::Mlp,
+        "multiple signal bands require the MLP preset"
+    );
     #[cfg(feature = "neuro")]
     let neuro_config = if preset == BrainPreset::Mixed {
         validated_neuroflow_config(world.config())?
@@ -162,8 +166,9 @@ pub fn install_brains(world: &mut WorldState, preset: BrainPreset) -> Result<Ins
     // Founding-population admission is structural: every eligible entry must own a versioned
     // genome codec, evaluator-state codec, offspring-state policy, and evaluator constructor.
     let register_mlp = |world: &mut WorldState| {
+        let adapter = MlpBrainFamily::with_signal_bands(world.io_layout().bands)?;
         world
-            .register_brain_family(MlpBrain::KIND.as_str(), Box::new(MlpBrainFamily::new()))
+            .register_brain_family(MlpBrain::KIND.as_str(), Box::new(adapter))
             .context("failed to register the versioned MLP brain family")
     };
     let register_dwraon = |world: &mut WorldState| {
@@ -427,17 +432,24 @@ pub fn create_brain_registry_for_config(
 pub fn create_brain_registry_for_checkpoint(
     checkpoint: &WorldCheckpointV1,
 ) -> Result<BrainRegistry> {
-    create_required_checkpoint_registry(&checkpoint.required_brain_registry(), checkpoint.config())
+    create_required_checkpoint_registry(
+        &checkpoint.required_brain_registry(),
+        checkpoint.config(),
+        checkpoint.io_layout().bands,
+    )
 }
 
 fn compiled_checkpoint_adapter(
     kind: &str,
     config: &ScriptBotsConfig,
+    bands: u8,
 ) -> Result<Box<dyn BrainFamilyAdapter>> {
     #[cfg(not(feature = "neuro"))]
     let _ = config;
     match kind {
-        kind if kind == MlpBrain::KIND.as_str() => Ok(Box::new(MlpBrainFamily::new())),
+        kind if kind == MlpBrain::KIND.as_str() => {
+            Ok(Box::new(MlpBrainFamily::with_signal_bands(bands)?))
+        }
         kind if kind == DwraonBrain::KIND.as_str() => Ok(Box::new(DwraonFamilyAdapter::default())),
         kind if kind == AssemblyBrain::KIND.as_str() => Ok(Box::new(AssemblyFamilyAdapter::new()?)),
         #[cfg(feature = "brain-ft")]
@@ -453,6 +465,7 @@ fn compiled_checkpoint_adapter(
 fn create_required_checkpoint_registry(
     required: &CheckpointBrainRegistryRequirementsV1,
     config: &ScriptBotsConfig,
+    bands: u8,
 ) -> Result<BrainRegistry> {
     let family_limit = CHECKPOINT_BRAIN_PRESETS
         .iter()
@@ -464,7 +477,7 @@ fn create_required_checkpoint_registry(
             && required.next_key == u64::try_from(required.entries.len())?,
         "checkpoint brain registry has an unsupported allocation cursor or family count"
     );
-    let mut registry = BrainRegistry::new();
+    let mut registry = BrainRegistry::with_signal_bands(bands)?;
     let mut kinds = std::collections::BTreeSet::new();
     for (index, entry) in required.entries.iter().enumerate() {
         ensure!(
@@ -497,7 +510,7 @@ fn create_required_checkpoint_registry(
             ensure!(key == entry.key, "legacy checkpoint registry key changed");
             continue;
         }
-        let adapter = compiled_checkpoint_adapter(&entry.kind, config)?;
+        let adapter = compiled_checkpoint_adapter(&entry.kind, config, bands)?;
         ensure!(
             entry.protocol_family.as_ref() == Some(adapter.family_id())
                 && entry.adapter_identity == Some(adapter.adapter_identity()),
@@ -568,7 +581,7 @@ mod tests {
             let key = world
                 .register_brain_family(
                     kind.to_owned(),
-                    compiled_checkpoint_adapter(kind, &config).unwrap(),
+                    compiled_checkpoint_adapter(kind, &config, 1).unwrap(),
                 )
                 .unwrap();
             let agent = world
@@ -583,6 +596,24 @@ mod tests {
             world.step().unwrap();
         }
         world
+    }
+
+    #[test]
+    fn multiband_registry_recovers_the_saved_family_even_after_extinction() {
+        let config = ScriptBotsConfig {
+            persistence_interval: 0,
+            closed: true,
+            rng_seed: Some(17),
+            ..ScriptBotsConfig::default()
+        };
+        let mut world = WorldState::with_signal_bands(config, 3).unwrap();
+        assert!(install_brains(&mut world, BrainPreset::Mixed).is_err());
+        install_brains(&mut world, BrainPreset::Mlp).unwrap();
+        let cut = world.checkpoint_v1().unwrap();
+        let registry = create_brain_registry_for_checkpoint(&cut).unwrap();
+        assert_eq!(registry.io_layout(), world.io_layout());
+        let restored = WorldState::restore_checkpoint_v1(&cut, registry).unwrap();
+        assert_eq!(restored.world_digest_v1().unwrap(), *cut.source_digest());
     }
 
     #[test]
@@ -683,9 +714,9 @@ mod tests {
         for invalid in [
             unknown, duplicate, cursor, retired, semantic, protocol, legacy, factory,
         ] {
-            assert!(create_required_checkpoint_registry(&invalid, world.config()).is_err());
+            assert!(create_required_checkpoint_registry(&invalid, world.config(), 1).is_err());
         }
-        assert!(create_required_checkpoint_registry(&required, world.config()).is_ok());
+        assert!(create_required_checkpoint_registry(&required, world.config(), 1).is_ok());
     }
 
     #[test]

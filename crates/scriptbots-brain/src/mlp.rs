@@ -6,7 +6,8 @@ use scriptbots_core::{
     BrainFamilyCodec, BrainFamilyId, BrainGenomeEnvelope, BrainGenomeMaterial,
     BrainHeredityCapabilityV1, BrainInspection, BrainInspectionError, BrainInspectionLimits,
     BrainInspectionSnapshot, BrainLocusSchemaIdentityV1, BrainMutationTrialGroupV1,
-    BrainProtocolError, MutationRates, OffspringStatePolicy, RandomStream, bound_brain_inspection,
+    BrainProtocolError, MutationRates, OffspringStatePolicy, RandomStream, WorldIoLayout,
+    bound_brain_inspection,
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -87,7 +88,7 @@ struct NodeParams {
 }
 
 impl NodeParams {
-    fn random(rng: &mut dyn RandomStream) -> Self {
+    fn random(rng: &mut dyn RandomStream, inputs: usize) -> Self {
         let mut weights = [0.0; CONNECTIONS];
         let mut targets = [0usize; CONNECTIONS];
         let mut kinds = [SynapseKind::Regular; CONNECTIONS];
@@ -104,7 +105,7 @@ impl NodeParams {
             };
             targets[connection] = rng.random_range(0..BRAIN_SIZE);
             if rng.random::<f32>() < 0.2 {
-                targets[connection] = rng.random_range(0..INPUT_SIZE);
+                targets[connection] = rng.random_range(0..inputs);
             }
             kinds[connection] = SynapseKind::random(rng);
         }
@@ -161,9 +162,13 @@ impl MlpBrain {
     /// Construct a randomly initialized brain.
     #[must_use]
     pub fn random(rng: &mut dyn RandomStream) -> Self {
+        Self::random_with_inputs(rng, INPUT_SIZE)
+    }
+
+    fn random_with_inputs(rng: &mut dyn RandomStream, inputs: usize) -> Self {
         let mut nodes = Vec::with_capacity(BRAIN_SIZE);
         for _ in 0..BRAIN_SIZE {
-            nodes.push(NodeParams::random(rng));
+            nodes.push(NodeParams::random(rng, inputs));
         }
         let mut brain = Self {
             nodes,
@@ -264,14 +269,15 @@ impl MlpBrain {
     fn inspect_activations(
         &self,
         limits: BrainInspectionLimits,
+        layout: WorldIoLayout,
     ) -> Result<BrainInspectionSnapshot, BrainInspectionError> {
         let source_values = self.state.len();
-        let source_edges = (BRAIN_SIZE - INPUT_SIZE) * CONNECTIONS;
+        let source_edges = (BRAIN_SIZE - layout.inputs) * CONNECTIONS;
         let source_payload_bytes = std::mem::size_of::<ActivationLayer>()
             .saturating_add(ACTIVATION_LAYER_NAME.len())
             .saturating_add(source_values.saturating_mul(std::mem::size_of::<f32>()))
             .saturating_add(source_edges.saturating_mul(std::mem::size_of::<ActivationEdge>()))
-            .saturating_add(OUTPUT_SIZE.saturating_mul(std::mem::size_of::<usize>()));
+            .saturating_add(layout.outputs.saturating_mul(std::mem::size_of::<usize>()));
         let retain_layer = limits.max_layers() >= 1
             && limits.max_name_bytes() >= ACTIVATION_LAYER_NAME.len()
             && limits.max_values() >= source_values
@@ -288,7 +294,7 @@ impl MlpBrain {
                 values,
             }];
             let mut connections = Vec::with_capacity(source_edges);
-            for (idx, params) in self.nodes.iter().enumerate().skip(INPUT_SIZE) {
+            for (idx, params) in self.nodes.iter().enumerate().skip(layout.inputs) {
                 for conn in 0..CONNECTIONS {
                     let from = params.targets[conn];
                     let to = idx;
@@ -299,7 +305,7 @@ impl MlpBrain {
                     connections.push(ActivationEdge { from, to, weight });
                 }
             }
-            let output_slots = (0..OUTPUT_SIZE).map(|o| BRAIN_SIZE - 1 - o).collect();
+            let output_slots = (0..layout.outputs).map(|o| BRAIN_SIZE - 1 - o).collect();
             BrainActivations {
                 layers,
                 connections,
@@ -353,6 +359,7 @@ impl<'a> PayloadReader<'a> {
 #[derive(Debug, Clone)]
 pub struct MlpBrainFamily {
     family_id: BrainFamilyId,
+    layout: WorldIoLayout,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -371,7 +378,21 @@ impl MlpBrainFamily {
         Self {
             family_id: BrainFamilyId::new(MLP_FAMILY_ID)
                 .expect("the built-in MLP family identifier is canonical"),
+            layout: WorldIoLayout::DEFAULT,
         }
+    }
+
+    /// Create a distinct protocol family per extended layout. This keeps genomes,
+    /// evaluator state, and offspring from crossing incompatible channel boundaries.
+    pub fn with_signal_bands(bands: u8) -> Result<Self, BrainProtocolError> {
+        if bands == 1 {
+            return Ok(Self::new());
+        }
+        let layout = WorldIoLayout::new(bands)?;
+        Ok(Self {
+            family_id: BrainFamilyId::new(format!("{MLP_FAMILY_ID}-v{}-b{bands}", layout.version))?,
+            layout,
+        })
     }
 
     fn invalid(&self, kind: BrainEnvelopeKind, detail: impl Into<String>) -> BrainProtocolError {
@@ -474,13 +495,13 @@ impl MlpBrainFamily {
 
     fn encode_genome_payload(&self, nodes: &[NodeParams]) -> Result<Vec<u8>, BrainProtocolError> {
         self.validate_nodes(nodes)?;
-        let input_size = u16::try_from(INPUT_SIZE).map_err(|_| {
+        let input_size = u16::try_from(self.layout.inputs).map_err(|_| {
             self.invalid(
                 BrainEnvelopeKind::Genome,
                 "input topology exceeds the u16 MLP wire field",
             )
         })?;
-        let output_size = u16::try_from(OUTPUT_SIZE).map_err(|_| {
+        let output_size = u16::try_from(self.layout.outputs).map_err(|_| {
             self.invalid(
                 BrainEnvelopeKind::Genome,
                 "output topology exceeds the u16 MLP wire field",
@@ -558,8 +579,8 @@ impl MlpBrainFamily {
         if magic != GENOME_MAGIC
             || node_count != BRAIN_SIZE_WIRE
             || connection_count != CONNECTIONS_WIRE
-            || usize::from(input_size) != INPUT_SIZE
-            || usize::from(output_size) != OUTPUT_SIZE
+            || usize::from(input_size) != self.layout.inputs
+            || usize::from(output_size) != self.layout.outputs
             || flags != 0
         {
             return Err(self.invalid(
@@ -809,6 +830,21 @@ impl BrainEvaluator for MlpEvaluator {
         &mut self,
         sensors: &[f32; INPUT_SIZE],
     ) -> Result<[f32; OUTPUT_SIZE], BrainProtocolError> {
+        let mut outputs = [0.0; OUTPUT_SIZE];
+        self.evaluate_channels(sensors, &mut outputs)?;
+        Ok(outputs)
+    }
+
+    fn evaluate_channels(
+        &mut self,
+        sensors: &[f32],
+        outputs: &mut [f32],
+    ) -> Result<usize, BrainProtocolError> {
+        self.family.layout.validate_brain_io(
+            self.family_id().as_str(),
+            sensors.len(),
+            outputs.len(),
+        )?;
         if sensors.iter().any(|value| !value.is_finite()) {
             return Err(self.family.invalid(
                 BrainEnvelopeKind::EvaluatorState,
@@ -819,7 +855,7 @@ impl BrainEvaluator for MlpEvaluator {
         // overflow during evaluation (for example inf * 0 -> NaN), and an
         // error must never poison the next science tick.
         let mut candidate = self.brain.clone();
-        let outputs = candidate.tick(sensors);
+        candidate.tick_channels(sensors, outputs);
         self.family.validate_state_values(&candidate.state)?;
         if outputs.iter().any(|value| !value.is_finite()) {
             return Err(self.family.invalid(
@@ -828,7 +864,7 @@ impl BrainEvaluator for MlpEvaluator {
             ));
         }
         self.brain = candidate;
-        Ok(outputs)
+        Ok(outputs.len())
     }
 
     fn inspect(
@@ -836,9 +872,10 @@ impl BrainEvaluator for MlpEvaluator {
         request: BrainInspection,
     ) -> Result<Option<BrainInspectionSnapshot>, BrainInspectionError> {
         match request {
-            BrainInspection::Activations(limits) => {
-                self.brain.inspect_activations(limits).map(Some)
-            }
+            BrainInspection::Activations(limits) => self
+                .brain
+                .inspect_activations(limits, self.family.layout)
+                .map(Some),
         }
     }
 
@@ -854,6 +891,10 @@ impl BrainEvaluator for MlpEvaluator {
 }
 
 impl BrainFamilyCodec for MlpBrainFamily {
+    fn io_layout(&self) -> WorldIoLayout {
+        self.layout
+    }
+
     fn family_id(&self) -> &BrainFamilyId {
         &self.family_id
     }
@@ -883,7 +924,7 @@ impl BrainFamilyCodec for MlpBrainFamily {
         &self,
         rng: &mut dyn RandomStream,
     ) -> Result<BrainGenomeMaterial, BrainProtocolError> {
-        let brain = MlpBrain::random(rng);
+        let brain = MlpBrain::random_with_inputs(rng, self.layout.inputs);
         self.genome_material(&brain.nodes)
     }
 
@@ -1037,19 +1078,15 @@ impl BrainFamilyCodec for MlpBrainFamily {
     }
 }
 
-impl Brain for MlpBrain {
-    fn kind(&self) -> BrainKind {
-        Self::KIND.clone()
-    }
-
-    fn tick(&mut self, inputs: &[f32; INPUT_SIZE]) -> [f32; OUTPUT_SIZE] {
+impl MlpBrain {
+    fn tick_channels(&mut self, inputs: &[f32], result: &mut [f32]) {
         for (idx, input) in inputs.iter().enumerate() {
             if let Some(node) = self.state.get_mut(idx) {
                 node.output = *input;
             }
         }
 
-        for idx in INPUT_SIZE..self.nodes.len() {
+        for idx in inputs.len()..self.nodes.len() {
             let params = &self.nodes[idx];
             let mut acc = 0.0_f32;
             for conn in 0..CONNECTIONS {
@@ -1083,7 +1120,7 @@ impl Brain for MlpBrain {
             node.previous_output = node.output;
         }
 
-        for idx in INPUT_SIZE..self.nodes.len() {
+        for idx in inputs.len()..self.nodes.len() {
             let params = &self.nodes[idx];
             if let Some(node) = self.state.get_mut(idx) {
                 // damping is applied raw: legacy kp ranges up to 1.1, and the
@@ -1093,10 +1130,20 @@ impl Brain for MlpBrain {
             }
         }
 
-        let mut result = [0.0; OUTPUT_SIZE];
         for (output, node) in result.iter_mut().zip(self.state.iter().rev()) {
             *output = node.output;
         }
+    }
+}
+
+impl Brain for MlpBrain {
+    fn kind(&self) -> BrainKind {
+        Self::KIND.clone()
+    }
+
+    fn tick(&mut self, inputs: &[f32; INPUT_SIZE]) -> [f32; OUTPUT_SIZE] {
+        let mut result = [0.0; OUTPUT_SIZE];
+        self.tick_channels(inputs, &mut result);
         result
     }
 
@@ -1143,7 +1190,9 @@ impl Brain for MlpBrain {
         request: BrainInspection,
     ) -> Result<Option<BrainInspectionSnapshot>, BrainInspectionError> {
         match request {
-            BrainInspection::Activations(limits) => self.inspect_activations(limits).map(Some),
+            BrainInspection::Activations(limits) => self
+                .inspect_activations(limits, WorldIoLayout::DEFAULT)
+                .map(Some),
         }
     }
 
@@ -1308,6 +1357,110 @@ mod tests {
         BrainProvenance {
             created_at: Tick(tick),
             ..BrainProvenance::default()
+        }
+    }
+
+    #[test]
+    fn multiband_mlp_hears_separate_sources_and_resumes_the_same_world() {
+        use scriptbots_core::{
+            AgentData, BrainRegistry, IoLayoutError, Position, ScriptBotsConfig, WorldCheckpointV1,
+            WorldState, WorldStateError,
+        };
+
+        let config = ScriptBotsConfig {
+            rng_seed: Some(490),
+            sense_radius: 100.0,
+            bot_speed: 0.0,
+            closed: true,
+            population_minimum: 0,
+            reproduction_attempt_chance: 0.0,
+            persistence_interval: 0,
+            ..ScriptBotsConfig::default()
+        };
+        let mut world = WorldState::with_signal_bands(config, 3).unwrap();
+        let family = MlpBrainFamily::with_signal_bands(3).unwrap();
+        let kind = MlpBrain::KIND.as_str();
+        let err = world
+            .register_brain_family(kind, Box::new(MlpBrainFamily::new()))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            WorldStateError::BrainProtocol(BrainProtocolError::IoLayout(
+                IoLayoutError::LayoutMismatch {
+                    expected_inputs: 27,
+                    expected_outputs: 11,
+                    actual_inputs: 25,
+                    actual_outputs: 9,
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(
+            world
+                .register_brain_family(kind, Box::new(family.clone()))
+                .unwrap(),
+            0
+        );
+        let layout = family.io_layout();
+        let mut ids = Vec::new();
+        for (x, band) in [(125.0, 0), (50.0, 1), (100.0, 2)] {
+            let id = world
+                .try_spawn_agent(AgentData {
+                    position: Position::new(x, 100.0),
+                    ..AgentData::default()
+                })
+                .unwrap();
+            world
+                .try_update_agent_runtime(id, |r| r.trait_modifiers.hearing = 1.0)
+                .unwrap();
+            let mut nodes = fixture_nodes();
+            for node in &mut nodes {
+                node.weights.fill(0.0);
+                node.damping = 1.0;
+                node.bias = -128.0;
+            }
+            let (_, output) = layout.signal_indices(band).unwrap();
+            let emitter = &mut nodes[BRAIN_SIZE - 1 - output];
+            if band == 2 {
+                // The listener reports hearing band one through a real synapse.
+                emitter.targets[0] = layout.signal_indices(1).unwrap().0;
+                emitter.kinds[0] = SynapseKind::Regular;
+                emitter.weights[0] = 4.0;
+                emitter.gain = 1.0;
+                emitter.bias = -2.0;
+            } else {
+                emitter.bias = 128.0;
+            }
+            let genome = family.genome(&nodes, fixture_provenance(0)).unwrap();
+            assert!(world.bind_agent_brain_genome(id, &genome).unwrap());
+            ids.push(id);
+        }
+        world.step().unwrap();
+        world.step().unwrap();
+        let listener = ids[2];
+        assert_eq!(
+            &world.work_signal_emitters()[..6],
+            &[1., 0., 0., 0., 1., 0.]
+        );
+        assert_eq!(world.agent_signal(listener, 0), Some((0.75, 0.0)));
+        assert_eq!(world.agent_signal(listener, 1), Some((0.5, 0.0)));
+        assert_eq!(world.agent_signal(listener, 2), Some((0.0, 0.5)));
+        assert_eq!(world.agent_signal(listener, 3), None);
+
+        let bytes = world.checkpoint_v1().unwrap().encode().unwrap();
+        let cut = WorldCheckpointV1::decode(&bytes).unwrap();
+        assert_eq!(cut.io_layout(), layout);
+        assert!(WorldState::restore_checkpoint_v1(&cut, BrainRegistry::new()).is_err());
+        let mut registry = BrainRegistry::with_signal_bands(3).unwrap();
+        registry.register_family(kind, Box::new(family)).unwrap();
+        let mut resumed = WorldState::restore_checkpoint_v1(&cut, registry).unwrap();
+        for _ in 0..8 {
+            world.step().unwrap();
+            resumed.step().unwrap();
+            assert_eq!(
+                world.world_digest_v1().unwrap(),
+                resumed.world_digest_v1().unwrap()
+            );
         }
     }
 

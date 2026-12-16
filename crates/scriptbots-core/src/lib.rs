@@ -2840,6 +2840,7 @@ struct BrainEntry {
 /// Registry owning brain runners keyed by opaque handles.
 #[derive(Default)]
 pub struct BrainRegistry {
+    layout: WorldIoLayout,
     next_key: u64,
     entries: HashMap<u64, BrainEntry>,
 }
@@ -2954,6 +2955,20 @@ fn project_legacy_heredity_capability(
 }
 
 impl BrainRegistry {
+    /// Prepare a protocol registry for a world or checkpoint with this many bands.
+    pub fn with_signal_bands(bands: u8) -> Result<Self, IoLayoutError> {
+        Ok(Self {
+            layout: WorldIoLayout::new(bands)?,
+            ..Self::default()
+        })
+    }
+
+    /// Channel dimensions required of every versioned family in this registry.
+    #[must_use]
+    pub const fn io_layout(&self) -> WorldIoLayout {
+        self.layout
+    }
+
     /// Construct an empty registry.
     #[must_use]
     pub fn new() -> Self {
@@ -3074,6 +3089,10 @@ impl BrainRegistry {
         adapter: Box<dyn BrainFamilyAdapter>,
     ) -> Result<u64, BrainProtocolError> {
         let family_id = adapter.family_id().clone();
+        let actual = adapter.io_layout();
+        actual.validate()?;
+        self.layout
+            .validate_brain_io(family_id.as_str(), actual.inputs, actual.outputs)?;
         let adapter_identity = adapter.adapter_identity();
         if self.entries.values().any(|entry| {
             entry
@@ -10823,6 +10842,9 @@ impl BrainExecutionFault {
 /// Explicit protocol and adapter failures. Version mismatches never fall back or coerce bytes.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum BrainProtocolError {
+    /// A family or evaluation disagreed with the world's channel contract.
+    #[error(transparent)]
+    IoLayout(#[from] IoLayoutError),
     /// A brain-family identifier failed validation.
     #[error("invalid brain-family identifier `{value}`: {reason}")]
     InvalidFamilyId {
@@ -11098,6 +11120,26 @@ pub struct BrainInspectionContext<'a> {
 
 /// Object-safe scalar evaluator reconstructed from exact genome and state envelopes.
 pub trait BrainEvaluator: Send + Sync {
+    /// Evaluate the exact negotiated layout. Return the number of outputs written.
+    /// Fixed-only families refuse extensions before calling their legacy implementation.
+    fn evaluate_channels(
+        &mut self,
+        sensors: &[f32],
+        outputs: &mut [f32],
+    ) -> Result<usize, BrainProtocolError> {
+        let kind = self.family_id().as_str();
+        WorldIoLayout::DEFAULT.validate_brain_io(kind, sensors.len(), outputs.len())?;
+        let inputs = sensors
+            .try_into()
+            .map_err(|_| BrainProtocolError::InvalidPayload {
+                kind: BrainEnvelopeKind::EvaluatorState,
+                family_id: self.family_id().clone(),
+                detail: "invalid fixed sensor width".to_owned(),
+            })?;
+        outputs.copy_from_slice(&self.evaluate(inputs)?);
+        Ok(OUTPUT_SIZE)
+    }
+
     /// Owning protocol family.
     fn family_id(&self) -> &BrainFamilyId;
 
@@ -11197,6 +11239,11 @@ struct RetainedBrainCohort {
 /// [`BrainFamilyAdapter`] for the non-overridable operations that attach exact scientific
 /// family identity and caller-supplied provenance.
 pub trait BrainFamilyCodec: Send + Sync {
+    /// Exact sensor and actuator contract. Existing families retain their original prefix.
+    fn io_layout(&self) -> WorldIoLayout {
+        WorldIoLayout::DEFAULT
+    }
+
     /// Stable family identity used by every envelope and registry lookup.
     fn family_id(&self) -> &BrainFamilyId;
 
@@ -12219,6 +12266,12 @@ impl AgentArena {
 /// Typed rejection at a scientific-state construction or mutation boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ScientificStateError {
+    /// The legacy factory interface cannot express appended signal channels.
+    #[error("use register_brain_family for a {bands}-band world")]
+    ProtocolRegistryRequired {
+        /// Number of signal bands requested.
+        bands: u8,
+    },
     /// A solid creature could not be placed without overlapping another.
     #[error("no free space for a solid creature at `{path}`")]
     CreatureContactBlocked {
@@ -12407,6 +12460,7 @@ impl ScientificStateError {
     #[must_use]
     pub fn path(&self) -> &str {
         match self {
+            Self::ProtocolRegistryRequired { .. } => "brain_registry",
             Self::SenseProvider { path, .. }
             | Self::NonFinite { path }
             | Self::NegativeValue { path }
@@ -22649,6 +22703,9 @@ pub struct WorldState {
     hydrology: Option<HydrologyState>,
     temperature: Option<ScalarField>,
     runtime: AgentMap<AgentRuntime>,
+    // Only allocated for extended worlds. New slot generations start silent.
+    signals: AgentMap<Box<channels::ExtraSignals>>,
+    work_signal_emitters: Vec<f32>,
     index: UniformGridIndex,
     brain_registry: BrainRegistry,
     // Only cohorts used in the immediately preceding stage survive. Membership changes and
@@ -23578,7 +23635,19 @@ impl WorldState {
 
     /// Instantiate a new world using the supplied configuration.
     pub fn new(config: ScriptBotsConfig) -> Result<Self, WorldStateError> {
-        Self::build(config)
+        Self::with_signal_bands(config, 1)
+    }
+
+    /// Start a versioned communication experiment without changing legacy config bytes.
+    pub fn with_signal_bands(config: ScriptBotsConfig, bands: u8) -> Result<Self, WorldStateError> {
+        let registry = BrainRegistry::with_signal_bands(bands).map_err(BrainProtocolError::from)?;
+        Self::build(config, registry)
+    }
+
+    /// Active brain channel contract, fixed at construction.
+    #[must_use]
+    pub const fn io_layout(&self) -> WorldIoLayout {
+        self.brain_registry.io_layout()
     }
 
     /// Instantiate a world and its one lifetime external persistence-admission session.
@@ -23586,7 +23655,7 @@ impl WorldState {
         config: ScriptBotsConfig,
         persistence: Box<dyn WorldPersistence>,
     ) -> Result<(Self, PersistenceAdmissionSession), WorldStateError> {
-        let world = Self::build(config)?;
+        let world = Self::new(config)?;
         world
             .persistence_binding
             .claimed
@@ -23604,7 +23673,10 @@ impl WorldState {
         clippy::too_many_lines,
         reason = "World construction initializes every owned field together; splitting the initializer would hide the initial state"
     )]
-    fn build(config: ScriptBotsConfig) -> Result<Self, WorldStateError> {
+    fn build(
+        config: ScriptBotsConfig,
+        brain_registry: BrainRegistry,
+    ) -> Result<Self, WorldStateError> {
         configure_parallelism();
         let (food_w, food_h) = config.food_dimensions()?;
         let mut rng = DomainStreams::from_root_seed(config.resolved_rng_seed());
@@ -23646,6 +23718,19 @@ impl WorldState {
                 "novelty/curiosity selection mode enabled: world trajectories will not match fitness-mode fixtures"
             );
         }
+        let layout = brain_registry.io_layout();
+        diag_info!(
+            target: "scriptbots::comms::channel",
+            io_layout_version = layout.version, bands = layout.bands, inputs = layout.inputs,
+            outputs = layout.outputs, band0_emit_index = OutputChannel::SoundLevel.index(),
+            band0_hear_index = channels::HEARING_INDEX, "communication layout"
+        );
+        if layout.bands > 1 {
+            diag_warn!(
+                target: "scriptbots::comms::channel", io_layout_version = layout.version,
+                "multiband world digests will not match legacy fixtures"
+            );
+        }
         let communication_scramble_stream = if config.communication_scramble {
             let scramble_seed = config
                 .communication_scramble_seed
@@ -23672,8 +23757,10 @@ impl WorldState {
             next_spawn_ordinal: 0,
             next_birth_ordinal: 0,
             runtime: AgentMap::new(),
+            signals: AgentMap::new(),
+            work_signal_emitters: Vec::new(),
             index,
-            brain_registry: BrainRegistry::new(),
+            brain_registry,
             #[cfg(feature = "batch-brains")]
             brain_cohorts: BTreeMap::new(),
             cadence,
@@ -24506,7 +24593,10 @@ impl WorldState {
     fn stage_sense(&mut self) {
         self.latest_realized_hearing_observations.clear();
         let agent_count = self.agents.len();
+        let bands = usize::from(self.io_layout().bands);
+        self.work_signal_emitters.clear();
         if agent_count == 0 {
+            self.work_sound_emitters.clear();
             return;
         }
 
@@ -24543,6 +24633,9 @@ impl WorldState {
         self.work_clocks.resize(agent_count, [50.0, 50.0]);
         self.work_temperature_preferences.resize(agent_count, 0.5);
         self.work_sound_emitters.resize(agent_count, 0.0);
+        if bands > 1 {
+            self.work_signal_emitters.resize(agent_count * bands, 0.0);
+        }
         self.work_peak_wheel_outputs.resize(agent_count, 0.0);
         self.work_peak_wheel_outputs.fill(0.0);
         for (idx, id) in handles.iter().enumerate() {
@@ -24563,6 +24656,13 @@ impl WorldState {
                 self.work_clocks[idx] = rt.clocks;
                 self.work_temperature_preferences[idx] = rt.temperature_preference;
                 self.work_sound_emitters[idx] = rt.sound_multiplier;
+                if bands > 1 {
+                    let row = &mut self.work_signal_emitters[idx * bands..(idx + 1) * bands];
+                    row[0] = rt.sound_multiplier;
+                    if let Some(extra) = self.signals.get(*id) {
+                        row[1..].copy_from_slice(&extra.emitted[..bands - 1]);
+                    }
+                }
                 self.work_peak_wheel_outputs[idx] = rt.outputs.peak_wheel_output();
             }
         }
@@ -24572,6 +24672,12 @@ impl WorldState {
         let clocks = &self.work_clocks;
         let temperature_preferences = &self.work_temperature_preferences;
         let sound_emitters = &self.work_sound_emitters;
+        let emitters = if bands == 1 {
+            sound_emitters
+        } else {
+            &self.work_signal_emitters
+        };
+        channels::log_emissions(self.tick.0, bands, emitters);
         let peak_wheel_outputs = &self.work_peak_wheel_outputs;
 
         // Sanity checks (debug-only) to validate buffers are well-formed
@@ -24745,7 +24851,7 @@ impl WorldState {
                 // recurrent brain and becomes measurable trajectory drift.
                 sensors[16] = libm::sinf(tick_value / clocks[idx][0].max(1.0)).abs();
                 sensors[17] = libm::sinf(tick_value / clocks[idx][1].max(1.0)).abs();
-                sensors[18] = clamp01(hearing_channel);
+                sensors[channels::HEARING_INDEX] = clamp01(hearing_channel);
                 sensors[19] = clamp01(blood);
                 let env_temperature =
                     sample_temperature_with_field(&self.config, temperature_field, position);
@@ -24759,6 +24865,38 @@ impl WorldState {
                 (sensors, accumulator.saturations)
             });
 
+        // Keep the scalar GPU/CPU contract intact. Visit the same buckets for appended
+        // bands only. Positive fixed-point terms give identical sums in any bucket order.
+        let mut heard = Vec::new();
+        if bands > 1 {
+            heard = collect_handles!(handles, |idx, _handle| {
+                let position = positions[idx];
+                let mut totals = [0_i64; channels::EXTRA_BANDS];
+                index.visit_neighbor_buckets(idx, radius, &mut |indices| {
+                    for &other in indices {
+                        if other == idx {
+                            continue;
+                        }
+                        let dx = toroidal_delta(positions[other].x, position.x, world_width);
+                        let dy = toroidal_delta(positions[other].y, position.y, world_height);
+                        let Some((_, factor)) =
+                            sense_distance_terms(dx * dx + dy * dy, radius, radius_sq)
+                        else {
+                            continue;
+                        };
+                        let row = &emitters[other * bands + 1..(other + 1) * bands];
+                        for (total, level) in totals.iter_mut().zip(row) {
+                            *total = total
+                                .saturating_add(sense_fixed::to_fixed(factor * level))
+                                .min(sense_fixed::ACCUM_CEILING);
+                        }
+                    }
+                });
+                totals
+                    .map(|sum| clamp01(sense_fixed::from_fixed(sum) * trait_modifiers[idx].hearing))
+            });
+        }
+
         if let Some(ref mut scramble_rng) = self.communication_scramble_stream {
             let n = sensor_results.len();
             if n > 1 {
@@ -24766,9 +24904,14 @@ impl WorldState {
                     let bound = u64::try_from(i + 1).unwrap_or(u64::MAX);
                     let j = usize::try_from(scramble_rng.next_u64() % bound).unwrap_or(0);
                     if i != j {
-                        let tmp = sensor_results[i].0[18];
-                        sensor_results[i].0[18] = sensor_results[j].0[18];
-                        sensor_results[j].0[18] = tmp;
+                        let (lower, upper) = sensor_results.split_at_mut(i);
+                        std::mem::swap(
+                            &mut lower[j].0[channels::HEARING_INDEX],
+                            &mut upper[0].0[channels::HEARING_INDEX],
+                        );
+                        if bands > 1 {
+                            heard.swap(i, j);
+                        }
                     }
                 }
             }
@@ -24792,7 +24935,7 @@ impl WorldState {
                         receiver_uid: identity.uid,
                         source_tick,
                         observation_tick,
-                        hearing: sensor_results[idx].0[18],
+                        hearing: sensor_results[idx].0[channels::HEARING_INDEX],
                     });
                 }
             }
@@ -24801,6 +24944,19 @@ impl WorldState {
         for (idx, agent_id) in handles.iter().enumerate() {
             if let Some(runtime) = self.runtime.get_mut(*agent_id) {
                 runtime.sensors.copy_from_slice(&sensor_results[idx].0);
+                if let Some(row) = heard.get(idx) {
+                    if let Some(signals) = self.signals.get_mut(*agent_id) {
+                        signals.heard = *row;
+                    } else {
+                        self.signals.insert(
+                            *agent_id,
+                            Box::new(channels::ExtraSignals {
+                                heard: *row,
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                }
             }
             self.sense_saturations_total = self
                 .sense_saturations_total
@@ -25053,6 +25209,7 @@ impl WorldState {
     ) -> Result<(), BrainSpawnError> {
         struct BrainJob {
             agent_id: AgentId,
+            signals: Option<Box<channels::ExtraSignals>>,
             kind: String,
             execution: BrainExecution,
             sensors: [f32; INPUT_SIZE],
@@ -25069,6 +25226,7 @@ impl WorldState {
         // data-parallel (independent networks, no RNG); results are written back serially in
         // handle order, keeping both restoration and first-error selection deterministic.
         let mut jobs: Vec<BrainJob> = Vec::with_capacity(self.agents.len());
+        let layout = self.io_layout();
         for agent_id in self.agents.iter_handles() {
             if let Some(runtime) = self.runtime.get_mut(agent_id) {
                 #[cfg(feature = "batch-brains")]
@@ -25078,6 +25236,11 @@ impl WorldState {
                 };
                 jobs.push(BrainJob {
                     agent_id,
+                    signals: (layout.bands > 1).then(|| {
+                        let mut row = self.signals.remove(agent_id).unwrap_or_default();
+                        row.emitted.fill(0.0);
+                        row
+                    }),
                     kind: runtime.brain.kind().unwrap_or("unbound").to_owned(),
                     execution: runtime.brain.take_execution(),
                     sensors: runtime.sensors,
@@ -25105,7 +25268,7 @@ impl WorldState {
             // reach this loop because only a parked live protocol evaluator can become a batch
             // candidate. A family declining the architecture hook preserves the scalar path.
             for (job_index, job) in jobs.iter_mut().enumerate() {
-                if !matches!(&job.execution, BrainExecution::Protocol(_)) {
+                if layout.bands > 1 || !matches!(&job.execution, BrainExecution::Protocol(_)) {
                     continue;
                 }
                 let Some(registry_key) = job.protocol_registry_key else {
@@ -25400,7 +25563,11 @@ impl WorldState {
                 BrainExecution::Legacy(runner) => {
                     job.outputs = runner.tick(&job.sensors);
                 }
-                BrainExecution::Protocol(evaluator) => match evaluator.evaluate(&job.sensors) {
+                BrainExecution::Protocol(evaluator) => match if let Some(row) = &mut job.signals {
+                    row.evaluate(layout, evaluator.as_mut(), &job.sensors)
+                } else {
+                    evaluator.evaluate(&job.sensors)
+                } {
                     Ok(outputs) => job.outputs = outputs,
                     Err(BrainProtocolError::ExecutionFault { family_id, fault })
                         if &family_id == evaluator.family_id() && fault.is_valid() =>
@@ -25429,6 +25596,9 @@ impl WorldState {
             if let Some(runtime) = self.runtime.get_mut(job.agent_id) {
                 runtime.brain.restore_execution(job.execution);
                 runtime.outputs = job.outputs;
+                if let Some(row) = job.signals {
+                    self.signals.insert(job.agent_id, row);
+                }
             }
             if let Some(fault) = job.execution_fault {
                 execution_faults.insert(job.agent_id, fault);
@@ -28652,6 +28822,7 @@ impl WorldState {
     fn rollback_population_spawns(&mut self, receipt: PopulationSpawnReceipt) {
         for id in receipt.inserted {
             let removed = self.runtime.remove(id);
+            self.signals.remove(id);
             debug_assert!(removed.is_some());
             let identity = self.identities.remove(id);
             debug_assert!(identity.is_some());
@@ -29897,6 +30068,7 @@ impl WorldState {
         let dead_ids: HashSet<AgentId> = dead.iter().map(|(_, id)| *id).collect();
         for id in &dead_ids {
             self.runtime.remove(*id);
+            self.signals.remove(*id);
             if let Some(identity) = self.identities.remove(*id) {
                 self.agent_stats.remove(&identity.uid);
             }
@@ -32045,6 +32217,7 @@ impl WorldState {
         handles.sort_unstable_by_key(|id| id.data().as_ffi());
 
         let mut agents_encoder = CharacterizationEncoderV0::new("agents");
+        self.encode_signal_layout(&mut agents_encoder);
         agents_encoder.usize(handles.len());
         for id in handles {
             let raw_id = id.data().as_ffi();
@@ -32059,6 +32232,7 @@ impl WorldState {
             agents_encoder.u64(raw_id);
             encode_agent_data_v0(&mut agents_encoder, data);
             encode_agent_runtime_v0(&mut agents_encoder, runtime);
+            self.encode_signals(&mut agents_encoder, id);
         }
         let agents = agents_encoder.finish();
 
@@ -32345,6 +32519,7 @@ impl WorldState {
             agents_encoder.option_u64(identity.birth_ordinal);
             encode_agent_data_v0(&mut agents_encoder, data);
             encode_agent_runtime_v0(&mut agents_encoder, runtime);
+            self.encode_signals(&mut agents_encoder, id);
 
             // The brains lane is kept SEPARATE so that "the brains changed" and "the bodies
             // changed" are distinguishable at a glance. A single fused hash tells you only that
@@ -32456,6 +32631,7 @@ impl WorldState {
             "scientific ScriptBotsConfig",
             &scientific_config.scientific_config_v1(),
         )?;
+        self.encode_signal_layout(&mut config_encoder);
         let config = config_encoder.finish();
 
         let mut effects_encoder =
@@ -33503,6 +33679,53 @@ impl WorldState {
         &self.work_peak_wheel_outputs
     }
 
+    fn extra_signals(&self, id: AgentId) -> channels::ExtraSignals {
+        self.signals
+            .get(id)
+            .map_or_else(Default::default, |row| **row)
+    }
+
+    fn encode_signal_layout(&self, encoder: &mut CharacterizationEncoderV0) {
+        let layout = self.io_layout();
+        if layout.bands > 1 {
+            encoder.u16(layout.version);
+            encoder.u8(layout.bands);
+        }
+    }
+
+    fn encode_signals(&self, encoder: &mut CharacterizationEncoderV0, id: AgentId) {
+        if self.io_layout().bands > 1 {
+            let row = self.extra_signals(id);
+            for level in row.heard.into_iter().chain(row.emitted) {
+                encoder.f32(level);
+            }
+        }
+    }
+
+    /// Most recently heard and currently emitted levels for a living agent.
+    /// These are successive boundaries. Current emissions reach receivers next tick.
+    #[must_use]
+    pub fn agent_signal(&self, id: AgentId, band: u8) -> Option<(f32, f32)> {
+        let runtime = self.runtime.get(id)?;
+        let (sensor, _) = self.io_layout().signal_indices(band)?;
+        if band == 0 {
+            return Some((runtime.sensors[sensor], runtime.sound_multiplier));
+        }
+        let row = self.extra_signals(id);
+        let offset = sensor - INPUT_SIZE;
+        Some((row.heard[offset], row.emitted[offset]))
+    }
+
+    /// Source-boundary emissions in dense agent-major order, at `index * bands + band`.
+    #[must_use]
+    pub fn work_signal_emitters(&self) -> &[f32] {
+        if self.io_layout().bands == 1 {
+            &self.work_sound_emitters
+        } else {
+            &self.work_signal_emitters
+        }
+    }
+
     /// Reusable work buffer of sound emission multipliers.
     #[must_use]
     pub fn work_sound_emitters(&self) -> &[f32] {
@@ -33903,7 +34126,7 @@ impl WorldState {
                 return Err(error);
             }
         }
-        if let Err(error) = runtime.validate_at("agent.runtime") {
+        if let Err(error) = self.validate_external_runtime(&runtime, "agent.runtime") {
             self.rng = rng_before;
             return Err(error);
         }
@@ -33958,6 +34181,40 @@ impl WorldState {
         Ok(())
     }
 
+    // Direct Rust callbacks can install a runner without visiting the registry.
+    // Reject incompatible bindings before committing the candidate or its RNG.
+    fn validate_external_runtime(
+        &self,
+        runtime: &AgentRuntime,
+        path: &str,
+    ) -> Result<(), ScientificStateError> {
+        let bands = self.io_layout().bands;
+        if bands > 1 {
+            let compatible = match &runtime.brain {
+                BrainBinding::Unbound => true,
+                BrainBinding::Legacy { .. } => false,
+                BrainBinding::Protocol {
+                    registry_key,
+                    genome,
+                    evaluator,
+                    ..
+                } => self
+                    .brain_registry
+                    .family(*registry_key)
+                    .is_some_and(|family| {
+                        family.family_id() == genome.family_id()
+                            && evaluator
+                                .as_ref()
+                                .is_none_or(|e| e.family_id() == family.family_id())
+                    }),
+            };
+            if !compatible {
+                return Err(ScientificStateError::ProtocolRegistryRequired { bands });
+            }
+        }
+        runtime.validate_at(path)
+    }
+
     fn try_insert_agent_with_origin(
         &mut self,
         mut agent: AgentData,
@@ -33987,7 +34244,7 @@ impl WorldState {
                 path: "agent.runtime.lineage".to_owned(),
             });
         }
-        if let Err(error) = runtime.validate_at("agent.runtime") {
+        if let Err(error) = self.validate_external_runtime(&runtime, "agent.runtime") {
             self.rng = rng_before;
             return Err(error);
         }
@@ -34008,6 +34265,7 @@ impl WorldState {
     #[cfg(test)]
     fn remove_agent(&mut self, id: AgentId) -> Option<AgentData> {
         self.runtime.remove(id);
+        self.signals.remove(id);
         self.identities.remove(id);
         self.agent_rng_counters.remove(id);
         self.agents.remove(id)
@@ -34286,6 +34544,7 @@ impl WorldState {
                 },
             );
             self.runtime.remove(id);
+            self.signals.remove(id);
             self.identities.remove(id);
             self.agent_rng_counters.remove(id);
             self.agent_stats.remove(&record.agent_uid);
@@ -34340,6 +34599,10 @@ impl WorldState {
     /// Mutable access to the brain registry.
     pub fn brain_registry_mut(&mut self) -> Result<&mut BrainRegistry, ScientificStateError> {
         self.ensure_scientific_mutation_allowed("brain_registry")?;
+        let bands = self.io_layout().bands;
+        if bands > 1 {
+            return Err(ScientificStateError::ProtocolRegistryRequired { bands });
+        }
         Ok(&mut self.brain_registry)
     }
 
@@ -34631,7 +34894,7 @@ impl WorldState {
                 });
             }
         }
-        runtime.validate_at(&format!("{agent_path}.runtime"))?;
+        self.validate_external_runtime(&runtime, &format!("{agent_path}.runtime"))?;
         let replaced = self.agents.replace_trusted(id, data);
         debug_assert!(replaced);
         if !runtime.brain.is_bound()
@@ -34687,7 +34950,7 @@ impl WorldState {
                 path: format!("{runtime_path}.hybrid"),
             });
         }
-        runtime.validate_at(&runtime_path)?;
+        self.validate_external_runtime(&runtime, &runtime_path)?;
         if !runtime.brain.is_bound()
             && runtime.brain.registry_key() == original_brain_key
             && runtime.brain.kind() == original_brain_kind.as_deref()
@@ -42765,6 +43028,42 @@ reproduction_child_energy = 0.25
     }
 
     #[test]
+    fn multiband_hearing_matches_band_zero_and_saturates_independently() {
+        let mut config = quiet_trace_config(110, 0);
+        config.sense_radius = 40.0;
+        let mut scalar = WorldState::new(config.clone()).unwrap();
+        let mut extended = WorldState::with_signal_bands(config, 8).unwrap();
+        for world in [&mut scalar, &mut extended] {
+            let listener = world.spawn_agent(AgentData {
+                position: Position::new(95.0, 50.0),
+                ..AgentData::default()
+            });
+            let runtime = world.agent_runtime_mut(listener).unwrap();
+            runtime.trait_modifiers.hearing = 1.0;
+            for (i, x) in [5.0, 7.0, 9.0, 11.0, 13.0].into_iter().enumerate() {
+                let source = world.spawn_agent(AgentData {
+                    position: Position::new(x, 50.0),
+                    ..AgentData::default()
+                });
+                assert_eq!(world.agent_signal(source, 0), Some((0.0, 1.0)));
+                if world.io_layout().bands > 1 {
+                    let mut row = channels::ExtraSignals::default();
+                    row.emitted[channels::EXTRA_BANDS - 1] = 1.0;
+                    world.signals.insert(source, Box::new(row));
+                }
+                world.stage_sense();
+                let level = world.agent_signal(listener, 0).unwrap().0;
+                let expected = if i == 0 { 0.75_f32 } else { 1.0 };
+                assert_eq!(level.to_bits(), expected.to_bits());
+                if world.io_layout().bands > 1 {
+                    assert_eq!(world.agent_signal(listener, 7), Some((level, 0.0)));
+                    assert_eq!(world.agent_signal(listener, 1), Some((0.0, 0.0)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn realized_hearing_capture_is_latest_pass_only_and_science_neutral() {
         let config = quiet_trace_config(0x004e_4555_5452_414c, 0);
         let mut control = WorldState::new(config.clone()).expect("control world");
@@ -47875,6 +48174,63 @@ reproduction_child_energy = 0.25
             serde_json::from_value::<BrainEvaluatorStateEnvelope>(state_json).expect("decode"),
             state
         );
+    }
+
+    #[test]
+    fn multiband_short_output_is_rejected_before_actuation() {
+        struct Short(BrainFamilyId);
+
+        impl BrainEvaluator for Short {
+            fn family_id(&self) -> &BrainFamilyId {
+                &self.0
+            }
+
+            fn evaluate(
+                &mut self,
+                _: &[f32; INPUT_SIZE],
+            ) -> Result<[f32; OUTPUT_SIZE], BrainProtocolError> {
+                unreachable!("extended layouts must use the slice interface")
+            }
+
+            fn evaluate_channels(
+                &mut self,
+                _: &[f32],
+                outputs: &mut [f32],
+            ) -> Result<usize, BrainProtocolError> {
+                outputs.fill(1.0);
+                Ok(outputs.len() - 1)
+            }
+
+            fn inspect(
+                &self,
+                _: BrainInspection,
+            ) -> Result<Option<BrainInspectionSnapshot>, BrainInspectionError> {
+                Ok(None)
+            }
+
+            fn checkpoint_state(&self) -> Result<BrainEvaluatorStateEnvelope, BrainProtocolError> {
+                unreachable!("a rejected evaluation is not checkpointed")
+            }
+        }
+
+        let mut short = Short(BrainFamilyId::new("short").unwrap());
+        let mut row = channels::ExtraSignals::default();
+        let error = row
+            .evaluate(
+                WorldIoLayout::new(3).unwrap(),
+                &mut short,
+                &[0.0; INPUT_SIZE],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            BrainProtocolError::IoLayout(IoLayoutError::LayoutMismatch {
+                expected_outputs: 11,
+                actual_outputs: 10,
+                ..
+            })
+        ));
+        assert_eq!(row, channels::ExtraSignals::default());
     }
 
     #[test]
@@ -54043,6 +54399,16 @@ reproduction_child_energy = 0.25
             .expect("child");
         let child_state = world.snapshot_agent(child_id).expect("child state");
         let parent_stable_uid = world.agent_uid(parent_id).expect("parent uid");
+        assert_eq!(child_state.runtime.sound_output.to_bits(), 0);
+        assert_eq!(
+            child_state.runtime.sound_multiplier.to_bits(),
+            world
+                .agent_runtime(parent_id)
+                .unwrap()
+                .sound_multiplier
+                .to_bits(),
+            "a newborn retains its parent's band-zero latch until its own first actuation"
+        );
         assert_eq!(child_state.data.generation, Generation(1));
         assert_eq!(child_state.identity.uid, AgentUid(2));
         assert_eq!(child_state.identity.spawn_ordinal, 1);

@@ -1,7 +1,7 @@
 //! The canonical sensor and actuator channel layout (`bd-2z0.2.4`, `bd-16g.4.1`).
 //!
-//! Every brain speaks the same wire format: 25 sensor values in, 9 actuator
-//! values out. Until this module existed, that format was an *implicit
+//! Every brain shares a prefix of 25 sensors and 9 actuators. Version 2
+//! appends paired signal channels. Until this module existed, the prefix was an *implicit
 //! convention* — every consumer hand-indexed the arrays and hoped. It did not
 //! hold. Combat read `outputs[3]` and called it "boost" for months; index 3 is
 //! the **green colour channel**, so carnivores were rewarded for being green
@@ -25,6 +25,67 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{INPUT_SIZE, NUM_EYES, OUTPUT_SIZE};
+
+/// Signal input in the fixed prefix. Locomotion noise is a different channel.
+pub const HEARING_INDEX: usize = 18;
+/// Space for the appended channels in a bounded evaluator scratch buffer.
+pub(crate) const EXTRA_BANDS: usize = 7;
+
+/// Appended channels only. Band zero stays in the original runtime fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ExtraSignals {
+    pub(crate) heard: [f32; EXTRA_BANDS],
+    pub(crate) emitted: [f32; EXTRA_BANDS],
+}
+
+impl ExtraSignals {
+    pub(crate) fn evaluate(
+        &mut self,
+        layout: WorldIoLayout,
+        evaluator: &mut dyn crate::BrainEvaluator,
+        sensors: &[f32; INPUT_SIZE],
+    ) -> Result<[f32; OUTPUT_SIZE], crate::BrainProtocolError> {
+        let mut inputs = [0.0; INPUT_SIZE + EXTRA_BANDS];
+        inputs[..INPUT_SIZE].copy_from_slice(sensors);
+        inputs[INPUT_SIZE..].copy_from_slice(&self.heard);
+        // A family reporting success without filling every channel must fail closed.
+        let mut outputs = [f32::NAN; OUTPUT_SIZE + EXTRA_BANDS];
+        let written = evaluator
+            .evaluate_channels(&inputs[..layout.inputs], &mut outputs[..layout.outputs])?;
+        layout.validate_brain_io(evaluator.family_id().as_str(), layout.inputs, written)?;
+        if !outputs[..written].iter().all(|v| v.is_finite()) {
+            return Err(crate::BrainProtocolError::InvalidPayload {
+                kind: crate::BrainEnvelopeKind::EvaluatorState,
+                family_id: evaluator.family_id().clone(),
+                detail: "incomplete or non-finite brain outputs".to_owned(),
+            });
+        }
+        for (level, output) in self.emitted.iter_mut().zip(&outputs[OUTPUT_SIZE..written]) {
+            *level = crate::clamp01(*output);
+        }
+        Ok(std::array::from_fn(|i| outputs[i]))
+    }
+}
+
+pub(crate) fn log_emissions(tick: u64, bands: usize, emitters: &[f32]) {
+    if !tick.is_multiple_of(256)
+        || !tracing::enabled!(target: "scriptbots::comms::channel", tracing::Level::DEBUG)
+    {
+        return;
+    }
+    for band in 0..bands {
+        let mut histogram = [0_usize; 6];
+        for row in emitters.chunks_exact(bands) {
+            let level = row[band];
+            let bin = [0.0, 0.25, 0.5, 0.75, 1.0].partition_point(|&edge| level > edge);
+            histogram[if level >= 1.0 { 5 } else { bin }] += 1;
+        }
+        tracing::debug!(
+            target: "scriptbots::comms::channel", tick, band, ?histogram,
+            "source emissions (silent, four interior quartiles, saturated)"
+        );
+    }
+}
 
 /// One actuator slot in a brain's output vector.
 ///
@@ -335,7 +396,7 @@ pub const SENSOR_LAYOUT: [SensorChannel; INPUT_SIZE] = [
         "clk2",
     ),
     SensorChannel::plain(
-        18,
+        HEARING_INDEX,
         SensorKind::Hearing,
         SensorSource::Neighbors,
         None,
@@ -864,50 +925,27 @@ mod tests {
                 assert_eq!(actual_inputs, 25);
                 assert_eq!(actual_outputs, 9);
             }
-            IoLayoutError::InvalidBands(_) => panic!("unexpected error variant"),
+            other => panic!("unexpected error variant {other:?}"),
         }
     }
 
     #[test]
-    fn test_band_isolation_and_stride() {
-        // Stride test: 3 agents with 3 bands
-        let bands = 3usize;
-        let num_agents = 3usize;
-        let mut work_sound_emitters = vec![0.0f32; num_agents * bands];
-
-        // Agent 0 emits on band 0: [1.0, 0.0, 0.0]
-        work_sound_emitters[0] = 1.0;
-        work_sound_emitters[1] = 0.0;
-        work_sound_emitters[2] = 0.0;
-
-        // Agent 1 emits on band 1: [0.0, 1.0, 0.0]
-        work_sound_emitters[bands] = 0.0;
-        work_sound_emitters[bands + 1] = 1.0;
-        work_sound_emitters[bands + 2] = 0.0;
-
-        // Agent 2 is listener, dist_factor = 0.5 to Agent 0 and 0.5 to Agent 1
-        let dist_factor_0 = 0.5f32;
-        let dist_factor_1 = 0.5f32;
-
-        let mut heard = vec![0.0f32; bands];
-        for b in 0..bands {
-            #[expect(
-                clippy::suboptimal_flops,
-                reason = "Keep this isolation fixture's separate products and sum in the original sensor arithmetic order while changing only index notation"
-            )]
-            let sum = dist_factor_0 * work_sound_emitters[b]
-                + dist_factor_1 * work_sound_emitters[bands + b];
-            #[expect(
-                clippy::manual_clamp,
-                reason = "Preserve the fixture's ordered min/max saturation; clamp has different NaN behavior"
-            )]
-            let saturated = sum.min(1.0).max(0.0);
-            heard[b] = saturated;
+    fn multiband_layout_never_renumbers_the_prefix() {
+        for bands in 1..=8 {
+            let layout = WorldIoLayout::new(bands).unwrap();
+            assert_eq!(layout.signal_indices(0), Some((18, 7)));
+            assert_eq!(layout.signal_indices(bands), None);
+            for band in 1..bands {
+                let offset = usize::from(band - 1);
+                assert_eq!(layout.signal_indices(band), Some((25 + offset, 9 + offset)));
+            }
+            let mut malformed = layout;
+            malformed.version = 0;
+            assert!(malformed.validate().is_err());
+            malformed = layout;
+            malformed.inputs = 0;
+            assert!(malformed.validate().is_err());
         }
-
-        assert_eq!(heard[0], 0.5);
-        assert_eq!(heard[1], 0.5);
-        assert_eq!(heard[2], 0.0, "band 2 must be exactly 0.0 (band isolation)");
     }
 }
 
@@ -917,6 +955,9 @@ pub enum IoLayoutError {
     /// Invalid bands count provided (must be 1..=8).
     #[error("invalid bands count {0}, must be 1..=8")]
     InvalidBands(u8),
+    /// A declared schema version disagrees with its channel count.
+    #[error("invalid IO layout version {0} for {1} bands")]
+    InvalidVersion(u16, u8),
     /// Brain layout mismatch between expected and actual sizes.
     #[error(
         "brain IO layout mismatch for '{brain_kind}': expected {expected_inputs}in/{expected_outputs}out, got {actual_inputs}in/{actual_outputs}out"
@@ -969,11 +1010,33 @@ impl WorldIoLayout {
             return Err(IoLayoutError::InvalidBands(bands));
         }
         Ok(Self {
-            version: 1,
+            version: if bands == 1 { 1 } else { 2 },
             bands,
             inputs: INPUT_SIZE + (bands as usize - 1),
             outputs: OUTPUT_SIZE + (bands as usize - 1),
         })
+    }
+
+    /// Check all fields, including untrusted layouts decoded from metadata.
+    pub fn validate(&self) -> Result<(), IoLayoutError> {
+        let canonical = Self::new(self.bands)?;
+        if self.version != canonical.version {
+            return Err(IoLayoutError::InvalidVersion(self.version, self.bands));
+        }
+        canonical.validate_brain_io("layout", self.inputs, self.outputs)
+    }
+
+    /// Sensor and actuator slots for a zero-based communication band.
+    #[must_use]
+    pub const fn signal_indices(self, band: u8) -> Option<(usize, usize)> {
+        if band >= self.bands {
+            None
+        } else if band == 0 {
+            Some((HEARING_INDEX, OutputChannel::SoundLevel.index()))
+        } else {
+            let offset = band as usize - 1;
+            Some((INPUT_SIZE + offset, OUTPUT_SIZE + offset))
+        }
     }
 
     /// Validates that a brain's reported I/O layout matches this world layout.
@@ -984,6 +1047,11 @@ impl WorldIoLayout {
         actual_outputs: usize,
     ) -> Result<(), IoLayoutError> {
         if self.inputs != actual_inputs || self.outputs != actual_outputs {
+            tracing::error!(
+                target: "scriptbots::comms::channel",
+                brain_kind, expected_inputs = self.inputs, expected_outputs = self.outputs,
+                actual_inputs, actual_outputs, "brain IO layout mismatch"
+            );
             return Err(IoLayoutError::LayoutMismatch {
                 brain_kind: brain_kind.to_owned(),
                 expected_inputs: self.inputs,

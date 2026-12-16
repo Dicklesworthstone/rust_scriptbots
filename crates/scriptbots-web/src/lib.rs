@@ -405,12 +405,16 @@ impl BrainPreset {
         Self::ALL.into_iter().find(|preset| preset.kind() == kind)
     }
 
-    fn register(self, registry: &mut scriptbots_core::BrainRegistry) -> Result<u64> {
-        let adapter: Box<dyn scriptbots_core::BrainFamilyAdapter> = match self {
-            Self::Mlp => Box::new(MlpBrainFamily::new()),
+    fn adapter(self, bands: u8) -> Result<Box<dyn scriptbots_core::BrainFamilyAdapter>> {
+        Ok(match self {
+            Self::Mlp => Box::new(MlpBrainFamily::with_signal_bands(bands)?),
             Self::Dwraon => Box::new(DwraonFamilyAdapter::default()),
             Self::Assembly => Box::new(AssemblyFamilyAdapter::new()?),
-        };
+        })
+    }
+
+    fn register(self, registry: &mut scriptbots_core::BrainRegistry) -> Result<u64> {
+        let adapter = self.adapter(registry.io_layout().bands)?;
         registry
             .register_family(self.kind(), adapter)
             .with_context(|| format!("failed to register versioned {} brain family", self.name()))
@@ -1380,7 +1384,8 @@ impl Simulation {
                 && required.next_key == u64::try_from(required.entries.len())?,
             "checkpoint requires a brain registry layout unavailable in this browser"
         );
-        let mut registry = scriptbots_core::BrainRegistry::new();
+        let mut registry =
+            scriptbots_core::BrainRegistry::with_signal_bands(science.io_layout().bands)?;
         let mut presets = Vec::with_capacity(required.entries.len());
         for entry in &required.entries {
             let preset = BrainPreset::from_kind(&entry.kind)
@@ -1416,7 +1421,15 @@ impl Simulation {
         spec
     }
 
-    fn new(mut spec: SimSpec) -> Result<Self> {
+    fn new(spec: SimSpec) -> Result<Self> {
+        Self::new_with_bands(spec, 1)
+    }
+
+    fn new_with_bands(mut spec: SimSpec, bands: u8) -> Result<Self> {
+        ensure!(
+            bands == 1 || (!spec.mixed_brains && spec.seed_strategy == SeedStrategy::None),
+            "multiband worlds require versioned founders"
+        );
         ensure!(
             spec.continuation_brains.is_empty(),
             "this mixed-family continuation has no recorded founder recipe; choose a new-world brain preset before resetting"
@@ -1436,8 +1449,8 @@ impl Simulation {
         if spec.default_brain.is_some() {
             spec.seed_strategy = SeedStrategy::None;
         }
-        let mut world =
-            WorldState::new(config).context("failed to initialize ScriptBots world state")?;
+        let mut world = WorldState::with_signal_bands(config, bands)
+            .context("failed to initialize ScriptBots world state")?;
         if spec.mixed_brains {
             seed_mixed_agents(&mut world, spec.initial_population)?;
         } else {
@@ -1450,10 +1463,17 @@ impl Simulation {
                 &mut brain_key,
             )?;
         }
-        spec.launch = Some(
-            launch::BrowserLaunch::from_fresh(&spec, world.config().clone())
-                .map_err(anyhow::Error::msg)?,
-        );
+        // The current fresh-world permalink codec has no layout field. A scalar
+        // link for a multiband reset would silently create a different experiment.
+        if bands == 1 {
+            spec.launch = Some(
+                launch::BrowserLaunch::from_fresh(&spec, world.config().clone())
+                    .map_err(anyhow::Error::msg)?,
+            );
+        } else {
+            spec.launch = None;
+            spec.permalink = None;
+        }
         let session_id = fresh_browser_session()?;
         let options = HostCoreOptions {
             initial_playback: PlaybackSnapshot {
@@ -1478,8 +1498,11 @@ impl Simulation {
     }
 
     fn reset(&mut self, seed: Option<u64>) -> Result<()> {
-        let next = Self::new(self.spec.with_seed(seed))
-            .context("failed to rebuild ScriptBots world state during reset")?;
+        let next = Self::new_with_bands(
+            self.spec.with_seed(seed),
+            self.core.world().io_layout().bands,
+        )
+        .context("failed to rebuild ScriptBots world state during reset")?;
         *self = next;
         Ok(())
     }
@@ -2378,7 +2401,8 @@ fn seed_agents(
         Some(if let Some(key) = brain_key_cache {
             *key
         } else {
-            let key = preset.register(world.brain_registry_mut()?)?;
+            let adapter = preset.adapter(world.io_layout().bands)?;
+            let key = world.register_brain_family(preset.kind(), adapter)?;
             *brain_key_cache = Some(key);
             key
         })
@@ -3674,6 +3698,28 @@ mod tests {
                 restored.core.scientific_digest_v1().unwrap()
             );
         }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn multiband_science_owner_and_reset_keep_the_same_layout() {
+        let spec = checkpoint_world(Some(BrainPreset::Mlp), SeedStrategy::None).spec;
+        let mut original = Simulation::new_with_bands(spec, 3).unwrap();
+        original.tick(3).unwrap();
+        let bytes = original.world_checkpoint().unwrap();
+        let mut imported = Simulation::from_world_checkpoint(&bytes).unwrap();
+        assert_eq!(imported.world_checkpoint().unwrap(), bytes);
+        let mut resumed = Simulation::from_checkpoint(&imported.checkpoint().unwrap()).unwrap();
+        original.tick(4).unwrap();
+        resumed.tick(4).unwrap();
+        assert_eq!(
+            original.core.scientific_digest_v1().unwrap(),
+            resumed.core.scientific_digest_v1().unwrap()
+        );
+        resumed.reset(Some(42)).unwrap();
+        assert_eq!(resumed.core.world().io_layout().bands, 3);
+        assert!(resumed.spec.launch.is_none());
+        resumed.tick(1).unwrap();
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]

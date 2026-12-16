@@ -1954,6 +1954,10 @@ qualification and the original long-running storage reproductions remain open.
 **Observed communication (2026-11-22):**
 [Currently In Progress — Codex; scoped contribution to `bd-16g.7`]
 
+[Currently In Progress] `bd-16g.7.1` — DarkLion is connecting variable-width
+signaling to world sensing and brain evaluation while preserving the original
+single-band trajectory.
+
 Align the communication analysis with the exact emitter snapshot consumed by
 sensing, including initial founders and population changes, and preserve truthful
 sample windows across checkpoint continuation and measurement re-enablement. The

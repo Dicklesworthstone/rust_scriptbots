@@ -4373,6 +4373,9 @@ struct EvolveArgs {
     /// Total number of scientific ticks from founding.
     #[arg(long)]
     ticks: u64,
+    /// Number of communication bands. Extended layouts require --brain mlp.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=8))]
+    signal_bands: u8,
     /// New .sbworld file for the final world.
     #[arg(long)]
     output: PathBuf,
@@ -4463,6 +4466,10 @@ fn evolve_scenario(mut cli: AppCli, args: EvolveArgs) -> Result<()> {
     cli.rng_seed = args.rng_seed;
     cli.threads = args.threads;
     cli.brain = args.brain.unwrap_or(cli.brain);
+    ensure!(
+        args.signal_bands == 1 || cli.brain == BrainPreset::Mlp,
+        "multiple signal bands require --brain mlp"
+    );
     let (mut config, scenario, _) = compose_config_with_scenario(&cli)?;
     if let Some(patch) = scenario
         .interventions
@@ -4477,7 +4484,8 @@ fn evolve_scenario(mut cli: AppCli, args: EvolveArgs) -> Result<()> {
     let founders = founder_recipe_of(&scenario)?;
     configure_simulation_parallelism(launch_thread_policy(&cli, None).threads)?;
     materialize_run_seed(&mut config);
-    let (mut world, persistence) = WorldState::with_persistence(config, Box::new(NullPersistence))?;
+    let mut world = WorldState::with_signal_bands(config, args.signal_bands)?;
+    let persistence = world.bind_persistence(Box::new(NullPersistence))?;
     let brain_keys = install_brains(&mut world, cli.brain)?.population;
     seed_agents(&mut world, &brain_keys, founders)?;
     run_renderless_world(
@@ -4549,6 +4557,7 @@ fn run_renderless_world(
         "{}",
         serde_json::json!({
             "start_tick": start, "end_tick": end, "living": world.agent_count(),
+            "io_layout": world.io_layout(),
             "seed": world.config().rng_seed,
             "highest_living_generation": world.agents().columns().generations().iter().map(|generation| generation.0).max(),
             "births": births, "deaths": deaths, "spike_hits": spike_hits,

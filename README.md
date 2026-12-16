@@ -48,6 +48,38 @@ scriptbots-app evolve --scenario scenarios/evolution_meadow_v1.scenario.toml \
 scriptbots-app open-preset meadow-42.sbworld
 ```
 
+### Try a communication experiment
+
+Give each MLP creature extra channels to hear and broadcast on. Use the same
+seed with one and three bands to compare two runs. The extra connections change
+the neural network, so these are separate experiments.
+
+```sh
+scriptbots-app evolve --scenario scenarios/evolution_meadow_v1.scenario.toml \
+  --brain mlp --signal-bands 3 --rng-seed 42 --ticks 10000 --output chorus.sbworld
+scriptbots-app open-preset chorus.sbworld --headless-ticks 1000
+```
+
+The default is one band. Layout v1 has 25 inputs and 9 outputs. Layout v2
+supports two through eight bands with the MLP family. Each extra band appends
+one input and one output. Multiband saves use checkpoint codec 10 and require
+a reader that supports that layout. Save the world to share an experiment.
+Browser launch links cannot represent extra bands.
+
+Band zero uses output 7 and hearing sensor 18. Sensor 9 measures movement
+noise. The brain sets the broadcast level each tick. At the next sensing pass,
+each neighbor contributes its level times the fraction of sensing radius
+remaining. The receiver sums fixed-point contributions, applies hearing
+sensitivity and clips the result to 0–1. Several quiet neighbors can sound
+like one loud neighbor, and crowds can saturate hearing. Founders start at
+full volume on band zero. Newborns initially broadcast their parent's last
+level there. Extra bands start silent for both.
+
+Use `RUST_LOG=scriptbots::comms::channel=debug` to see the layout and
+per-band emission histograms every 256 ticks. The existing communication
+summary covers band zero. Activity alone does not establish that the
+creatures have evolved a way to communicate.
+
 For a Mixed-brain world you plan to import in the browser, add
 `--config browser-world.toml` to `evolve` with these settings.
 

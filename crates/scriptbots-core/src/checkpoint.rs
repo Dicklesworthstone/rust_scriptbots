@@ -63,6 +63,8 @@ pub const WORLD_CHECKPOINT_V1_CODEC_VERSION: u16 = 8;
 const WORLD_CHECKPOINT_V1_CODEC: &str = "postcard+blake3-v8";
 const SOLID_WORLD_CHECKPOINT_CODEC_VERSION: u16 = 9;
 const SOLID_WORLD_CHECKPOINT_CODEC: &str = "postcard+blake3-v9";
+const MULTIBAND_CODEC_VERSION: u16 = 10;
+const MULTIBAND_CODEC: &str = "postcard+blake3-v10";
 
 /// Maximum complete checkpoint wire accepted by the decoder.
 ///
@@ -878,6 +880,11 @@ struct WorldCheckpointWireV1 {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorldCheckpointStateV1 {
+    // Only v10 has a signal suffix. Older payloads remain byte-for-byte unchanged.
+    #[serde(skip)]
+    layout: crate::WorldIoLayout,
+    #[serde(skip)]
+    signals: Vec<crate::channels::ExtraSignals>,
     #[serde(deserialize_with = "deserialize_checkpoint_world_digest")]
     source_digest: WorldDigestV1,
     config: ScriptBotsConfig,
@@ -1166,22 +1173,77 @@ struct BirthRecordCheckpointV1 {
     is_hybrid: bool,
 }
 
+impl WorldCheckpointStateV1 {
+    fn encode_payload(&self) -> Result<Vec<u8>, WorldCheckpointError> {
+        let encode_error = |error: postcard::Error| WorldCheckpointError::Codec {
+            operation: "payload encoding",
+            detail: error.to_string(),
+        };
+        let mut payload = postcard::to_allocvec(self).map_err(encode_error)?;
+        if self.layout.bands > 1 {
+            payload.push(self.layout.bands);
+            for row in &self.signals {
+                payload = postcard::to_extend(row, payload).map_err(encode_error)?;
+            }
+        }
+        Ok(payload)
+    }
+
+    fn decode_signals<'a>(&mut self, bytes: &'a [u8]) -> Result<&'a [u8], WorldCheckpointError> {
+        let Some((&bands, mut tail)) = bytes.split_first() else {
+            return contract_error("signals", "missing signal layout");
+        };
+        let Ok(layout) = crate::WorldIoLayout::new(bands) else {
+            return contract_error("signals", "invalid signal band count");
+        };
+        if bands == 1 {
+            return contract_error("signals", "multiband checkpoint has a scalar layout");
+        }
+        self.layout = layout;
+        // One row per already bounded agent, in the very same UID order. No
+        // independent length from the wire may drive a second allocation.
+        for _ in &self.agents {
+            let (row, rest): (crate::channels::ExtraSignals, _) =
+                postcard::take_from_bytes(tail).map_err(|error| WorldCheckpointError::Codec {
+                    operation: "signal decoding",
+                    detail: error.to_string(),
+                })?;
+            for levels in [row.heard, row.emitted] {
+                for (offset, level) in levels.into_iter().enumerate() {
+                    if !(0.0..=1.0).contains(&level)
+                        || (offset >= usize::from(bands - 1) && level.to_bits() != 0)
+                    {
+                        return contract_error("signals", "invalid or unused signal level");
+                    }
+                }
+            }
+            self.signals.push(row);
+            tail = rest;
+        }
+        Ok(tail)
+    }
+}
+
 impl WorldCheckpointV1 {
+    /// Exact dimensions needed to prepare a matching registry before restoration.
+    #[must_use]
+    pub const fn io_layout(&self) -> crate::WorldIoLayout {
+        self.state.layout
+    }
+
     /// Serialize this checkpoint into its strict, integrity-bound V1 envelope.
     pub fn encode(&self) -> Result<Vec<u8>, WorldCheckpointError> {
         self.validate_contract()?;
-        let payload =
-            postcard::to_allocvec(&self.state).map_err(|error| WorldCheckpointError::Codec {
-                operation: "payload encoding",
-                detail: error.to_string(),
-            })?;
+        let payload = self.state.encode_payload()?;
         if payload.len() > MAX_WORLD_CHECKPOINT_PAYLOAD_BYTES {
             return Err(WorldCheckpointError::WireTooLarge {
                 found: payload.len(),
                 maximum: MAX_WORLD_CHECKPOINT_PAYLOAD_BYTES,
             });
         }
-        let (codec_version, codec) = if self.state.config.locomotion_model.has_solid_contacts() {
+        let (codec_version, codec) = if self.state.layout.bands > 1 {
+            (MULTIBAND_CODEC_VERSION, MULTIBAND_CODEC)
+        } else if self.state.config.locomotion_model.has_solid_contacts() {
             (
                 SOLID_WORLD_CHECKPOINT_CODEC_VERSION,
                 SOLID_WORLD_CHECKPOINT_CODEC,
@@ -1240,6 +1302,7 @@ impl WorldCheckpointV1 {
         let expected_codec = match wire.codec_version {
             WORLD_CHECKPOINT_V1_CODEC_VERSION => WORLD_CHECKPOINT_V1_CODEC,
             SOLID_WORLD_CHECKPOINT_CODEC_VERSION => SOLID_WORLD_CHECKPOINT_CODEC,
+            MULTIBAND_CODEC_VERSION => MULTIBAND_CODEC,
             found => {
                 return Err(WorldCheckpointError::CodecVersion {
                     found,
@@ -1265,14 +1328,16 @@ impl WorldCheckpointV1 {
             return Err(WorldCheckpointError::NonCanonical { layer: "envelope" });
         }
         drop(canonical_wire);
-        let (state, trailing): (WorldCheckpointStateV1, &[u8]) =
+        let (mut state, mut trailing): (WorldCheckpointStateV1, &[u8]) =
             postcard::take_from_bytes(&wire.payload).map_err(|error| {
                 WorldCheckpointError::Codec {
                     operation: "payload decoding",
                     detail: error.to_string(),
                 }
             })?;
-        if state.config.locomotion_model.has_solid_contacts()
+        if wire.codec_version == MULTIBAND_CODEC_VERSION {
+            trailing = state.decode_signals(trailing)?;
+        } else if state.config.locomotion_model.has_solid_contacts()
             != (wire.codec_version == SOLID_WORLD_CHECKPOINT_CODEC_VERSION)
         {
             return contract_error(
@@ -1286,11 +1351,7 @@ impl WorldCheckpointV1 {
                 count: trailing.len(),
             });
         }
-        let canonical_payload =
-            postcard::to_allocvec(&state).map_err(|error| WorldCheckpointError::Codec {
-                operation: "payload canonicalization",
-                detail: error.to_string(),
-            })?;
+        let canonical_payload = state.encode_payload()?;
         if canonical_payload != wire.payload {
             return Err(WorldCheckpointError::NonCanonical { layer: "payload" });
         }
@@ -1396,6 +1457,14 @@ impl WorldCheckpointV1 {
             .agent_substream_protocol
             .validate(state.random_streams.root_seed)?;
         ensure_count_bound("agents", state.agents.len(), MAX_CHECKPOINT_AGENTS)?;
+        let signal_count = if state.layout.bands > 1 {
+            state.agents.len()
+        } else {
+            0
+        };
+        if state.signals.len() != signal_count {
+            return contract_error("signals", "signal row count disagrees with world layout");
+        }
         ensure_count_bound(
             "registry.entries",
             state.registry.entries.len(),
@@ -1916,11 +1985,22 @@ impl WorldState {
             .collect::<Result<Vec<_>, WorldCheckpointError>>()?;
         ordered.sort_unstable_by_key(|(uid, _)| *uid);
 
+        let layout = self.io_layout();
+        let signals = if layout.bands > 1 {
+            ordered
+                .iter()
+                .map(|&(_, id)| self.extra_signals(id))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let agents = ordered
             .into_iter()
             .map(|(uid, id)| self.capture_checkpoint_agent(uid, id))
             .collect::<Result<Vec<_>, _>>()?;
         let state = WorldCheckpointStateV1 {
+            layout,
+            signals,
             source_digest,
             config,
             tick: self.tick,
@@ -1992,6 +2072,15 @@ impl WorldState {
             checkpoint.validate_standalone_restore()?;
         }
         let state = &checkpoint.state;
+        if brain_registry.io_layout() != state.layout
+            || (state.layout.bands > 1
+                && brain_registry.entries.values().any(|e| e.spawner.is_some()))
+        {
+            return Err(WorldCheckpointError::RegistryMismatch {
+                detail: "checkpoint and prepared registry require matching protocol layouts"
+                    .to_owned(),
+            });
+        }
         let prepared_registry = brain_registry.checkpoint_v1();
         if prepared_registry != state.registry {
             return Err(WorldCheckpointError::RegistryMismatch {
@@ -2022,7 +2111,7 @@ impl WorldState {
         construction_config.world_height = construction_config.food_cell_size;
         construction_config.history_capacity = 1;
         construction_config.rng_seed = Some(0);
-        let mut restored = Self::build(construction_config)?;
+        let mut restored = Self::build(construction_config, brain_registry)?;
         restored.config.clone_from(&state.config);
         restored.tick = state.tick;
         restored.epoch = state.epoch;
@@ -2042,13 +2131,12 @@ impl WorldState {
         restored.food_profiles = FoodCellProfile::compute(&restored.config, &restored.terrain);
         restored.food_scratch = vec![0.0; restored.food.cells().len()];
         restored.cadence = TickCadence::from_config(&restored.config);
-        restored.brain_registry = brain_registry;
         restored.agents = AgentArena::with_capacity(state.agents.len());
         restored.identities = AgentMap::new();
         restored.agent_rng_counters = AgentMap::new();
         restored.runtime = AgentMap::new();
 
-        for saved in &state.agents {
+        for (index, saved) in state.agents.iter().enumerate() {
             let brain = match &saved.brain {
                 AgentBrainCheckpointV1::Unbound => BrainBinding::Unbound,
                 AgentBrainCheckpointV1::Protocol {
@@ -2088,6 +2176,9 @@ impl WorldState {
             restored.identities.insert(id, saved.identity);
             restored.agent_rng_counters.insert(id, saved.rng_counters);
             restored.runtime.insert(id, runtime);
+            if let Some(row) = state.signals.get(index) {
+                restored.signals.insert(id, Box::new(*row));
+            }
         }
         restored.agent_execution_order_canonical = true;
         restored.active_effects = state
@@ -5179,6 +5270,35 @@ mod tests {
                 .world_digest_v1()
                 .expect("restored continuation digest"),
         );
+    }
+
+    #[test]
+    fn multiband_checkpoint_rejects_invalid_suffix_even_with_a_fresh_hash() {
+        let mut world = WorldState::with_signal_bands(
+            ScriptBotsConfig {
+                persistence_interval: 0,
+                rng_seed: Some(710),
+                closed: true,
+                ..ScriptBotsConfig::default()
+            },
+            3,
+        )
+        .unwrap();
+        world.try_spawn_agent(AgentData::default()).unwrap();
+        let cut = world.checkpoint_v1().unwrap();
+        let bytes = cut.encode().unwrap();
+        let mut wire: WorldCheckpointWireV1 = postcard::from_bytes(&bytes).unwrap();
+        let prefix = postcard::to_allocvec(&cut.state).unwrap().len();
+        assert_eq!(wire.payload[prefix], 3);
+        for bands in [0, 1, 9] {
+            wire.payload[prefix] = bands;
+            wire.payload_blake3 = *blake3::hash(&wire.payload).as_bytes();
+            assert!(WorldCheckpointV1::decode(&postcard::to_allocvec(&wire).unwrap()).is_err());
+        }
+        wire.payload[prefix] = 3;
+        wire.payload[prefix + 1..prefix + 5].copy_from_slice(&f32::NAN.to_le_bytes());
+        wire.payload_blake3 = *blake3::hash(&wire.payload).as_bytes();
+        assert!(WorldCheckpointV1::decode(&postcard::to_allocvec(&wire).unwrap()).is_err());
     }
 
     #[test]
