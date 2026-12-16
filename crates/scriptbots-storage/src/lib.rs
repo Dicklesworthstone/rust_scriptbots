@@ -4824,14 +4824,6 @@ pub struct IslandNarrativeInputPageV1 {
 /// Storage error wrapper.
 #[derive(Debug, Error)]
 pub enum StorageError {
-    /// A reader requested a run that the database does not contain.
-    #[error("run {0} does not exist")]
-    RunNotFound(RunId),
-
-    /// A reader must choose a run when a database contains more than one.
-    #[error("database contains multiple runs; select one with open_for_run")]
-    RunSelectionRequired,
-
     /// A checkpoint would exceed retention limits; existing checkpoints remain intact.
     #[error(
         "checkpoint retention exhausted for {scope}: retained {count} rows / {bytes} bytes, requested {requested_bytes} bytes, limits {max_count} rows / {max_bytes} bytes; existing checkpoints are preserved"
