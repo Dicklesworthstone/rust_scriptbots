@@ -7637,6 +7637,7 @@ impl WorldSnapshot {
         let ages = columns.ages();
         let headings = columns.headings();
         let spikes = columns.spike_lengths();
+        let boosts = columns.boosts();
         let generations = columns.generations();
         let runtime = world.runtime();
         let spike_limits = scriptbots_core::solid_spike_tip_limits(
