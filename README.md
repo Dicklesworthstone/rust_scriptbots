@@ -26,8 +26,8 @@ the completed tick. For the Bevy window, use FastMCP's `set_native_view` with
 `fast_forward: true` or `false`. `get_native_view` reports the applied mode.
 
 Open **Lab › Presets** in the browser or **Presets** in the Bevy dock to
-continue an evolved population. Closed Basin and Closed Meadow restart at
-ticks 1,000,000 and 350,000. The two-sided hunt opens following hunter 24631
+continue an evolved population. Both offer Deep Meadow and Closed Meadow.
+Bevy also offers the two-sided hunt, which opens following hunter 24631
 at tick 400,574. Step through 400,594 and 400,602 to see the two strikes.
 Bevy opens presets in new paused windows. The browser can also save a paused
 world as a named local preset. To open a portable scientific world cut from a
@@ -1217,7 +1217,7 @@ The [headless C++ probe](scripts/legacy_mechanics_probe.cpp) compiles the preser
 | Population and food | The periodic-only Rust fixture refilled one empty cell to 0.5 on tick 15, as in C++. | Rust also supports continuous growth and a configurable population floor, which defaults to zero in the core. The C++ open world adds a creature when it drops below 70. |
 | Reproduction | Both MLPs carried the parent genome at zero mutation, changed it at nonzero mutation, and advanced the offspring generation. | Rust produces one offspring and can use a second parent. The original produced two asexual offspring even with a neighbor present. |
 
-- **Launch ecology:** native graphical launches without `--scenario` (`scriptbots-app-default-v4` / `-layered-v4`) use the reproduction and resource rules from [Evolution Meadow](scenarios/evolution_meadow_v1.scenario.toml) with the native spread founder recipe. The browser starts from the evolved Closed Basin checkpoint. Scenario-free headless launches keep the recorded v2 recipe and explicit scenarios supply their own configuration. The library defaults and the Timed Meadow control still use time-funded births. Their historical trajectories and the change in graphical defaults are tracked in `bd-lmk6`.
+- **Launch ecology** — Native graphical launches without `--scenario` (`scriptbots-app-default-v4` / `-layered-v4`) use the reproduction and resource rules from [Evolution Meadow](scenarios/evolution_meadow_v1.scenario.toml) with the native spread founder recipe. The [browser](web/README.md) opens **Evolved Meadow · Long run** at tick 31,750,000 on the full field. Scenario-free headless launches keep the recorded v2 recipe and explicit scenarios supply their own configuration. The library defaults and the Timed Meadow control still use time-funded births. Their historical trajectories and the change in graphical defaults are tracked in `bd-lmk6`.
 
 - **Explicit food-funded experiment:** select `--scenario scenarios/food_funded_meadow_v1.scenario.toml` to make both reproduction rates exactly zero. Grazing and spiked-carcass rewards must earn the seven progress units required for a birth; elapsed ticks contribute nothing. This closed scenario has no population-floor or scheduled injections, no random food respawn, regrowth `0.0005`, and a parent debit equal to the child's `0.25` starting energy. Its declared 10,000-tick envelope across seeds 11/42/137 is an acceptance study awaiting execution, permits extinction, and makes no equilibrium claim. Five production core tests cover earned births, food-free waiting, carcass eligibility, newborn reset, separate injection accounting and unchanged timed arithmetic. Custom configurations must set both diet rates to zero or both positive; mixed zero/positive pairs are rejected. Existing defaults and the original meadow remain unchanged.
 
@@ -4022,6 +4022,58 @@ Helpful docs:
   - `Cross-Origin-Embedder-Policy: require-corp`
 - Local dev: serve with a static server that sets these headers (or use a service worker). For now, single-thread builds avoid the requirement.
 - DSR: the pinned `rust_scriptbots` profile builds the WASM package and runs its browser parity checks; hosted workflow runs are not accepted as evidence.
+
+### Measuring the historical WASM dependency change
+
+The [bundle comparison](ci/wasm_bundle_delta.py) measures the change from
+`6659e6e1` to `0493a133` (`bd-2z0.12.7`). Both builds use the original locked
+workspace, the July 9, 2026 Rust nightly with the WASM target, wasm-pack 0.14.0,
+wasm-bindgen 0.2.126 and Binaryen 123. The script checks both Git archive hashes
+and every extracted source file before and after building. It runs the release
+optimizer explicitly with the flags from the historical web crate.
+
+The two HTTP responses together (optimized WASM and its JavaScript module)
+measured as follows using Apple gzip 487.0.1 and Brotli 1.2.1.
+
+| Encoding | Before (bytes) | After (bytes) | Bytes saved | Reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Uncompressed | 500,868 | 442,347 | 58,521 | 11.68% |
+| gzip -9 | 195,876 | 173,501 | 22,375 | 11.42% |
+| Brotli -q 11 | 157,188 | 140,049 | 17,139 | 10.90% |
+
+The JavaScript was byte-identical. The locked WASM dependency trees contained
+69 and 61 distinct package names. The historical 63 → 54 count omitted seven
+shared packages from the `blake3` branch and counted `safe_arch` as removed.
+In `wide` 1.5.0 that dependency is specific to x86 and x86_64. Neither WASM
+tree contained it. The repair removed the other eight audited packages.
+
+Use a DSR quality profile with a fresh external directory in `PROOF` and a
+Linux RCH worker with those tools, rustup, Python 3.12 or newer, `CARGO_HOME` and
+`RUSTUP_HOME`. The controller needs Python, gzip and Brotli. Run the following
+as one required check from the repository root.
+
+```bash
+set -euo pipefail
+python3 -B ci/wasm_bundle_delta.py stage "$PROOF/inputs"
+mkdir "$PROOF/results"
+(
+  cd "$PROOF/inputs"
+  RCH_CANONICAL_PROJECT_ROOT="$PROOF" RCH_BUILD_SLOTS=1 RCH_REQUIRE_REMOTE=1 \
+    rch exec --require-remote --job --result-dir evidence --result-dest "$PROOF/results" \
+    -- python3 wasm_bundle_delta.py build evidence
+)
+export SCRIPTBOTS_WASM_PROOF="$PROOF/results/evidence"
+python3 -B ci/wasm_bundle_delta.py report "$SCRIPTBOTS_WASM_PROOF"
+python3 -B ci/test_wasm_bundle_delta.py
+python3 -B ci/wasm_bundle_delta.py verify "$SCRIPTBOTS_WASM_PROOF"
+```
+
+Keep `comparison.json`, its two sibling build directories and the DSR logs
+together. The download total adds the separately encoded JavaScript and optimized
+WASM responses. The raw Cargo module is reported separately. Negative deltas
+mean smaller files. These figures measure file sizes only. For the separate
+browser parity investigation see [the original failing comparison](https://github.com/Dicklesworthstone/rust_scriptbots/commit/a4c632509fe01ffb27136e42ed4446d4fb8fc732)
+and [the RNG repair evidence](https://github.com/Dicklesworthstone/rust_scriptbots/commit/f577175d2ff486f62571dfb8da599ece8cdbb5dc).
 
 ## Licensing
 
