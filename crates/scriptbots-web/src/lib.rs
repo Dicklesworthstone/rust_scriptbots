@@ -1681,16 +1681,27 @@ impl Simulation {
             .command_status(admitted.command_id())
             .context("browser host command status is unavailable")?
             .context("admitted browser host command has no status")?;
+        self.require_fresh_control(&status, expected)?;
+        Ok(status)
+    }
+
+    fn require_fresh_control(
+        &self,
+        status: &CommandStatus,
+        expected: scriptbots_runtime::ControlRevision,
+    ) -> Result<()> {
+        let ApplicationState::Applied(applied) = status.application() else {
+            anyhow::bail!("browser host command did not apply: {status:?}");
+        };
+        // An unrelated command can advance the snapshot while this id returns
+        // a retained receipt. Both must identify the requested boundary.
         ensure!(
-            matches!(status.application(), ApplicationState::Applied { .. }),
-            "browser host command did not apply: {status:?}"
-        );
-        ensure!(
-            self.core.latest_snapshot().revisions.control == expected,
-            "browser command {} did not apply a fresh control revision after {before:?}",
+            applied.revisions.control == expected
+                && self.core.latest_snapshot().revisions.control == expected,
+            "browser command {} did not apply a fresh control revision (expected {expected:?})",
             status.command_id()
         );
-        Ok(status)
+        Ok(())
     }
 }
 
@@ -5501,22 +5512,60 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn browser_checkpoint_replayed_pause_receipt_cannot_claim_a_fresh_pause() {
+        use scriptbots_runtime::{HostAccessError, NullFrontendSubmissionError};
+
         let mut original = checkpoint_world(None, SeedStrategy::None);
-        original.set_speed(0.0).unwrap();
+        let initial = original.core.latest_snapshot().revisions.control;
+        let pause = original.set_speed(0.0).unwrap();
         original.tick(2).unwrap();
         original.set_speed(2.0).unwrap();
         let mut restored = Simulation::from_checkpoint(&original.checkpoint().unwrap()).unwrap();
-        // Deliberately reuse the source frontend's namespace. Command one is
-        // an old, successfully applied pause, while the restored owner runs.
-        restored.controls = NullFrontend::new(restored.core.local_port(), 1);
+        let before = restored.core.latest_snapshot().revisions.control;
         let digest = restored.core.scientific_digest_v1().unwrap();
+
+        // Reusing the old id with today's revision changes the envelope.
+        // The owner must reject that collision before it can drive the world.
+        let fresh = std::mem::replace(
+            &mut restored.controls,
+            NullFrontend::new(restored.core.local_port(), 1),
+        );
         let error = restored.set_speed(0.0).unwrap_err();
-        assert!(error.to_string().contains("fresh control revision"));
+        let Some(NullFrontendSubmissionError::HostAccess {
+            envelope,
+            source: HostAccessError::CommandIdCollision { command_id },
+        }) = error.downcast_ref::<NullFrontendSubmissionError>()
+        else {
+            panic!("expected a command id collision, got {error:#}");
+        };
+        assert_eq!(*command_id, pause.command_id());
+        assert_eq!(envelope.expected_control_revision, Some(before));
+        assert_eq!(restored.core.latest_snapshot().revisions.control, before);
         assert!(!restored.core.latest_snapshot().playback.paused);
         assert_eq!(
             restored.core.latest_snapshot().playback.speed_multiplier,
             2.0
         );
+
+        // Retry the exact original envelope. It returns the old application
+        // even when a different command has advanced the snapshot by one.
+        restored.controls = fresh;
+        let expected = before.checked_next().unwrap();
+        restored.set_speed(3.0).unwrap();
+        assert_eq!(restored.core.latest_snapshot().revisions.control, expected);
+        let retry = envelope
+            .as_ref()
+            .clone()
+            .expecting_control_revision(initial);
+        let replay = restored.controls.submit_envelope(retry).unwrap();
+        assert_eq!(replay.application(), pause.application());
+        let error = restored
+            .require_fresh_control(&replay, expected)
+            .unwrap_err();
+        assert!(error.to_string().contains("fresh control revision"));
+        assert!(!restored.core.latest_snapshot().playback.paused);
+        assert_eq!(restored.core.latest_snapshot().revisions.control, expected);
+        restored.set_speed(0.0).unwrap();
+        assert!(restored.core.latest_snapshot().playback.paused);
         assert_eq!(restored.core.scientific_digest_v1().unwrap(), digest);
     }
 
