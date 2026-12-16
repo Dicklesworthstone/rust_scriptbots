@@ -1954,14 +1954,25 @@ qualification and the original long-running storage reproductions remain open.
 **Observed communication (2026-11-22):**
 [Currently In Progress — Codex; scoped contribution to `bd-16g.7`]
 
-[Currently In Progress] `bd-16g.7.1` — DarkLion is connecting variable-width
-signaling to world sensing and brain evaluation while preserving the original
-single-band trajectory.
-
 Align the communication analysis with the exact emitter snapshot consumed by
 sensing, including initial founders and population changes, and preserve truthful
-sample windows across checkpoint continuation and measurement re-enablement. The
-separate multiband protocol and behavioral-emergence acceptance remain open.
+sample windows across checkpoint continuation and measurement re-enablement.
+
+**Multiband communication (2026-12-16, `bd-16g.7.1`)**
+[Implemented and tested — DarkLion]
+
+- Use `evolve --brain mlp --signal-bands 3` to run a three-band world.
+  Layout v2 supports two through eight bands. Checkpoint codec 10 preserves the
+  layout and pending emissions. Incompatible families fail at registration.
+- Keep output 7 and hearing input 18 on band zero. Append all extra channels,
+  accumulate them in source order and shuffle complete receiver rows together.
+  Input 9 still measures movement noise.
+- Compare the default layout against `fe43ac9a` at seed 4242 and tick 10,000.
+  All characterization fields, six RNG probes and the hash of the 116,294-byte
+  checkpoint matched. The MLP test also verifies exact continuation for eight
+  ticks after restoring a three-band world.
+- The communication summary measures band zero. Testing whether selection
+  produces useful signals remains open under `bd-16g.7.3`.
 
 **Browser host authority and recovery conflicts (2026-11-22):**
 [Implemented and independently reviewed; Node checks passed, browser execution
