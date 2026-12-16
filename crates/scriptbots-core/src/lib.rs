@@ -24866,12 +24866,13 @@ impl WorldState {
                 (sensors, accumulator.saturations)
             });
 
-        // Keep the scalar GPU/CPU contract intact. Visit the same buckets for appended
-        // bands only. Positive fixed-point terms give identical sums in any bucket order.
+        // Preserve the scalar GPU/CPU contract. Appended channels visit the same
+        // neighborhood, but spatial buckets are not globally ordered by agent.
+        // Reuse one scratch vector per chunk and order just the in-range sources.
         let mut heard = if bands > 1 {
-            collect_handles!(handles, |idx, _handle| {
+            let receive = |sources: &mut Vec<(usize, f32)>, idx: usize| {
+                sources.clear();
                 let position = positions[idx];
-                let mut totals = [0_i64; channels::EXTRA_BANDS];
                 index.visit_neighbor_buckets(idx, radius, &mut |indices| {
                     for &other in indices {
                         if other == idx {
@@ -24884,17 +24885,39 @@ impl WorldState {
                         else {
                             continue;
                         };
-                        let row = &emitters[other * bands + 1..(other + 1) * bands];
-                        for (total, level) in totals.iter_mut().zip(row) {
-                            *total = total
-                                .saturating_add(sense_fixed::to_fixed(factor * level))
-                                .min(sense_fixed::ACCUM_CEILING);
-                        }
+                        sources.push((other, factor));
                     }
                 });
+                sources.sort_unstable_by_key(|&(other, _)| other);
+                let mut totals = [0_i64; channels::EXTRA_BANDS];
+                for &(other, factor) in sources.iter() {
+                    let row = &emitters[other * bands + 1..(other + 1) * bands];
+                    for (total, level) in totals.iter_mut().zip(row) {
+                        *total = total
+                            .saturating_add(sense_fixed::to_fixed(factor * level))
+                            .min(sense_fixed::ACCUM_CEILING);
+                    }
+                }
                 totals
                     .map(|sum| clamp01(sense_fixed::from_fixed(sum) * trait_modifiers[idx].hearing))
-            })
+            };
+            #[cfg(feature = "parallel")]
+            {
+                use rayon::prelude::IntoParallelIterator as _;
+
+                (0..agent_count)
+                    .into_par_iter()
+                    .with_min_len(par_min_split())
+                    .map_init(Vec::new, receive)
+                    .collect::<Vec<_>>()
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                let mut sources = Vec::new();
+                (0..agent_count)
+                    .map(|idx| receive(&mut sources, idx))
+                    .collect::<Vec<_>>()
+            }
         } else {
             Vec::new()
         };
@@ -43602,6 +43625,70 @@ reproduction_child_energy = 0.25
             world.agent_runtime(fast_agent).unwrap().food_delta > 0.0,
             "when gate is disabled, fast agent still feeds"
         );
+    }
+
+    #[test]
+    fn multiband_scramble_moves_complete_receiver_rows_without_extra_draws() {
+        fn setup(bands: u8, scramble: bool) -> WorldState {
+            let mut config = quiet_trace_config(0x5343_5241_4d42, 0);
+            config.sense_radius = 40.0;
+            config.communication_scramble = scramble;
+            config.communication_scramble_seed = Some(0xDEAD_BEEF_CAFE);
+            let mut world = WorldState::with_signal_bands(config, bands).unwrap();
+            // Different spatial and insertion orders, including a pair across the seam.
+            for (x, level) in [(90.0, 0.125), (45.0, 0.25), (60.0, 0.375), (5.0, 0.5)] {
+                let id = world.spawn_agent(AgentData {
+                    position: Position::new(x, 50.0),
+                    ..AgentData::default()
+                });
+                let runtime = world.agent_runtime_mut(id).unwrap();
+                runtime.sound_multiplier = level;
+                runtime.trait_modifiers.hearing = 1.0;
+                if bands > 1 {
+                    let mut row = channels::ExtraSignals::default();
+                    row.emitted[..2].copy_from_slice(&[0.625 - level, level * 0.5]);
+                    world.signals.insert(id, Box::new(row));
+                }
+            }
+            world
+        }
+
+        let rows = |world: &WorldState| {
+            world
+                .agents()
+                .iter_handles()
+                .map(|id| [0, 1, 2].map(|band| world.agent_signal(id, band).unwrap().0.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let mut control = setup(3, false);
+        control.stage_sense();
+        let original = rows(&control);
+        let mut expected = original.clone();
+        expected.sort_unstable();
+        assert!(expected.windows(2).all(|pair| pair[0][0] != pair[1][0]));
+
+        let mut scalar = setup(1, true);
+        let mut extended = setup(3, true);
+        let mut changed = false;
+        for _ in 0..8 {
+            scalar.stage_sense();
+            extended.stage_sense();
+            assert_eq!(
+                scalar.communication_scramble_stream().unwrap().checkpoint(),
+                extended
+                    .communication_scramble_stream()
+                    .unwrap()
+                    .checkpoint()
+            );
+            let mut actual = rows(&extended);
+            changed |= actual != original;
+            for (id, row) in scalar.agents().iter_handles().zip(&actual) {
+                assert_eq!(row[0], scalar.agent_signal(id, 0).unwrap().0.to_bits());
+            }
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+        assert!(changed, "scrambling must move distinct receiver rows");
     }
 
     #[test]
