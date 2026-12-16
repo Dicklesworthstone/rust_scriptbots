@@ -17,6 +17,81 @@ use scriptbots_core::{
 };
 use serde::Serialize;
 
+/// Recorded from fe43ac9a before multiband dispatch, using the default features.
+/// Probe each stream only after saving the world so the probe cannot alter the wire.
+#[test]
+fn single_band_preserves_legacy_trajectory_and_checkpoint_at_tick_10000() {
+    let mut world = WorldState::new(ScriptBotsConfig {
+        rng_seed: Some(4242),
+        world_width: 240,
+        world_height: 240,
+        food_cell_size: 20,
+        population_minimum: 4,
+        reproduction_attempt_chance: 0.0,
+        persistence_interval: 0,
+        ..ScriptBotsConfig::default()
+    })
+    .expect("legacy world");
+    assert_eq!(world.io_layout(), scriptbots_core::WorldIoLayout::DEFAULT);
+    let key = world
+        .register_brain_family(
+            "mlp",
+            Box::new(scriptbots_brain::mlp::MlpBrainFamily::new()),
+        )
+        .expect("scalar MLP family");
+    for x in [30.0, 80.0, 130.0, 180.0] {
+        let id = world
+            .try_spawn_agent(AgentData {
+                position: scriptbots_core::Position::new(x, 50.0),
+                ..AgentData::default()
+            })
+            .expect("founder");
+        assert!(world.bind_agent_brain(id, key).expect("bind MLP"));
+    }
+    for _ in 0..10_000 {
+        world.step().expect("legacy advance");
+    }
+    assert_eq!(world.agent_count(), 11);
+    assert_eq!(
+        world
+            .characterization_digest_v0()
+            .expect("characterization"),
+        scriptbots_core::CharacterizationDigestV0 {
+            schema: "scriptbots.world.characterization.v0.1".to_owned(),
+            algorithm: "fnv1a64-v0".to_owned(),
+            tick: scriptbots_core::Tick(10_000),
+            overall: "4b87a71f1f4b65b1".to_owned(),
+            agents: "af7b1f47447e50ff".to_owned(),
+            food: "b9a710cd261d755a".to_owned(),
+            terrain: "e1b9df0dbf6e4f8e".to_owned(),
+            hydrology: None,
+            rng_probe: "ecc6024470621c2d".to_owned(),
+            brain_registry: "cf688bb4897841ad".to_owned(),
+        }
+    );
+    let bytes = world
+        .checkpoint_v1()
+        .expect("checkpoint")
+        .encode()
+        .expect("checkpoint bytes");
+    assert_eq!(bytes.len(), 116_294);
+    assert_eq!(
+        blake3::hash(&bytes).to_hex().as_str(),
+        "01a4c107cd4e4e9068d67b375aab44e8e9208b5dc4979a3c1d2861c72dc7750e"
+    );
+    assert_eq!(
+        RngDomain::ALL.map(|domain| world.rng(domain).expect("domain").next_u64()),
+        [
+            3_125_719_390_791_269_502,
+            10_294_957_039_481_082_660,
+            7_603_960_980_067_823_258,
+            2_623_043_392_320_968_845,
+            15_220_036_137_000_095_464,
+            10_810_417_113_540_555_111,
+        ]
+    );
+}
+
 /// A world whose agents all carry an MLP brain built from `brain_seed`.
 ///
 /// The registered factory deliberately IGNORES the world's RNG and seeds from a fixed value, so

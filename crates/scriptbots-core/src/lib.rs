@@ -2848,6 +2848,7 @@ pub struct BrainRegistry {
 impl std::fmt::Debug for BrainRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrainRegistry")
+            .field("layout", &self.layout)
             .field("next_key", &self.next_key)
             .field("entry_count", &self.entries.len())
             .finish()
@@ -24867,9 +24868,8 @@ impl WorldState {
 
         // Keep the scalar GPU/CPU contract intact. Visit the same buckets for appended
         // bands only. Positive fixed-point terms give identical sums in any bucket order.
-        let mut heard = Vec::new();
-        if bands > 1 {
-            heard = collect_handles!(handles, |idx, _handle| {
+        let mut heard = if bands > 1 {
+            collect_handles!(handles, |idx, _handle| {
                 let position = positions[idx];
                 let mut totals = [0_i64; channels::EXTRA_BANDS];
                 index.visit_neighbor_buckets(idx, radius, &mut |indices| {
@@ -24894,8 +24894,10 @@ impl WorldState {
                 });
                 totals
                     .map(|sum| clamp01(sense_fixed::from_fixed(sum) * trait_modifiers[idx].hearing))
-            });
-        }
+            })
+        } else {
+            Vec::new()
+        };
 
         if let Some(ref mut scramble_rng) = self.communication_scramble_stream {
             let n = sensor_results.len();
