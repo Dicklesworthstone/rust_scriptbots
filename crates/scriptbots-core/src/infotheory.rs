@@ -458,13 +458,33 @@ pub struct CommunicationStudyReport {
     pub behavioral_effect_delta: f64,
 }
 
-/// Evaluates study emergence against the three pre-registered criteria.
+/// Invalid measurements cannot establish either a positive or a negative result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CommunicationEvidenceError {
+    /// The measurements cannot be attributed to an experiment.
+    #[error("the study requires a scenario and configuration digest")]
+    MissingIdentity,
+    /// The reported signal arm cannot have used the registered channel layout.
+    #[error("the study requires the registered three-band signal layout")]
+    WrongSignalLayout,
+    /// A significance estimate lies outside the probability domain.
+    #[error("the signal and scrambled p-values must both be in [0, 1]")]
+    InvalidProbability,
+    /// The conditioning contrast is undefined or infinite.
+    #[error("the behavioral conditioning effect must be finite")]
+    NonFiniteEffect,
+}
+
+/// Evaluate supplied estimates against the three pre-registered criteria.
+/// This does not establish that the complete study matrix was executed.
 ///
-/// Anti-p-hacking rule: Returns `EmergenceVerdict::Positive` IF AND ONLY IF:
+/// # Errors
+/// Reject missing provenance, an incompatible signal arm or invalid estimates.
+///
+/// For valid inputs, returns `EmergenceVerdict::Positive` if and only if:
 /// 1) `signal_mi_p_value < 0.01`
 /// 2) `scrambled_mi_p_value >= 0.05`
 /// 3) `behavioral_conditioning_delta > 0.05`
-#[must_use]
 pub fn evaluate_study_emergence(
     signal_mi_p_value: f64,
     scrambled_mi_p_value: f64,
@@ -473,7 +493,21 @@ pub fn evaluate_study_emergence(
     config_digest: &str,
     io_layout_version: u16,
     bands: u8,
-) -> CommunicationStudyReport {
+) -> Result<CommunicationStudyReport, CommunicationEvidenceError> {
+    if scenario_id.trim().is_empty() || config_digest.trim().is_empty() {
+        return Err(CommunicationEvidenceError::MissingIdentity);
+    }
+    if bands != CommunicationStudyArm::Signal.expected_bands()
+        || !crate::WorldIoLayout::new(bands).is_ok_and(|layout| layout.version == io_layout_version)
+    {
+        return Err(CommunicationEvidenceError::WrongSignalLayout);
+    }
+    if !(0.0..=1.0).contains(&signal_mi_p_value) || !(0.0..=1.0).contains(&scrambled_mi_p_value) {
+        return Err(CommunicationEvidenceError::InvalidProbability);
+    }
+    if !behavioral_conditioning_delta.is_finite() {
+        return Err(CommunicationEvidenceError::NonFiniteEffect);
+    }
     let criterion_1 = signal_mi_p_value < 0.01;
     let criterion_2 = scrambled_mi_p_value >= 0.05;
     let criterion_3 = behavioral_conditioning_delta > 0.05;
@@ -484,7 +518,7 @@ pub fn evaluate_study_emergence(
         EmergenceVerdict::Negative
     };
 
-    CommunicationStudyReport {
+    Ok(CommunicationStudyReport {
         scenario_id: scenario_id.to_owned(),
         config_digest: config_digest.to_owned(),
         io_layout_version,
@@ -496,7 +530,7 @@ pub fn evaluate_study_emergence(
         signal_arm_p_value: signal_mi_p_value,
         scrambled_arm_p_value: scrambled_mi_p_value,
         behavioral_effect_delta: behavioral_conditioning_delta,
-    }
+    })
 }
 
 /// Number of predeclared seeds in each communication-study arm.
@@ -525,7 +559,7 @@ impl CommunicationStudyArm {
 
     const fn expected_bands(self) -> u8 {
         match self {
-            Self::Legacy => 1,
+            Self::Legacy => crate::WorldIoLayout::DEFAULT.bands,
             Self::Signal | Self::ScrambledControl => 3,
         }
     }
@@ -562,8 +596,8 @@ impl CommunicationStudyPlan {
             scenario_id: scenario_id.into(),
             root_seeds,
             ticks_per_run: COMMUNICATION_STUDY_TICKS_PER_RUN,
-            legacy_bands: 1,
-            signal_bands: 3,
+            legacy_bands: CommunicationStudyArm::Legacy.expected_bands(),
+            signal_bands: CommunicationStudyArm::Signal.expected_bands(),
         };
         plan.validate()?;
         Ok(plan)
@@ -595,7 +629,9 @@ impl CommunicationStudyPlan {
                 actual: self.ticks_per_run,
             });
         }
-        if self.legacy_bands != 1 || self.signal_bands != 3 {
+        if self.legacy_bands != CommunicationStudyArm::Legacy.expected_bands()
+            || self.signal_bands != CommunicationStudyArm::Signal.expected_bands()
+        {
             return Err(CommunicationStudyMatrixError::PlanBandLayout {
                 legacy: self.legacy_bands,
                 signal: self.signal_bands,
@@ -732,6 +768,20 @@ pub enum CommunicationStudyMatrixError {
         /// Reported band count.
         actual: u8,
     },
+    /// The arm claims a version incompatible with its band count.
+    #[error(
+        "communication study arm {arm:?} seed {seed} used layout {actual}, expected {expected}"
+    )]
+    RunLayoutVersion {
+        /// Affected arm.
+        arm: CommunicationStudyArm,
+        /// Affected seed.
+        seed: u64,
+        /// Canonical protocol version for this arm.
+        expected: u16,
+        /// Reported protocol version.
+        actual: u16,
+    },
     /// A run omitted its config digest.
     #[error("communication study arm {arm:?} seed {seed} has an empty config digest")]
     EmptyConfigDigest {
@@ -794,12 +844,21 @@ pub fn validate_communication_study_matrix(
             });
         }
         let expected_bands = run.arm.expected_bands();
-        if run.bands != expected_bands {
-            return Err(CommunicationStudyMatrixError::RunBandCount {
+        let layout = crate::WorldIoLayout::new(run.bands)
+            .ok()
+            .filter(|layout| layout.bands == expected_bands)
+            .ok_or(CommunicationStudyMatrixError::RunBandCount {
                 arm: run.arm,
                 seed: run.root_seed,
                 expected: expected_bands,
                 actual: run.bands,
+            })?;
+        if run.io_layout_version != layout.version {
+            return Err(CommunicationStudyMatrixError::RunLayoutVersion {
+                arm: run.arm,
+                seed: run.root_seed,
+                expected: layout.version,
+                actual: run.io_layout_version,
             });
         }
         if run.config_digest.trim().is_empty() {
@@ -2591,7 +2650,7 @@ mod tests {
     fn test_anti_p_hacking_emergence_verdict() {
         // Positive case: all 3 criteria met
         let report_pos =
-            evaluate_study_emergence(0.005, 0.20, 0.12, "sentinel", "digest_123", 1, 3);
+            evaluate_study_emergence(0.005, 0.20, 0.12, "sentinel", "digest_123", 2, 3).unwrap();
         assert_eq!(report_pos.verdict, EmergenceVerdict::Positive);
         assert!(report_pos.criterion_1_signal_mi);
         assert!(report_pos.criterion_2_scrambled_null);
@@ -2599,16 +2658,57 @@ mod tests {
 
         // Negative case: Criterion 1 passes but Criterion 2 fails (scrambled arm ALSO shows low p-value)
         let report_neg2 =
-            evaluate_study_emergence(0.005, 0.01, 0.12, "sentinel", "digest_123", 1, 3);
+            evaluate_study_emergence(0.005, 0.01, 0.12, "sentinel", "digest_123", 2, 3).unwrap();
         assert_eq!(report_neg2.verdict, EmergenceVerdict::Negative);
         assert!(report_neg2.criterion_1_signal_mi);
         assert!(!report_neg2.criterion_2_scrambled_null);
 
         // Negative case: Criterion 3 fails (no behavioral effect)
         let report_neg3 =
-            evaluate_study_emergence(0.005, 0.20, 0.01, "sentinel", "digest_123", 1, 3);
+            evaluate_study_emergence(0.005, 0.20, 0.01, "sentinel", "digest_123", 2, 3).unwrap();
         assert_eq!(report_neg3.verdict, EmergenceVerdict::Negative);
         assert!(!report_neg3.criterion_3_behavioral_conditioning);
+    }
+
+    #[test]
+    fn multiband_verdict_distinguishes_invalid_evidence_from_negative_results() {
+        use CommunicationEvidenceError::{
+            InvalidProbability, MissingIdentity, NonFiniteEffect, WrongSignalLayout,
+        };
+        let evaluate = |signal, control, effect| {
+            evaluate_study_emergence(signal, control, effect, "sentinel", "digest", 2, 3)
+        };
+        for p in [-0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(evaluate(p, 0.2, 0.1), Err(InvalidProbability));
+            assert_eq!(evaluate(0.0, p, 0.1), Err(InvalidProbability));
+        }
+        for effect in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(evaluate(0.0, 0.2, effect), Err(NonFiniteEffect));
+        }
+        for (scenario, digest) in [(" ", "digest"), ("sentinel", "")] {
+            assert_eq!(
+                evaluate_study_emergence(0.0, 0.2, 0.1, scenario, digest, 2, 3),
+                Err(MissingIdentity)
+            );
+        }
+        for (version, bands) in [(1, 3), (1, 1), (2, 2), (2, 8)] {
+            assert_eq!(
+                evaluate_study_emergence(0.0, 0.2, 0.1, "sentinel", "digest", version, bands),
+                Err(WrongSignalLayout)
+            );
+        }
+        assert_eq!(
+            evaluate(0.0, 0.05, 0.1).unwrap().verdict,
+            EmergenceVerdict::Positive
+        );
+        assert_eq!(
+            evaluate(0.01, 1.0, 0.1).unwrap().verdict,
+            EmergenceVerdict::Negative
+        );
+        assert_eq!(
+            evaluate(0.0, 1.0, 0.05).unwrap().verdict,
+            EmergenceVerdict::Negative
+        );
     }
 
     fn study_plan() -> CommunicationStudyPlan {
@@ -2625,13 +2725,38 @@ mod tests {
                     root_seed,
                     completed_ticks: plan.ticks_per_run,
                     config_digest: format!("{arm:?}-{root_seed}"),
-                    io_layout_version: 2,
+                    io_layout_version: crate::WorldIoLayout::new(arm.expected_bands())
+                        .unwrap()
+                        .version,
                     bands: arm.expected_bands(),
                     build_identity: "source-abc123-toolchain-nightly".to_owned(),
                 });
             }
         }
         runs
+    }
+
+    #[test]
+    fn multiband_study_refuses_crossed_versions_even_with_correct_band_counts() {
+        let plan = study_plan();
+        for (arm, expected, actual) in [
+            (CommunicationStudyArm::Legacy, 1, 2),
+            (CommunicationStudyArm::Signal, 2, 1),
+            (CommunicationStudyArm::ScrambledControl, 2, 1),
+        ] {
+            let mut runs = complete_study_runs(&plan);
+            let run = runs.iter_mut().find(|run| run.arm == arm).unwrap();
+            run.io_layout_version = actual;
+            assert_eq!(
+                validate_communication_study_matrix(&plan, &runs),
+                Err(CommunicationStudyMatrixError::RunLayoutVersion {
+                    arm,
+                    seed: 100,
+                    expected,
+                    actual,
+                })
+            );
+        }
     }
 
     #[test]

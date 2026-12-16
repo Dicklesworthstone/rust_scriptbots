@@ -54341,6 +54341,52 @@ reproduction_child_energy = 0.25
     }
 
     #[test]
+    fn multiband_newborn_first_broadcast_inherits_only_band_zero() {
+        for bands in [1, 3] {
+            let mut world =
+                WorldState::with_signal_bands(protocol_reproduction_config(0.0), bands).unwrap();
+            let parent = world.spawn_agent(sample_agent(0));
+            let runtime = world.agent_runtime_mut(parent).unwrap();
+            runtime.energy = 1.0;
+            runtime.reproduction_counter = 1.0;
+            // Neither zero nor the founder default can stand in for this latch.
+            runtime.sound_multiplier = 0.375;
+            runtime.sound_output = 0.375;
+            if bands > 1 {
+                let mut row = channels::ExtraSignals::default();
+                row.emitted[..2].copy_from_slice(&[0.75, 0.25]);
+                world.signals.insert(parent, Box::new(row));
+            }
+
+            world.stage_reproduction().unwrap();
+            world.stage_spawn_commit(Tick(1)).unwrap();
+            assert_eq!(world.agent_count(), 2);
+            let child = world
+                .agents()
+                .iter_handles()
+                .find(|&id| id != parent)
+                .unwrap();
+            let newborn = world.agent_runtime(child).unwrap();
+            assert_eq!(newborn.sound_output.to_bits(), 0);
+            assert_eq!(newborn.sound_multiplier.to_bits(), 0.375_f32.to_bits());
+
+            world.stage_sense();
+            let width = usize::from(bands);
+            let emissions = world.work_signal_emitters();
+            assert_eq!(emissions.len(), 2 * width);
+            assert_eq!(world.work_handles.len(), 2);
+            for (id, row) in world.work_handles.iter().zip(emissions.chunks_exact(width)) {
+                let expected = if *id == parent {
+                    [0.375, 0.75, 0.25]
+                } else {
+                    [0.375, 0.0, 0.0]
+                };
+                assert_eq!(row, &expected[..width]);
+            }
+        }
+    }
+
+    #[test]
     // bd-tqpj: the spy-log mutex guard must stay held across this test's batch assertions; drop order is semantic.
     #[allow(clippy::significant_drop_tightening)]
     fn reproduction_spawns_child() {
