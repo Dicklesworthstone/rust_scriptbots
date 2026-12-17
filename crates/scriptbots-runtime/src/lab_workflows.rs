@@ -1987,8 +1987,15 @@ pub enum LabAction {
     CheckpointsPage(Option<String>),
     /// Select a retained cut.
     SelectCheckpoint(String),
-    /// Save the live source, or retry its latest unconfirmed save identity.
-    CreateCheckpoint,
+    /// Save or retry exactly as offered by the displayed control.
+    CreateCheckpoint {
+        /// Owner at paint time. A missing owner can never admit a save.
+        session_id: Option<HostSessionId>,
+        /// Detect duplicate clicks even after the previous save completes.
+        previous_request_id: Option<String>,
+        /// A confirmed receipt must not turn a queued retry into a new save.
+        retry: bool,
+    },
     /// Request a presentation-only reconstruction of the displayed cut.
     ReviewCheckpoint {
         /// Owner session at paint time.
@@ -3777,7 +3784,26 @@ impl LabWorkflows {
         })
     }
 
-    fn create_checkpoint(&mut self) {
+    /// Bind a button to this owner and its save history. Scientific ticks can
+    /// advance while the button is visible without invalidating its intent.
+    #[must_use]
+    pub fn checkpoint_save_action(&self) -> LabAction {
+        LabAction::CreateCheckpoint {
+            session_id: self.session,
+            previous_request_id: self
+                .latest_checkpoint_save
+                .as_ref()
+                .filter(|save| self.session == Some(save.session_id))
+                .map(|save| save.request_id.clone()),
+            retry: self.will_retry_checkpoint_save(),
+        }
+    }
+
+    fn create_checkpoint(&mut self, action: &LabAction) {
+        if *action != self.checkpoint_save_action() {
+            self.set_notice("The world or save changed. Check the current save and try again.");
+            return;
+        }
         if !self.can_create_checkpoint() {
             self.set_notice("Saving requires the Checkpoints panel, an identified live source, application services and a free worker slot.");
             return;
@@ -5368,7 +5394,7 @@ impl LabWorkflows {
             }
             action @ LabAction::ReviewCheckpoint { .. } => self.review_checkpoint(action),
             LabAction::ReviewEvent(event) => self.review_event(event),
-            LabAction::CreateCheckpoint => self.create_checkpoint(),
+            action @ LabAction::CreateCheckpoint { .. } => self.create_checkpoint(&action),
             LabAction::Refresh => {
                 if let Some(request) = self.refresh_request() {
                     self.start(request);
@@ -9982,7 +10008,7 @@ mod tests {
         state.synchronize(event.session_id, LabPanel::Narrative);
         state.select_event(Some((event, &record)));
         state.synchronize(event.session_id, LabPanel::Checkpoints);
-        state.dispatch(LabAction::CreateCheckpoint);
+        state.dispatch(state.checkpoint_save_action());
         observed_start.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(state.is_busy());
         state.select_event(None);
@@ -10739,20 +10765,21 @@ mod tests {
             })),
             ..LabWorkflows::default()
         };
-        state.dispatch(LabAction::CreateCheckpoint);
+        state.dispatch(state.checkpoint_save_action());
         assert!(
             !state.is_busy() && state.latest_checkpoint_save.is_none(),
             "an unidentified source cannot save"
         );
         let session = HostSessionId::new(7);
         state.synchronize(session, LabPanel::Experiments);
-        state.dispatch(LabAction::CreateCheckpoint);
+        state.dispatch(state.checkpoint_save_action());
         assert!(
             !state.is_busy(),
             "a stale checkpoint button cannot submit from another panel"
         );
         state.synchronize(session, LabPanel::Checkpoints);
-        state.dispatch(LabAction::CreateCheckpoint);
+        let first_click = state.checkpoint_save_action();
+        state.dispatch(first_click.clone());
         let original = observed_start.recv_timeout(Duration::from_secs(5)).unwrap();
         let original_id = state
             .latest_checkpoint_save
@@ -10767,7 +10794,7 @@ mod tests {
             LabCheckpointSaveState::Pending
         ));
         state.dispatch(LabAction::CancelRequest);
-        state.dispatch(LabAction::CreateCheckpoint);
+        state.dispatch(state.checkpoint_save_action());
         assert!(
             observed_start.try_recv().is_err(),
             "cancellation must not free the sole worker"
@@ -10785,8 +10812,16 @@ mod tests {
             state.selected_checkpoint.is_none(),
             "a discarded receipt cannot select a saved cut"
         );
+        let retry_click = state.checkpoint_save_action();
         state.synchronize(HostSessionId::new(8), LabPanel::Checkpoints);
         assert!(state.notice.as_deref().unwrap().contains("fresh identity"));
+        state.dispatch(retry_click.clone());
+        state.dispatch(first_click.clone());
+        assert!(
+            !state.is_busy(),
+            "old clicks cannot save a new owner's world"
+        );
+        assert!(observed_start.try_recv().is_err());
         state.synchronize(session, LabPanel::Checkpoints);
         assert!(state.will_retry_checkpoint_save());
         assert!(
@@ -10794,7 +10829,9 @@ mod tests {
             "reattaching the original source must not promise a fresh capture"
         );
 
-        state.dispatch(LabAction::CreateCheckpoint);
+        state.dispatch(first_click.clone());
+        assert!(!state.is_busy(), "a duplicate Save cannot submit a retry");
+        state.dispatch(state.checkpoint_save_action());
         let retry = observed_start.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(
             retry, original,
@@ -10812,7 +10849,7 @@ mod tests {
             panic!("a service error must retain a retryable save");
         };
         assert!(reason.chars().count() <= 2048);
-        state.dispatch(LabAction::CreateCheckpoint);
+        state.dispatch(state.checkpoint_save_action());
         let retry = observed_start.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(
             retry, original,
@@ -10830,7 +10867,14 @@ mod tests {
             Some(&saved_checkpoint())
         );
 
-        state.dispatch(LabAction::CreateCheckpoint);
+        state.dispatch(retry_click);
+        state.dispatch(first_click);
+        assert!(
+            !state.is_busy(),
+            "stale clicks cannot allocate another save"
+        );
+        assert!(observed_start.try_recv().is_err());
+        state.dispatch(state.checkpoint_save_action());
         let later = observed_start.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_ne!(
             later, original,
@@ -10852,7 +10896,7 @@ mod tests {
             "an old session's ambiguous result cannot lock out a newly attached owner"
         );
         assert!(!state.will_retry_checkpoint_save());
-        state.dispatch(LabAction::CreateCheckpoint);
+        state.dispatch(state.checkpoint_save_action());
         let new_source = observed_start.recv_timeout(Duration::from_secs(5)).unwrap();
         let LabWorkflowRequest::CreateCheckpoint {
             request_id,

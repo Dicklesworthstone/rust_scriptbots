@@ -367,6 +367,9 @@ impl LabPresentation {
         state: &mut SnapshotState,
         motion: &mut AgentMotionSettings,
     ) -> bool {
+        if self.source != Some(snapshot.session_id) {
+            return false;
+        }
         self.show_history(
             ReviewSource::Checkpoint(checkpoint_id),
             snapshot,
@@ -970,7 +973,7 @@ pub(super) fn update(
             PanelAction::Workflow(action) => {
                 // A row may have been painted before review/source changed.
                 // Never let that stale input capture the hidden live owner.
-                if action == LabAction::CreateCheckpoint
+                if matches!(&action, LabAction::CreateCheckpoint { .. })
                     && !presentation.checkpoint_source_is_live()
                 {
                     model.set_notice(
@@ -1004,7 +1007,7 @@ pub(super) fn update(
             rig.queue_fit(FitCommand::World);
         } else {
             model.set_notice(
-                "Checkpoint review failed: visual layers are incomplete; the displayed world is unchanged.",
+                "The world changed or the saved frame is incomplete. The displayed world is unchanged.",
             );
         }
     }
@@ -2567,7 +2570,7 @@ fn checkpoint_rows(
     };
     rows.push(PanelRow::workflow(
         label,
-        LabAction::CreateCheckpoint,
+        model.checkpoint_save_action(),
         presentation.checkpoint_source_is_live() && model.can_create_checkpoint(),
     ));
     rows.push(PanelRow::text(
@@ -3785,7 +3788,7 @@ mod tests {
         })
         .expect("small world");
         HostCore::new(
-            HostSessionId::new(717),
+            HostSessionId::new(71),
             world,
             HostCoreOptions {
                 capture_agent_visuals: true,
@@ -4154,6 +4157,16 @@ mod tests {
         assert!(presentation.source_changed);
         assert!(presentation.review.is_none());
         assert!(presentation.live.is_none());
+        let previous_motion = motion.enabled;
+        assert!(!presentation.show_checkpoint(
+            "late".into(),
+            &saved_snapshot(),
+            &mut state,
+            &mut motion
+        ));
+        assert_eq!(state.latest.as_ref().unwrap().tick, 1);
+        assert!(presentation.review.is_none() && presentation.live.is_none());
+        assert_eq!(motion.enabled, previous_motion);
     }
 
     #[test]
@@ -6167,7 +6180,7 @@ mod tests {
         model.checkpoints = Some(empty_checkpoint_page());
         let save_row = panel_rows(&model, &presentation)
             .into_iter()
-            .find(|row| row.action == Some(PanelAction::Workflow(LabAction::CreateCheckpoint)))
+            .find(|row| row.action == Some(PanelAction::Workflow(model.checkpoint_save_action())))
             .expect("visible save control");
         assert!(
             !save_row.enabled,
@@ -6307,6 +6320,7 @@ mod tests {
             },
         });
         presentation.return_live(&mut state, &mut motion);
+        let retry = model.checkpoint_save_action();
         let mut app = App::new();
         app.insert_non_send_resource(model)
             .insert_resource(presentation)
@@ -6318,7 +6332,7 @@ mod tests {
         app.world_mut().spawn((
             LabRow {
                 index: 0,
-                action: Some(PanelAction::Workflow(LabAction::CreateCheckpoint)),
+                action: Some(PanelAction::Workflow(retry)),
                 enabled: true,
             },
             Interaction::Pressed,
@@ -6359,10 +6373,13 @@ mod tests {
             ..default()
         };
         let rows = panel_rows(&model, &presentation);
-        assert!(
-            rows.iter()
-                .any(|row| row.enabled && row.text == "Retry previous checkpoint save")
-        );
+        let retry = rows
+            .iter()
+            .find(|row| row.enabled && row.text == "Retry previous checkpoint save")
+            .expect("same-source retry button");
+        let Some(PanelAction::Workflow(delayed_retry)) = retry.action.clone() else {
+            panic!("retry must retain the displayed request");
+        };
         assert!(
             rows.iter()
                 .any(|row| row.text.contains("Save not confirmed"))
@@ -6375,6 +6392,12 @@ mod tests {
         let next_session = HostSessionId::new(72);
         presentation.source = Some(next_session);
         model.synchronize(next_session, LabPanel::Checkpoints);
+        model.dispatch(delayed_retry);
+        assert!(!model.is_busy());
+        assert_eq!(
+            model.latest_checkpoint_save.as_ref().unwrap().request_id,
+            "request-1"
+        );
         let rows = panel_rows(&model, &presentation);
         assert!(
             rows.iter()

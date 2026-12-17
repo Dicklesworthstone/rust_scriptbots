@@ -8245,7 +8245,7 @@ pub mod renderer {
         #[test]
         fn native_lab_checkpoint_retry_preserves_the_real_cut_after_a_lost_receipt() {
             use scriptbots_runtime::lab_workflows::{
-                LabAction, LabCheckpointSaveState, LabPanel, LabWorkflowRequest, LabWorkflows,
+                LabCheckpointSaveState, LabPanel, LabWorkflowRequest, LabWorkflows,
             };
             use std::sync::{
                 Mutex,
@@ -8311,7 +8311,7 @@ pub mod renderer {
                 }
             }));
             model.synchronize(session_id, LabPanel::Checkpoints);
-            model.dispatch(LabAction::CreateCheckpoint);
+            model.dispatch(model.checkpoint_save_action());
             assert!(finish_native_lab_request(&mut model).is_none());
             assert!(model.will_retry_checkpoint_save());
             assert!(matches!(
@@ -8326,10 +8326,11 @@ pub mod renderer {
             assert_eq!(host.port.scientific_digest_v1().unwrap(), digest_before);
             assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &before));
 
+            let retry = model.checkpoint_save_action();
             host.wait_applied(&handle.step().unwrap());
             let live_after_step = handle.read_snapshot().unwrap();
             let digest_after_step = host.port.scientific_digest_v1().unwrap();
-            model.dispatch(LabAction::CreateCheckpoint);
+            model.dispatch(retry.clone());
             assert!(finish_native_lab_request(&mut model).is_none());
             let saved = model
                 .selected_checkpoint_metadata()
@@ -8363,7 +8364,10 @@ pub mod renderer {
             assert_eq!(reviewed_id, saved.checkpoint_id);
             assert_eq!(frame.world.tick, saved.tick);
             assert_eq!(frame.world.agents.len(), saved.agent_count);
-            model.dispatch(LabAction::CreateCheckpoint);
+            model.dispatch(retry);
+            assert!(!model.is_busy());
+            assert_eq!(handle.list_checkpoints(None, None).unwrap().total, 1);
+            model.dispatch(model.checkpoint_save_action());
             assert!(finish_native_lab_request(&mut model).is_none());
             assert_eq!(
                 model.selected_checkpoint_metadata().unwrap().tick,

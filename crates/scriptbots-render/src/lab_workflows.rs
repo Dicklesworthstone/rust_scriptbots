@@ -247,7 +247,7 @@ impl SimulationView {
                     }
                     LabGuideStep::Checkpoint => {
                         self.guide_navigate(DashboardTab::Checkpoints);
-                        self.lab_action(LabAction::CreateCheckpoint, cx);
+                        self.lab_action(self.lab_workflows.checkpoint_save_action(), cx);
                     }
                     LabGuideStep::Branch => {
                         self.guide_navigate(DashboardTab::Checkpoints);
@@ -652,7 +652,8 @@ impl SimulationView {
         self.synchronize_lab_source();
         // The World window can enter history after this button was painted.
         // Check its actual presentation, not the companion Lab's live cache.
-        if action == LabAction::CreateCheckpoint && !self.lab_world_is_live(cx) {
+        let creating_checkpoint = matches!(&action, LabAction::CreateCheckpoint { .. });
+        if creating_checkpoint && !self.lab_world_is_live(cx) {
             self.lab_workflows
                 .set_notice("Show the live World window before saving or retrying a checkpoint.");
             cx.notify();
@@ -670,7 +671,6 @@ impl SimulationView {
             self.timeline_cancelled
                 .store(false, AtomicOrdering::Release);
         }
-        let creating_checkpoint = action == LabAction::CreateCheckpoint;
         let previous_pending = self
             .lab_workflows
             .latest_checkpoint_save
@@ -1877,7 +1877,7 @@ impl SimulationView {
         };
         let mut section = div().flex().flex_col().gap_2()
             .child(self.lab_button(
-                "lab-save-checkpoint".into(), label.into(), LabAction::CreateCheckpoint,
+                "lab-save-checkpoint".into(), label.into(), state.checkpoint_save_action(),
                 live && state.can_create_checkpoint(), cx,
             ))
             .child(div().text_xs().child(
@@ -4893,6 +4893,8 @@ mod tests {
                     matches!(&save.state, LabCheckpointSaveState::Retryable { .. },)
                 })
         });
+        let delayed_retry =
+            context.update(|app| hud.read(app).lab_workflows.checkpoint_save_action());
         click(&mut lab, "lab-save-checkpoint");
         wait(&mut lab, &|state| {
             !state.is_busy()
@@ -4927,6 +4929,13 @@ mod tests {
                 state.selected_checkpoint_metadata().unwrap().checkpoint_id,
                 "created-live-cut"
             );
+        });
+        context.update(|app| {
+            hud.update(app, |view, cx| {
+                view.lab_action(delayed_retry, cx);
+                assert!(!view.lab_workflows.is_busy());
+                assert!(!view.lab_workflows.will_retry_checkpoint_save());
+            });
         });
         let original = context.update(|app| {
             hud.read(app)
@@ -5000,7 +5009,7 @@ mod tests {
         // Also exercise a stale enabled handler from the earlier live paint.
         context.update(|app| {
             hud.update(app, |view, cx| {
-                view.lab_action(LabAction::CreateCheckpoint, cx);
+                view.lab_action(view.lab_workflows.checkpoint_save_action(), cx);
                 assert!(
                     view.lab_workflows
                         .notice
@@ -5020,7 +5029,7 @@ mod tests {
                 view.playback.displaying_history = true;
             });
             hud.update(app, |view, cx| {
-                view.lab_action(LabAction::CreateCheckpoint, cx)
+                view.lab_action(view.lab_workflows.checkpoint_save_action(), cx)
             });
         });
         assert_eq!(
