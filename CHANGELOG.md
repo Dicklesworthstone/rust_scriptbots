@@ -16,6 +16,7 @@ Repository: <https://github.com/Dicklesworthstone/rust_scriptbots>
 - MLP creatures can hear and broadcast on up to eight independent bands. Try `scriptbots-app evolve --brain mlp --signal-bands 3` with a scenario, seed, tick count and output file. The default remains one band.
 
 ### Fixed
+- Both native Lab views let you reselect your latest save from another catalog page. Review shows the tick and population. Delayed Save, Retry and Review clicks can no longer switch to a different request or world.
 - The browser checks both the command receipt and the visible world before confirming a playback change. A retry of an old Pause command can no longer claim to have paused a running world.
 - Full-owner checkpoints preserve the pending founder genome declarations at tick zero, so fresh single-family and mixed-family browser worlds can be saved without advancing the simulation. Restoring the checkpoint retains the exact first recording batch.
 - Owner checkpoints preserve settled history and accounting while still refusing unresolved commands, replay anchors, persistence batches and later arrivals.

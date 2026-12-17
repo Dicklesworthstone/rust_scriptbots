@@ -1655,15 +1655,21 @@ refresh with the same verified generation preserves the report and current page.
 All comparisons use the existing verified-bundle service without changing the
 live simulation.
 
-The saved-checkpoint pane can **save the current live world**, list retained
-scientific cuts and reconstruct a selected cut for inspection. A completed save
-reports its exact checkpoint ID, tick and world digest and selects that saved cut
-for review, even when it is outside the current catalog page. Saving uses the
-existing owner service without advancing the simulation. If the result is
-uncertain, **Retry previous checkpoint save** retains the original request identity; a retry
-does not silently request a second cut. Return to live before starting a save
-from a historical view. **SAVED CHECKPOINT** and a return-live banner identify
-historical presentation while the independent live owner continues running.
+In **Saved checkpoints**, choose **Save live checkpoint** to capture the current
+world without advancing it. The receipt shows the checkpoint ID, tick and world
+digest. The Lab selects that checkpoint automatically. If you browse another
+checkpoint and the latest save is on a different page, **Select last save**
+brings it back. Check the tick and population on the **Review** button before
+opening the saved world.
+
+If a save goes unconfirmed, **Retry previous checkpoint save** asks for the
+original result even if the simulation has advanced. If the world switches or
+the original receipt arrives while you click, the Lab asks you to check the
+current save. A delayed retry cannot capture a second world. Review also
+checks the selected checkpoint against its stored metadata and artifact.
+
+Return to live before saving from a historical view. The **SAVED CHECKPOINT**
+banner marks a historical view. The live simulation continues independently.
 Live organism picking and simulation commands are disabled during review. Click
 the banner, choose **Return live**, or press Escape with the panel closed to
 restore the newest live publication. Review does not replace or rewind the owner.
