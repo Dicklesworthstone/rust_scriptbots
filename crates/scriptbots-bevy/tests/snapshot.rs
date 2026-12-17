@@ -59,6 +59,20 @@ fn bevy_scene_cpu_surrogate_raster_matches_semantic_golden() {
         agent_signal_pixels >= 1_000,
         "snapshot fixture rendered only {agent_signal_pixels} agent-signal pixels"
     );
+    // The aggregate count can pass with several missing creatures. Every
+    // injected center must change its own pixel before we compare or record.
+    let (width, height) = produced_img.dimensions();
+    for row in 1..=4 {
+        for column in 1..=4 {
+            let x = column * width / 5;
+            let y = height - row * height / 5;
+            assert_ne!(
+                terrain_img.get_pixel(x, y).0[..3],
+                produced_img.get_pixel(x, y).0[..3],
+                "missing injected creature in column {column}, row {row} at ({x}, {y})"
+            );
+        }
+    }
 
     // A golden is only worth blessing if the frame it encodes is legible, and
     // `capture::rgba8_is_visually_blank` is too weak to establish that: it only
@@ -107,7 +121,6 @@ fn bevy_scene_cpu_surrogate_raster_matches_semantic_golden() {
 
     assert_eq!(golden_img.dimensions(), produced_img.dimensions());
 
-    let (width, height) = golden_img.dimensions();
     let mut total_diff = 0u64;
     let mut max_diff = 0u8;
 
@@ -121,8 +134,6 @@ fn bevy_scene_cpu_surrogate_raster_matches_semantic_golden() {
 
     let channel_count = (width as u64) * (height as u64) * 3;
     let mean_diff = total_diff as f64 / channel_count as f64;
-    assert!(mean_diff <= 40.0, "mean channel diff too high: {mean_diff}");
-    assert!(max_diff <= 200, "max channel diff too high: {max_diff}");
 
     let golden_hist = luminance_histogram(&golden_img);
     let produced_hist = luminance_histogram(&produced_img);
@@ -131,6 +142,14 @@ fn bevy_scene_cpu_surrogate_raster_matches_semantic_golden() {
         .zip(produced_hist.iter())
         .map(|(a, b)| a.abs_diff(*b))
         .sum();
+    eprintln!(
+        "Bevy CPU image {width}×{height} at tick {}: 16 visible centers, \
+         {agent_signal_pixels} changed pixels, luminance spread {spread:.2}, \
+         mean RGB difference {mean_diff:.4}, peak {max_diff}, histogram drift {hist_delta}",
+        world.tick().0
+    );
+    assert!(mean_diff <= 40.0, "mean channel diff too high: {mean_diff}");
+    assert!(max_diff <= 200, "max channel diff too high: {max_diff}");
     assert!(
         hist_delta <= (width as u64 * height as u64) / 5,
         "luminance histogram drift too large: {hist_delta}"
