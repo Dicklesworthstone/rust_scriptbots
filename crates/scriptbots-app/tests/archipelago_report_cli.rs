@@ -249,8 +249,7 @@ fn conservation_cli_binds_the_run_and_distinguishes_sparse_history_from_missing_
     reader.close()?;
     let sparse = RunId::new(u128::MAX - 3);
     assert_ne!(recorded, sparse);
-    let mut writer = Storage::append_run(path, RunManifestRecord::unattributed(sparse))?;
-    writer.close()?;
+    Storage::append_run(path, RunManifestRecord::unattributed(sparse))?.close()?;
     let json = directory.path().join("audit.json");
     let run = |selected: Option<RunId>| -> Result<bool, Box<dyn std::error::Error>> {
         let mut cmd = recorded_cli();
@@ -512,8 +511,14 @@ set = { food_growth_rate = 0.01 }
             String::from_utf8_lossy(&output.stderr)
         );
         let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-        assert_eq!(result["scenario_schedule"], "scriptbots.owner-config-schedule.v1");
-        assert_eq!(result["scheduled_patch_count"], if name == "baseline" { 1 } else { 4 });
+        assert_eq!(
+            result["scenario_schedule"],
+            "scriptbots.owner-config-schedule.v1"
+        );
+        assert_eq!(
+            result["scheduled_patch_count"],
+            if name == "baseline" { 1 } else { 4 }
+        );
         assert!(result["migration_count"].as_u64().unwrap() > 0);
         runs.push((database, checkpoint, result));
     }
@@ -522,10 +527,15 @@ set = { food_growth_rate = 0.01 }
     let uninterrupted = StorageReader::open_finished(runs[2].0.to_str().unwrap())?;
     let manifest: serde_json::Value =
         serde_json::from_str(&uninterrupted.run_manifest()?.manifest_json)?;
-    assert_eq!(manifest["scenario"]["interventions"].as_array().unwrap().len(), 4);
-    let launch_config: ScriptBotsConfig = serde_json::from_value(
-        manifest["archipelago"]["islands"][1]["effective_config"].clone(),
-    )?;
+    assert_eq!(
+        manifest["scenario"]["interventions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    let launch_config: ScriptBotsConfig =
+        serde_json::from_value(manifest["archipelago"]["islands"][1]["effective_config"].clone())?;
     assert_eq!(launch_config.metabolism_drain, 0.001_f32);
     for island in 0..3 {
         let baseline = baseline.recent_tick_page(4, Some(IslandId(island)))?;
@@ -547,7 +557,10 @@ set = { food_growth_rate = 0.01 }
         assert!(replay.matched);
         assert_eq!(replay.checked_summaries, 12);
         assert_eq!(replay.checked_digest_events, 12);
-        assert_eq!(replay.checked_migrations, runs[2].2["migration_count"].as_u64().unwrap());
+        assert_eq!(
+            replay.checked_migrations,
+            runs[2].2["migration_count"].as_u64().unwrap()
+        );
         assert_eq!(std::fs::read(&runs[2].0)?, recorded_bytes);
     }
 
@@ -561,9 +574,16 @@ set = { food_growth_rate = 0.01 }
             .arg("--output")
             .arg(directory.join("continued.checkpoint")),
     )?;
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let continued: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    for (actual, expected) in continued["islands"].as_array().unwrap().iter()
+    for (actual, expected) in continued["islands"]
+        .as_array()
+        .unwrap()
+        .iter()
         .zip(runs[2].2["islands"].as_array().unwrap())
     {
         assert_eq!(actual["digest"], expected["digest"]);
@@ -590,7 +610,10 @@ set = { food_growth_rate = 0.01 }
                 manifest["scenario"]["interventions"][2]["tick"] = 3.into();
             }
             "missing-contract" => {
-                manifest["archipelago"].as_object_mut().unwrap().remove("scenario_schedule");
+                manifest["archipelago"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("scenario_schedule");
             }
             _ => unreachable!(),
         })?;
@@ -599,7 +622,10 @@ set = { food_growth_rate = 0.01 }
             assert!(replay_archipelago(&replay_args(&changed, 1)).is_err());
         } else {
             let replay = replay_archipelago(&replay_args(&changed, 1))?;
-            assert!(!replay.matched, "{name} must change the scientific evidence");
+            assert!(
+                !replay.matched,
+                "{name} must change the scientific evidence"
+            );
             assert_eq!(replay.verified_through_tick, 2);
         }
         assert_eq!(std::fs::read(changed)?, changed_bytes);
@@ -903,11 +929,11 @@ fn recorded_archipelago_replay_requires_explicit_run_selection_and_ignores_forei
     reader.close()?;
     let unrelated_run = RunId::new(u128::MAX - 1);
     assert_ne!(source_run, unrelated_run);
-    let mut unrelated = Storage::append_run(
+    Storage::append_run(
         database.to_str().unwrap(),
         RunManifestRecord::unattributed(unrelated_run),
-    )?;
-    unrelated.close()?;
+    )?
+    .close()?;
     let connection = Connection::open(database.to_str().unwrap())?;
     connection.execute_with_params(
         "INSERT INTO tick_summaries
@@ -2047,7 +2073,10 @@ fn exercise_archipelago_report(with_injections: bool) -> Result<(), Box<dyn std:
         verify_conservation: true,
     };
 
-    let collision = ReportArchipelagoArgs { json: Some(db_path.clone()), ..args.clone() };
+    let collision = ReportArchipelagoArgs {
+        json: Some(db_path.clone()),
+        ..args.clone()
+    };
     let bytes_before = std::fs::read(&db_path)?;
     assert!(run_archipelago_report(&collision).is_err());
     assert_eq!(std::fs::read(&db_path)?, bytes_before);
@@ -2089,25 +2118,37 @@ fn exercise_archipelago_report(with_injections: bool) -> Result<(), Box<dyn std:
         ISLANDS as usize
     );
     assert_eq!(reconstructed.conservation_audit.breaches.len(), 0);
-    let expected_injections = if with_injections { i64::from(ISLANDS * (BARRIERS - 1)) } else { 0 };
-    assert_eq!(reconstructed.conservation_audit.local_injections, expected_injections);
+    let expected_injections = if with_injections {
+        i64::from(ISLANDS * (BARRIERS - 1))
+    } else {
+        0
+    };
+    assert_eq!(
+        reconstructed.conservation_audit.local_injections,
+        expected_injections
+    );
 
     if with_injections {
         // Re-express the final local injection at a start-of-step cohort's timestamp.
         // Its identity was absent at the previous cut, present at the new cut, and is
         // not the re-identified destination of a movement. Only its phase changes.
         let conn = Connection::open(&path_str)?;
-        let uid: i64 = conn.query_row(
-            "SELECT b.agent_uid FROM births b WHERE b.island_id = 0 AND b.tick = 3
+        let uid: i64 = conn
+            .query_row(
+                "SELECT b.agent_uid FROM births b WHERE b.island_id = 0 AND b.tick = 3
              AND b.origin = 'injected' AND NOT EXISTS (
                  SELECT 1 FROM migrations m WHERE m.run_id = b.run_id AND m.tick = b.tick
                  AND m.island_id_to = b.island_id AND m.agent_uid_to = b.agent_uid
              ) LIMIT 1",
-        )?.get_typed(0)?;
-        assert_eq!(conn.execute_with_params(
-            "UPDATE births SET tick = 2 WHERE island_id = 0 AND agent_uid = ?1",
-            &[uid.into()],
-        )?, 1);
+            )?
+            .get_typed(0)?;
+        assert_eq!(
+            conn.execute_with_params(
+                "UPDATE births SET tick = 2 WHERE island_id = 0 AND agent_uid = ?1",
+                &[uid.into()],
+            )?,
+            1
+        );
         conn.close()?;
         let reader = StorageReader::open(&path_str)?;
         let adjusted = reader.audit_archipelago_conservation()?;
