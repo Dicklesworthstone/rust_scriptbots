@@ -2614,13 +2614,33 @@ fn checkpoint_rows(
         rows.push(PanelRow::text(format!("Save request: {}", save.request_id)));
     }
     rows.push(PanelRow::text(
-        "Review reconstructs the selected saved world. The live owner continues separately.",
+        "Review a saved world without changing the live simulation.",
     ));
-    rows.push(PanelRow::workflow(
-        "Review selected checkpoint in world",
-        LabAction::ReviewCheckpoint,
-        idle && model.selected_checkpoint_metadata().is_some(),
-    ));
+    if let Some(saved) = model.off_page_checkpoint_save() {
+        let selected = model.selected_checkpoint_metadata() == Some(saved);
+        rows.push(PanelRow::workflow(
+            if selected {
+                format!("Last save selected | tick {}", saved.tick)
+            } else {
+                format!("Select last save | tick {}", saved.tick)
+            },
+            LabAction::SelectCheckpoint(saved.checkpoint_id.clone()),
+            idle && !selected,
+        ));
+    }
+    if let (Some(cut), Some(action)) = (
+        model.selected_checkpoint_metadata(),
+        model.checkpoint_review_action(),
+    ) {
+        rows.push(PanelRow::workflow(
+            format!(
+                "Review tick {} | {} agents in World",
+                cut.tick, cut.agent_count
+            ),
+            action,
+            idle,
+        ));
+    }
     rows.push(PanelRow::workflow(
         "Replay / seek from selected checkpoint",
         LabAction::OpenReplay,
@@ -2650,7 +2670,7 @@ fn checkpoint_rows(
         "{} checkpoints | {} / {} retained bytes",
         page.total, page.retained_bytes, page.max_bytes,
     )));
-    if page.items.is_empty() {
+    if page.items.is_empty() && model.off_page_checkpoint_save().is_none() {
         rows.push(PanelRow::text("No checkpoints are retained for this run."));
     }
     for checkpoint in &page.items {
@@ -6390,14 +6410,29 @@ mod tests {
         );
         assert!(rows.len() <= MAX_PANEL_ROWS);
 
+        let select = LabAction::SelectCheckpoint("saved-cut".into());
+        let shortcut = PanelAction::Workflow(select.clone());
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.action.as_ref() == Some(&shortcut))
+        );
         presentation.source = Some(session);
         model.synchronize(session, LabPanel::Checkpoints);
-        model.selected_checkpoint = Some("saved-cut".into());
+        model.checkpoints = Some(empty_checkpoint_page());
+        let rows = panel_rows(&model, &presentation);
+        assert!(rows.iter().any(|row| {
+            row.enabled && row.text.contains("tick 37") && row.action.as_ref() == Some(&shortcut)
+        }));
+        assert!(!rows.iter().any(|row| row.text.contains("No checkpoints")));
+        model.dispatch(select);
         model.checkpoints = None;
         let rows = panel_rows(&model, &presentation);
+        let review = PanelAction::Workflow(model.checkpoint_review_action().unwrap());
         assert!(
             rows.iter().any(|row| row.enabled
-                && row.action == Some(PanelAction::Workflow(LabAction::ReviewCheckpoint))),
+                && row.text.contains("tick 37")
+                && row.action.as_ref() == Some(&review)),
             "a verified saved cut must remain reviewable without a catalog page"
         );
     }

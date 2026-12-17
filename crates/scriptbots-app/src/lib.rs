@@ -4609,11 +4609,14 @@ pub mod renderer {
                     request_id,
                     session_id,
                 } => create_lab_checkpoint(&control, request_id, session_id),
-                LabWorkflowRequest::ReviewCheckpoint { checkpoint_id } => control
-                    .checkpoint_canvas(&checkpoint_id)
-                    .map(|snapshot| LabWorkflowResponse::CheckpointFrame {
-                        checkpoint_id,
-                        snapshot,
+                LabWorkflowRequest::ReviewCheckpoint {
+                    session_id,
+                    checkpoint,
+                } => control
+                    .replay_canvas_from_checkpoint(session_id, &checkpoint, checkpoint.tick)
+                    .map(|review| LabWorkflowResponse::CheckpointFrame {
+                        checkpoint_id: review.checkpoint_id,
+                        snapshot: review.snapshot,
                     }),
                 LabWorkflowRequest::ReviewEvent { event } => review_lab_event(&control, event),
                 LabWorkflowRequest::ReplayCapabilities => control.read_snapshot().map(|source| {
@@ -6542,8 +6545,20 @@ pub mod renderer {
                 }
                 _ => panic!("wrong checkpoint catalog response"),
             }
+            let cut = project_lab_checkpoint(checkpoint.clone());
+            let session_id = handle.session_id();
+            let mut changed = cut.clone();
+            changed.byte_size += 1;
+            assert!(matches!(
+                provider(Request::ReviewCheckpoint {
+                    session_id,
+                    checkpoint: changed,
+                }),
+                Err(reason) if reason.contains("metadata changed")
+            ));
             match provider(Request::ReviewCheckpoint {
-                checkpoint_id: checkpoint.checkpoint_id.clone(),
+                session_id,
+                checkpoint: cut.clone(),
             })
             .unwrap()
             {
@@ -6572,7 +6587,7 @@ pub mod renderer {
             model.dispatch(LabAction::SelectCheckpoint(
                 checkpoint.checkpoint_id.clone(),
             ));
-            model.dispatch(LabAction::ReviewCheckpoint);
+            model.dispatch(model.checkpoint_review_action().unwrap());
             let (reviewed_id, reviewed_frame) =
                 finish_native_lab_request(&mut model).expect("saved frame");
             assert_eq!(reviewed_id, checkpoint.checkpoint_id);
@@ -6585,7 +6600,8 @@ pub mod renderer {
             std::fs::write(&path, b"intentional checkpoint tamper").unwrap();
             assert!(
                 provider(Request::ReviewCheckpoint {
-                    checkpoint_id: checkpoint.checkpoint_id
+                    session_id,
+                    checkpoint: cut,
                 })
                 .is_err(),
                 "native review must retain artifact-integrity refusal"
@@ -8342,7 +8358,7 @@ pub mod renderer {
                 &live_after_step
             ));
 
-            model.dispatch(LabAction::ReviewCheckpoint);
+            model.dispatch(model.checkpoint_review_action().unwrap());
             let (reviewed_id, frame) = finish_native_lab_request(&mut model).unwrap();
             assert_eq!(reviewed_id, saved.checkpoint_id);
             assert_eq!(frame.world.tick, saved.tick);

@@ -569,6 +569,9 @@ impl SimulationView {
             let applied = self.world_view.as_ref().is_some_and(|world| {
                 world
                     .update(cx, |view, cx| {
+                        if view.host.snapshot_hub().latest().session_id != snapshot.session_id {
+                            return false;
+                        }
                         let palette = view.accessibility_snapshot().palette;
                         let Some(frame) = HudSnapshot::from_checkpoint_canvas(
                             &snapshot,
@@ -591,7 +594,8 @@ impl SimulationView {
                     "Showing checkpoint {id} at tick {tick} in World. Live controls remain current."
                 )
             } else {
-                "World window unavailable; checkpoint view unchanged.".into()
+                "World source or visual layers unavailable. The checkpoint view is unchanged."
+                    .into()
             });
         }
         if let Some(review) = self.lab_workflows.take_replay_review() {
@@ -655,9 +659,9 @@ impl SimulationView {
             return;
         }
         let return_live = action == LabAction::ReturnLive;
-        if (action == LabAction::ReviewCheckpoint
+        if (matches!(&action, LabAction::ReviewCheckpoint { .. })
             && !self.lab_workflows.is_busy()
-            && self.lab_workflows.selected_checkpoint_metadata().is_some())
+            && self.lab_workflows.checkpoint_review_action().as_ref() == Some(&action))
             || (matches!(&action, LabAction::SeekReplay { .. })
                 && self.lab_workflows.can_seek_replay()
                 && self.lab_workflows.replay_seek_action().as_ref() == Some(&action))
@@ -2602,11 +2606,53 @@ impl SimulationView {
             return self.render_lab_checkpoint_studies(cx);
         }
         let idle = !state.is_busy();
-        let mut panel = div().flex().flex_col().gap_3().child(self.lab_panel_header("Saved checkpoints", cx))
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(self.lab_panel_header("Saved checkpoints", cx))
             .child(self.render_lab_checkpoint_save(cx))
-            .child(div().text_xs().child("Select a saved scientific cut to reconstruct it in World. The live owner keeps its current state and controls."))
-            .child(self.lab_button("lab-world-live".into(), "Return World to live".into(), LabAction::ReturnLive, true, cx))
-            .child(self.lab_button("lab-review-checkpoint".into(), "Review selected checkpoint in World".into(), LabAction::ReviewCheckpoint, idle && state.selected_checkpoint_metadata().is_some(), cx));
+            .child(
+                div()
+                    .text_xs()
+                    .child("Review a saved world without changing the live simulation."),
+            )
+            .child(self.lab_button(
+                "lab-world-live".into(),
+                "Return World to live".into(),
+                LabAction::ReturnLive,
+                true,
+                cx,
+            ));
+        if let Some(saved) = state.off_page_checkpoint_save() {
+            let selected = state.selected_checkpoint_metadata() == Some(saved);
+            panel = panel.child(self.lab_button(
+                "lab-last-save".into(),
+                if selected {
+                    format!("Last save selected · tick {}", saved.tick)
+                } else {
+                    format!("Select last save · tick {}", saved.tick)
+                },
+                LabAction::SelectCheckpoint(saved.checkpoint_id.clone()),
+                idle && !selected,
+                cx,
+            ));
+        }
+        if let (Some(cut), Some(action)) = (
+            state.selected_checkpoint_metadata(),
+            state.checkpoint_review_action(),
+        ) {
+            panel = panel.child(self.lab_button(
+                "lab-review-checkpoint".into(),
+                format!(
+                    "Review tick {} · {} agents in World",
+                    cut.tick, cut.agent_count
+                ),
+                action,
+                idle,
+                cx,
+            ));
+        }
         panel = panel
             .child(self.lab_button(
                 "lab-replay-open".into(),
@@ -2668,7 +2714,7 @@ impl SimulationView {
                     .child(format!("Saved world digest {}", selected.world_digest)),
             );
         }
-        if page.items.is_empty() {
+        if page.items.is_empty() && state.off_page_checkpoint_save().is_none() {
             panel = panel
                 .child("No saved checkpoints. Return World to live and save a checkpoint above.");
         }
@@ -4659,7 +4705,12 @@ mod tests {
                         },
                     }
                 }
-                LabWorkflowRequest::ReviewCheckpoint { checkpoint_id } => {
+                LabWorkflowRequest::ReviewCheckpoint {
+                    session_id,
+                    checkpoint,
+                } => {
+                    let checkpoint_id = checkpoint.checkpoint_id;
+                    assert_eq!(session_id, saved.session_id);
                     review_started.send(()).unwrap();
                     let (lock, ready) = &*worker_gate;
                     let (allowed, _) = ready
@@ -4671,10 +4722,14 @@ mod tests {
                         .unwrap();
                     assert!(*allowed, "native checkpoint gate was not released");
                     let snapshot = if checkpoint_id == "created-live-cut" {
+                        assert_eq!(checkpoint.world_digest, created_world_digest);
                         Arc::clone(&current)
                     } else {
+                        assert_eq!(checkpoint_id, "saved-cut");
+                        assert_eq!(checkpoint.world_digest, saved_world_digest);
                         Arc::clone(&saved)
                     };
+                    assert_eq!(snapshot.world.tick, checkpoint.tick);
                     LabWorkflowResponse::CheckpointFrame {
                         checkpoint_id,
                         snapshot,
@@ -4711,10 +4766,15 @@ mod tests {
                 if context.update(|app| ready(&hud.read(app).lab_workflows)) {
                     break;
                 }
-                assert!(
-                    Instant::now() < deadline,
-                    "native Lab result did not arrive"
-                );
+                if Instant::now() >= deadline {
+                    context.update(|app| {
+                        let state = &hud.read(app).lab_workflows;
+                        panic!(
+                            "native Lab result did not arrive. Busy {}, experiment {:?}, checkpoint {:?}, notice {:?}",
+                            state.is_busy(), state.selected_experiment, state.selected_checkpoint, state.notice
+                        );
+                    });
+                }
                 std::thread::yield_now();
             }
         };
@@ -4866,6 +4926,31 @@ mod tests {
             assert_eq!(
                 state.selected_checkpoint_metadata().unwrap().checkpoint_id,
                 "created-live-cut"
+            );
+        });
+        let original = context.update(|app| {
+            hud.read(app)
+                .lab_workflows
+                .checkpoint_review_action()
+                .unwrap()
+        });
+        click(&mut lab, "lab-checkpoint-0");
+        context.update(|app| {
+            hud.update(app, |view, cx| {
+                view.lab_action(original, cx);
+                assert!(!view.lab_workflows.is_busy());
+                assert_eq!(
+                    view.lab_workflows.selected_checkpoint.as_deref(),
+                    Some("saved-cut")
+                );
+            });
+        });
+        assert!(observed_review.try_recv().is_err());
+        click(&mut lab, "lab-last-save");
+        context.update(|app| {
+            assert_eq!(
+                hud.read(app).lab_workflows.selected_checkpoint.as_deref(),
+                Some("created-live-cut")
             );
         });
         click(&mut lab, "lab-review-checkpoint");

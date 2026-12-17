@@ -692,8 +692,10 @@ pub enum LabWorkflowRequest {
     },
     /// Reconstruct a saved cut without changing the live owner.
     ReviewCheckpoint {
-        /// Stable retained checkpoint identity.
-        checkpoint_id: String,
+        /// Application session that offered the cut for review.
+        session_id: HostSessionId,
+        /// Exact catalog row or save receipt shown to the user.
+        checkpoint: LabCheckpoint,
     },
     /// Read the current source tick and bounded replay-verification budget.
     ReplayCapabilities,
@@ -1987,8 +1989,13 @@ pub enum LabAction {
     SelectCheckpoint(String),
     /// Save the live source, or retry its latest unconfirmed save identity.
     CreateCheckpoint,
-    /// Request a presentation-only reconstruction.
-    ReviewCheckpoint,
+    /// Request a presentation-only reconstruction of the displayed cut.
+    ReviewCheckpoint {
+        /// Owner session at paint time.
+        session_id: HostSessionId,
+        /// Frozen selection, including its scientific digest.
+        checkpoint: LabCheckpoint,
+    },
     /// Configure a saved-source study or reopen its frozen unconfirmed request.
     NewCheckpointBranch,
     /// Return to saved checkpoints without cancelling admitted study work.
@@ -3998,6 +4005,43 @@ impl LabWorkflows {
             })
     }
 
+    /// The current owner's last verified save when the catalog has no button
+    /// for it. Keep the shortcut available after selecting an older page row.
+    #[must_use]
+    pub fn off_page_checkpoint_save(&self) -> Option<&LabCheckpoint> {
+        let saved = self.saved_checkpoint_metadata()?;
+        if self.checkpoints.as_ref().is_some_and(|page| {
+            page.items
+                .iter()
+                .any(|row| row.checkpoint_id == saved.checkpoint_id)
+        }) {
+            return None;
+        }
+        Some(saved)
+    }
+
+    /// Freeze the same source the user sees. Recheck this intent on dispatch
+    /// so a queued click can never review a replacement selection.
+    #[must_use]
+    pub fn checkpoint_review_action(&self) -> Option<LabAction> {
+        if self.panel != LabPanel::Checkpoints
+            || self.checkpoint_view != LabCheckpointView::SavedCuts
+            || self.viewing_artifacts
+            || self.viewing_replay
+            || self.submit.is_none()
+        {
+            return None;
+        }
+        let checkpoint = self.selected_checkpoint_metadata()?;
+        if !checkpoint_receipt_is_bounded(checkpoint) {
+            return None;
+        }
+        Some(LabAction::ReviewCheckpoint {
+            session_id: self.session?,
+            checkpoint: checkpoint.clone(),
+        })
+    }
+
     fn saved_checkpoint_metadata(&self) -> Option<&LabCheckpoint> {
         let save = self.latest_checkpoint_save.as_ref()?;
         if self.session != Some(save.session_id) {
@@ -4314,18 +4358,21 @@ impl LabWorkflows {
                 LabWorkflowResponse::Checkpoints(page),
             ) => self.accept_checkpoint_page(cursor.as_deref(), page),
             (
-                LabWorkflowRequest::ReviewCheckpoint { checkpoint_id },
+                LabWorkflowRequest::ReviewCheckpoint {
+                    session_id,
+                    checkpoint,
+                },
                 LabWorkflowResponse::CheckpointFrame {
                     checkpoint_id: returned_id,
                     snapshot,
                 },
             ) if self.panel == LabPanel::Checkpoints
-                && checkpoint_id == &returned_id
-                && self.selected_checkpoint_metadata().is_some_and(|row| {
-                    row.checkpoint_id == returned_id
-                        && row.tick == snapshot.world.tick
-                        && row.agent_count == snapshot.world.agents.len()
-                }) =>
+                && self.session == Some(*session_id)
+                && snapshot.session_id == *session_id
+                && self.selected_checkpoint_metadata() == Some(checkpoint)
+                && checkpoint.checkpoint_id == returned_id
+                && checkpoint.tick == snapshot.world.tick
+                && checkpoint.agent_count == snapshot.world.agents.len() =>
             {
                 self.notice = Some(format!(
                     "Verified checkpoint {returned_id} at tick {}.",
@@ -5319,13 +5366,7 @@ impl LabWorkflows {
             action @ LabAction::RetryFailedExperiment { .. } => {
                 self.retry_failed_experiment(action);
             }
-            LabAction::ReviewCheckpoint => {
-                if let Some(row) = self.selected_checkpoint_metadata() {
-                    self.start(LabWorkflowRequest::ReviewCheckpoint {
-                        checkpoint_id: row.checkpoint_id.clone(),
-                    });
-                }
-            }
+            action @ LabAction::ReviewCheckpoint { .. } => self.review_checkpoint(action),
             LabAction::ReviewEvent(event) => self.review_event(event),
             LabAction::CreateCheckpoint => self.create_checkpoint(),
             LabAction::Refresh => {
@@ -5464,6 +5505,23 @@ impl LabWorkflows {
         self.set_notice(
             "Returned to the experiment catalog. Any admitted experiment continues independently.",
         );
+    }
+
+    fn review_checkpoint(&mut self, action: LabAction) {
+        if self.checkpoint_review_action().as_ref() != Some(&action) {
+            self.set_notice("Checkpoint selection changed. Review the current selection again.");
+            return;
+        }
+        if let LabAction::ReviewCheckpoint {
+            session_id,
+            checkpoint,
+        } = action
+        {
+            self.start(LabWorkflowRequest::ReviewCheckpoint {
+                session_id,
+                checkpoint,
+            });
+        }
     }
 
     fn select_checkpoint(&mut self, id: String) {
@@ -9587,7 +9645,7 @@ mod tests {
                     tick: frame.world.tick,
                     agent_count: frame.world.agents.len(),
                     byte_size: 1,
-                    world_digest: "saved-science".into(),
+                    world_digest: "a".repeat(16),
                 }],
                 total: 1,
                 offset: 0,
@@ -9598,13 +9656,34 @@ mod tests {
         );
         state.dispatch(LabAction::SelectCheckpoint("saved-cut".into()));
         let request = LabWorkflowRequest::ReviewCheckpoint {
-            checkpoint_id: "saved-cut".into(),
+            session_id: frame.session_id,
+            checkpoint: state.selected_checkpoint_metadata().unwrap().clone(),
         };
         let response = || LabWorkflowResponse::CheckpointFrame {
             checkpoint_id: "saved-cut".into(),
             snapshot: Arc::clone(&frame),
         };
         assert!(deliver(&mut state, request.clone(), response()).is_some());
+        let mut foreign = Arc::clone(&frame);
+        Arc::make_mut(&mut foreign).session_id = HostSessionId::new(2);
+        assert!(
+            deliver(
+                &mut state,
+                request.clone(),
+                LabWorkflowResponse::CheckpointFrame {
+                    checkpoint_id: "saved-cut".into(),
+                    snapshot: foreign,
+                },
+            )
+            .is_none(),
+            "the same tick and population cannot authorize a different owner's frame"
+        );
+        state.checkpoints.as_mut().unwrap().items[0].world_digest = "b".repeat(16);
+        assert!(
+            deliver(&mut state, request.clone(), response()).is_none(),
+            "a digest change while the worker is running must invalidate the result"
+        );
+        state.checkpoints.as_mut().unwrap().items[0].world_digest = "a".repeat(16);
         state.checkpoints.as_mut().unwrap().items[0].tick += 1;
         assert!(
             deliver(&mut state, request.clone(), response()).is_none(),
@@ -9641,6 +9720,42 @@ mod tests {
         assert!(state.checkpoints.is_none() && state.selected_checkpoint.is_none());
         assert!(state.submit.is_none());
         assert_eq!(state.session, Some(frame.session_id));
+    }
+
+    #[test]
+    fn stale_review_click_cannot_follow_a_new_selection_or_owner() {
+        let mut state = LabWorkflows::default();
+        state.synchronize(HostSessionId::new(1), LabPanel::Checkpoints);
+        state.submit = Some(Arc::new(|_| Err("unexpected review".into())));
+        state.selected_checkpoint = Some("retained-cut".into());
+        state.checkpoints = Some(LabCheckpointPage {
+            items: vec![saved_checkpoint()],
+            total: 1,
+            offset: 0,
+            next_cursor: None,
+            retained_bytes: 1024,
+            max_bytes: 4096,
+        });
+        let painted = state.checkpoint_review_action().expect("reviewable cut");
+        state.checkpoints.as_mut().unwrap().items[0].world_digest = "b".repeat(16);
+        state.dispatch(painted.clone());
+        assert!(!state.is_busy(), "a stale click cannot start a worker");
+        let notice = state.notice.as_deref().unwrap();
+        assert!(notice.contains("selection changed"), "{notice}");
+        let page = state.checkpoints.take();
+        state.synchronize(HostSessionId::new(2), LabPanel::Checkpoints);
+        state.checkpoints = page;
+        state.checkpoints.as_mut().unwrap().items[0] = saved_checkpoint();
+        state.dispatch(LabAction::SelectCheckpoint("retained-cut".into()));
+        assert!(state.checkpoint_review_action().is_some());
+        state.dispatch(painted);
+        assert!(
+            !state.is_busy(),
+            "the same cut on a new owner needs a fresh click"
+        );
+        state.dispatch(state.checkpoint_review_action().unwrap());
+        assert!(state.is_busy(), "a fresh click starts the real worker");
+        drain_worker(&mut state);
     }
 
     // Synthetic protocol evidence isolates source, identity and completion guards.
@@ -10859,7 +10974,13 @@ mod tests {
             Some(&saved_checkpoint()),
             "catalog paging cannot hide a verified just-saved cut from immediate review"
         );
+        assert_eq!(state.off_page_checkpoint_save(), Some(&saved_checkpoint()));
+        let page = state.checkpoints.as_mut().unwrap();
+        page.items.push(saved_checkpoint());
+        page.total = 1;
+        assert!(state.off_page_checkpoint_save().is_none());
         state.synchronize(HostSessionId::new(2), LabPanel::Checkpoints);
+        assert!(state.off_page_checkpoint_save().is_none());
         state.dispatch(LabAction::SelectCheckpoint("retained-cut".into()));
         assert!(
             state.selected_checkpoint_metadata().is_none(),
