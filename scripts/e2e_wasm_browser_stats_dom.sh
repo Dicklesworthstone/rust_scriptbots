@@ -12,6 +12,7 @@
 #   6. Scheduling-path negative control proves stats do not fire before 500ms.
 #   7. Retains browser console logs and emits structured JSON evidence.
 #   8. Loads actual generated package glue/WASM and refuses corrupt WASM at bootstrap.
+#   9. Clicks Run, Pause and Step offline with the field in view at three viewport sizes.
 
 set -euo pipefail
 
@@ -35,7 +36,12 @@ proof_dir="${SCRIPTBOTS_WASM_PROOF_DIR:-${TMPDIR:-/tmp}}"
 log_file="$(mktemp "$proof_dir/browser-stats.log.XXXXXX")"
 printf 'wasm-browser-stats-dom-e2e: retained raw log: %s\n' "$log_file"
 
-bun crates/scriptbots-web/web/tests/stats_dom.test.js 2>&1 | tee "$log_file"
+# A short write to the tee pipe can truncate the final JSON record on macOS.
+# Give Bun the regular file directly and preserve its exit code on failure.
+result=0
+bun crates/scriptbots-web/web/tests/stats_dom.test.js > "$log_file" 2>&1 || result=$?
+cat "$log_file"
+if (( result != 0 )); then exit "$result"; fi
 
 evidence="$(grep -o '{"schema":"scriptbots.browser-stats-dom.v1".*}' "$log_file" | tail -1)"
 [ -n "$evidence" ] || fail "no scriptbots.browser-stats-dom.v1 structured evidence line was emitted"
@@ -71,4 +77,5 @@ jq -e '
   and .observations.realPackage.corruptedWasmNegative.requests == 1
 ' <<< "$evidence" >/dev/null || fail "browser observations are incomplete"
 
+bun crates/scriptbots-web/web/tests/playback_offline.test.js
 printf 'wasm-browser-stats-dom-e2e: SUCCESS: all required DOM controls and real package case passed.\n'

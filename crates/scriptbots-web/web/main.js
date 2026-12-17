@@ -1255,6 +1255,12 @@ function renderLocalOwnerStatus() {
   localOwnerState.dataset.sessionId = status?.identity.sessionId ?? "";
   localOwnerState.dataset.tick = status?.identity.tick ?? "";
   localOwnerState.dataset.faultCode = fault?.code ?? "";
+  // Pausing and single-stepping can finish between two 500 ms stats updates.
+  // Reflect the accepted owner tick immediately, even with RAF suspended.
+  if (!remoteMode && !reviewedCheckpoint && simHandle && status?.paused === true) {
+    const tick = BigInt(status.identity.tick).toLocaleString();
+    if (tickEl.textContent !== tick) tickEl.textContent = tick;
+  }
   if (localOwnerState.hidden) return;
   const boundary = fault?.kind === "scientific" ? `tick ${fault.tick}`
     : fault?.kind === "journal" ? `journal batch ${fault.session_id}/${fault.batch_sequence}`
@@ -1921,6 +1927,10 @@ function validateFrameIdentity(frame) {
 
 function observePresentedLiveFrame(frame) {
   const paused = frame.playback?.paused === true;
+  if (remoteMode && paused) {
+    const tick = frame.snapshot.tick.toLocaleString();
+    if (tickEl.textContent !== tick) tickEl.textContent = tick;
+  }
   if (!remoteMode && localStudyPaused !== paused) {
     localStudyPaused = paused;
     updateCheckpointControls();
