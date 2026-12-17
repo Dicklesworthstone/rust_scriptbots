@@ -217,18 +217,27 @@ impl AudioTimeline {
                  FROM tick_summaries WHERE run_id = ?1 AND island_id = ?2 AND tick >= ?3 AND tick < ?4
                  ORDER BY tick", &args,
             )?;
+            // FrankenSQLite rejects COALESCE around grouped aggregates. The
+            // events key allows just one row per kind, island, run and tick.
+            // Keep the canonical counter (even zero) ahead of both aliases
+            // regardless of the order in which the engine returns the rows.
             let events = connection.query_with_params(
-                "SELECT tick, COALESCE(SUM(CASE WHEN kind = 'spike_hits' THEN count END), SUM(count)) FROM events
-                 WHERE run_id = ?1 AND island_id = ?2 AND tick >= ?3 AND tick < ?4 AND kind IN ('spike_hits', 'spike_hit', 'combat')
-                 GROUP BY tick", &args,
+                "SELECT tick, kind, count FROM events
+                 WHERE run_id = ?1 AND island_id = ?2 AND tick >= ?3 AND tick < ?4
+                 AND kind IN ('spike_hits', 'spike_hit', 'combat')",
+                &args,
             )?;
-            let mut hits = BTreeMap::new();
+            let mut hits = BTreeMap::<u64, (Option<u32>, i64)>::new();
             for row in events {
                 let tick = checked_u64("events.tick", decode(&row, 0, "events.tick")?)?;
-                hits.insert(
-                    tick,
-                    checked_u32("events.count", decode(&row, 1, "events.count")?)?,
-                );
+                let kind: String = decode(&row, 1, "events.kind")?;
+                let count = checked_u32("events.count", decode(&row, 2, "events.count")?)?;
+                let (canonical, aliases) = hits.entry(tick).or_default();
+                if kind == "spike_hits" {
+                    *canonical = Some(count);
+                } else {
+                    *aliases += i64::from(count);
+                }
             }
             // Grow only for retrieved observations. A huge sparse request fails on its first gap.
             self.frames
@@ -274,7 +283,11 @@ impl AudioTimeline {
                         "tick_summaries.deaths",
                         decode(&row, 3, "tick_summaries.deaths")?,
                     )?,
-                    spike_hits: hits.get(&tick).copied().unwrap_or_default(),
+                    spike_hits: match hits.get(&tick) {
+                        Some((Some(count), _)) => *count,
+                        Some((None, aliases)) => checked_u32("events.count", *aliases)?,
+                        None => 0,
+                    },
                     mean_energy: energy,
                     mean_health: health,
                     ..AudioFrame::default()

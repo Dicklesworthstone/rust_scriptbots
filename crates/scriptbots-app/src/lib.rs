@@ -6841,7 +6841,7 @@ pub mod renderer {
             assert!(world.archive().unwrap().coverage_count() > 0);
             let host = TestHost::spawn(world);
             let handle = host.handle().with_artifacts_dir(root.path().to_path_buf()).unwrap();
-            let _stop = StopExperiments(handle.clone());
+            let stop = StopExperiments(handle.clone());
             let saved = handle.create_checkpoint(crate::control::CheckpointCreateRequest::default()).unwrap();
             let (_, source_bytes) = handle.read_artifact_bytes(&saved.checkpoint_id).unwrap();
             let checkpoint = project_lab_checkpoint(saved.clone());
@@ -6974,6 +6974,11 @@ pub mod renderer {
             assert_eq!(retained["definition"]["native_archive_admission"]["selection"], serde_json::to_value(selection).unwrap());
 
             handle.data_services().shutdown_experiments().unwrap();
+            // Shutdown joins branch workers. Every clone still holds the
+            // directory's writer lease until its data services are dropped.
+            drop(provider);
+            drop(stop);
+            drop(handle);
             let cold = host.handle().with_artifacts_dir(root.path().to_path_buf()).unwrap();
             let Response::CheckpointBranchCreated { branch: reopened, .. } =
                 lab_workflow_submit(cold.clone())(request).unwrap() else { panic!("expected recovered exact retry"); };
@@ -6981,7 +6986,7 @@ pub mod renderer {
             assert_eq!(reopened.status, "completed");
             assert_eq!(cold.list_checkpoint_branches(None, None).unwrap().total, 1);
             assert_eq!(host.port.scientific_digest_v1().unwrap(), live_digest);
-            assert!(Arc::ptr_eq(&handle.read_snapshot().unwrap(), &live));
+            assert!(Arc::ptr_eq(&cold.read_snapshot().unwrap(), &live));
         }
 
         #[test]

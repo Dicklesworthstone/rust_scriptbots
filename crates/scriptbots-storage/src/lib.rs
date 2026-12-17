@@ -54821,11 +54821,21 @@ mod tests {
                 &[run_id_sql.clone(), tick.into()],
             ).expect("insert tick summary");
         }
-        // Insert a combat event at tick 1
-        conn.execute_with_params(
-            "INSERT INTO events (run_id, tick, kind, count, island_id) VALUES (?1, 1, 'combat', 4, 0)",
-            std::slice::from_ref(&run_id_sql),
-        ).expect("insert event");
+        // A recorded zero takes precedence. Without a canonical counter,
+        // both legacy kinds contribute to the same tick.
+        for (tick, kind, count) in [
+            (0_i64, "spike_hits", 0_i64),
+            (0, "combat", 6),
+            (1, "combat", 4),
+            (2, "spike_hit", 3),
+            (2, "combat", 5),
+        ] {
+            conn.execute_with_params(
+                "INSERT INTO events (run_id, tick, kind, count, island_id) VALUES (?1, ?2, ?3, ?4, 0)",
+                &[run_id_sql.clone(), tick.into(), kind.into(), count.into()],
+            )
+            .expect("insert event");
+        }
 
         let reader = StorageReader::open(path_str).expect("open reader");
         let timeline = reader
@@ -54841,6 +54851,18 @@ mod tests {
         assert_eq!(timeline.frames[0].spike_hits, 0);
         assert_eq!(timeline.frames[1].tick, 1);
         assert_eq!(timeline.frames[1].spike_hits, 4);
+        assert_eq!(timeline.frames[2].spike_hits, 8);
+        conn.execute_with_params(
+            "UPDATE events SET count = ?2 WHERE run_id = ?1 AND tick = 2 AND kind = 'combat'",
+            &[run_id_sql.clone(), i64::from(u32::MAX).into()],
+        )
+        .expect("create an overflowing legacy sum");
+        assert_invalid_data_context(reader.load_audio_timeline(2, 3), "events.count");
+        conn.execute_with_params(
+            "UPDATE events SET count = 5 WHERE run_id = ?1 AND tick = 2 AND kind = 'combat'",
+            &[run_id_sql],
+        )
+        .expect("restore the original event count");
 
         // Now persist pre-calculated timeline artifact and reload it
         let mut custom_timeline = timeline.clone();

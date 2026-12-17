@@ -53,7 +53,7 @@ pub struct RenderAudioArgs {
     pub out: PathBuf,
 
     /// Optional destination CSV path for per-second limiter and DSP telemetry.
-    /// Defaults to `<out>.csv` if not specified.
+    /// Defaults to the output path with its extension replaced by `.csv`.
     #[arg(long)]
     pub stats: Option<PathBuf>,
 
@@ -151,7 +151,16 @@ pub fn run_render_audio_subcommand(args: &RenderAudioArgs) -> Result<(), RenderA
         &[args.out.as_path(), stats_path.as_path()],
         std::slice::from_ref(&args.run),
         None,
-    )?;
+    )
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidInput {
+            RenderAudioError::Path(format!(
+                "{error}. Choose distinct WAV and CSV paths outside the input database and its sidecars."
+            ))
+        } else {
+            RenderAudioError::Io(error)
+        }
+    })?;
     let reader = match args.run_id {
         Some(id) => StorageReader::open_for_run(db_str, id)?,
         None => StorageReader::open(db_str)?,
@@ -494,10 +503,26 @@ mod tests {
         let input = b"untouched input";
         fs::write(&database, input).expect("write fixture");
         fs::write(&sidecar, input).expect("write sidecar fixture");
-        for (out, stats, message) in [
-            (wav.clone(), dir.join("nested/../output.wav"), "distinct"),
-            (database.clone(), wav.clone(), "input database"),
-            (wav.clone(), sidecar.clone(), "sidecars"),
+        for (out, stats, message, cause) in [
+            (
+                wav.clone(),
+                dir.join("nested/../output.wav"),
+                "distinct",
+                "unresolved report directory",
+            ),
+            (wav.clone(), wav.clone(), "distinct", "output.wav conflicts"),
+            (
+                database.clone(),
+                wav.clone(),
+                "input database",
+                "input.db conflicts",
+            ),
+            (
+                wav.clone(),
+                sidecar.clone(),
+                "sidecars",
+                "input.db-wal conflicts",
+            ),
         ] {
             let args = RenderAudioArgs {
                 run: database.clone(),
@@ -512,9 +537,10 @@ mod tests {
             };
             let error = run_render_audio_subcommand(&args).expect_err("audio path collision");
             assert!(
-                matches!(error, RenderAudioError::Path(ref detail) if detail.contains(message)),
+                matches!(error, RenderAudioError::Path(ref detail) if detail.contains(message) && detail.contains(cause)),
                 "{error}"
             );
+            assert!(!dir.join("nested").exists());
             assert_eq!(fs::read(&database).expect("read fixture"), input);
             assert_eq!(fs::read(&sidecar).expect("read sidecar"), input);
             assert!(!wav.exists());
@@ -547,7 +573,7 @@ mod tests {
             };
             let error = run_render_audio_subcommand(&args).expect_err("audio case alias");
             assert!(
-                matches!(error, RenderAudioError::Path(ref detail) if detail.contains(message)),
+                matches!(error, RenderAudioError::Path(ref detail) if detail.contains(message) && detail.contains("conflicts")),
                 "{error}"
             );
         }
@@ -579,7 +605,7 @@ mod tests {
 
         let error = run_render_audio_subcommand(&args).expect_err("sidecar collision");
         assert!(
-            matches!(error, RenderAudioError::Path(ref detail) if detail.contains("sidecars")),
+            matches!(error, RenderAudioError::Path(ref detail) if detail.contains("sidecars") && detail.contains("input.db-wal must be a regular file")),
             "{error}"
         );
         assert_eq!(
